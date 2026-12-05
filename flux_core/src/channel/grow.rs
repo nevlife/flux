@@ -221,6 +221,30 @@ fn child_publishes_with_all_its_slots() {
     assert_eq!(p.slots_ready(), 4);
 }
 
+/// A subscriber opened through a watch keeps its own depth of frames: more than the default, and
+/// a publisher alone keeps none for it.
+#[test]
+fn a_watched_subscriber_announces_its_own_depth() {
+    let n = name("watched");
+    let mut p = publisher(&n, 0);
+    let depth = || {
+        p.sh.seg
+            .ctrl()
+            .depth_high
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    assert_eq!(depth(), 0);
+    let w = super::PublisherWatch::open(&n).unwrap();
+    let qos = QoS::new(20).unwrap();
+    let mut s = Channel::open_watched(&w, NO_SCHEMA, qos, MemoryPolicy::default()).unwrap();
+    assert_eq!(depth(), 20);
+    for i in 0..30u8 {
+        assert_eq!(p.publish(&[i]), Published::Ok);
+    }
+    let got: Vec<u8> = std::iter::from_fn(|| s.take().map(|v| v.data()[0])).collect();
+    assert_eq!(got, (10..30).collect::<Vec<_>>());
+}
+
 #[test]
 fn a_subscriber_that_commits_its_pages_commits_the_added_slots_it_reads() {
     let n = name("commit");

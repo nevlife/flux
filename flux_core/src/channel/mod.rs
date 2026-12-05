@@ -550,6 +550,7 @@ impl Channel {
         let mut ch = Channel::attached(sh, epoch, signpost, fingerprint, mem);
         ch.stream = stream;
         ch.fence = fence;
+        ch.announce_depth();
         Ok(ch)
     }
 
@@ -590,6 +591,7 @@ impl Channel {
         ch.stream = stream;
         ch.fence = fence;
         ch.qos = qos;
+        ch.announce_depth();
         if watch.joined.swap(true, Ordering::Relaxed) {
             ch.cursor = 0;
         } else {
@@ -644,7 +646,6 @@ impl Channel {
             _not_sync: PhantomData,
         };
         ch.position_cursor();
-        ch.announce_depth();
         ch
     }
 
@@ -1063,6 +1064,8 @@ impl Channel {
 
     /// On joining the stream, so volatile means from where this consumer joined.
     /// So the publisher keeps this consumer's depth of frames, adding slots for them (`claim`).
+    /// Only a subscriber announces, with its own depth: a publisher's default would keep frames
+    /// for nobody.
     fn announce_depth(&self) {
         self.sh
             .seg
