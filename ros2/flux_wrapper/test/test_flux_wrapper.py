@@ -1434,3 +1434,37 @@ def test_decimated_takes_only_point_clouds(node):
         )
     with pytest.raises(ValueError):
         flux_wrapper.Publisher(node, PointCloud2, "py_bad_method", 1, decimation="random")
+
+
+def _has_nvjpeg():
+    lib = flux_wrapper._jpeg()
+    d = lib.flux_wrapper_jpeg_gpu_decoder_new()
+    if d:
+        lib.flux_wrapper_jpeg_gpu_decoder_free(d)
+    return bool(d)
+
+
+@pytest.mark.skipif(not _has_nvjpeg(), reason="no nvJPEG")
+def test_a_gpu_decoding_subscription_gives_the_image(node):
+    for enc in ("bgr8", "rgba8"):
+        got, done = [], threading.Event()
+
+        def on_image(v, got=got, done=done):
+            if not done.is_set():
+                got.append((v.encoding, v.step, bytes(v.data)))
+                done.set()
+
+        topic = f"py_gpu_decoded_{enc}"
+        sub = flux_wrapper.Subscription(
+            node, Image, topic, on_image, 4, transport="compressed", jpeg_backend="gpu"
+        )
+        assert sub.decodes_on_gpu
+        pub = flux_wrapper.Publisher(node, Image, topic, 4, compressed="always", jpeg_backend="cpu")
+        m = gradient_image(enc)
+        run_until(node, sub, done, lambda pub=pub, m=m: pub.publish(m))
+        assert got, enc
+        encoding, step, data = got[0]
+        assert encoding == enc
+        assert jpeg_error(data, enc, step) <= 8, enc
+        assert sub.rejected == 0
+        pub.set_compressed("off")

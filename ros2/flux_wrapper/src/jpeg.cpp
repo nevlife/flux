@@ -493,6 +493,224 @@ auto JpegDecoder::error() const -> const std::string &
   return impl_->error;
 }
 
+#ifdef FLUX_WRAPPER_NVJPEG
+// The decoupled API with NVJPEG_BACKEND_GPU_HYBRID: the Huffman decode runs on the GPU too. The
+// simple nvjpegDecode() does it on the CPU and took as long as libjpeg-turbo here (6.0 against
+// 6.9 ms for 1920x1200, data/jpeg_decode_2026-12-06).
+struct GpuJpegDecoder::Impl
+{
+  cudaStream_t stream = nullptr;
+  cudaEvent_t done = nullptr;
+  nvjpegHandle_t handle = nullptr;
+  nvjpegJpegDecoder_t decoder = nullptr;
+  nvjpegJpegState_t state = nullptr;
+  nvjpegBufferPinned_t pinned = nullptr;
+  nvjpegBufferDevice_t buffer = nullptr;
+  nvjpegJpegStream_t jpeg = nullptr;
+  nvjpegDecodeParams_t params = nullptr;
+  void * device = nullptr;
+  std::size_t device_size = 0;
+  std::uint32_t step = 0;
+  std::uint32_t height = 0;
+  nvjpegOutputFormat_t format = NVJPEG_OUTPUT_BGRI;
+  bool started = false;
+  std::string error;
+
+  Impl() = default;
+  Impl(const Impl &) = delete;
+  auto operator=(const Impl &) -> Impl & = delete;
+  Impl(Impl &&) = delete;
+  auto operator=(Impl &&) -> Impl & = delete;
+  ~Impl()
+  {
+    if (params != nullptr) {
+      nvjpegDecodeParamsDestroy(params);
+    }
+    if (jpeg != nullptr) {
+      nvjpegJpegStreamDestroy(jpeg);
+    }
+    if (state != nullptr) {
+      nvjpegJpegStateDestroy(state);
+    }
+    if (buffer != nullptr) {
+      nvjpegBufferDeviceDestroy(buffer);
+    }
+    if (pinned != nullptr) {
+      nvjpegBufferPinnedDestroy(pinned);
+    }
+    if (decoder != nullptr) {
+      nvjpegDecoderDestroy(decoder);
+    }
+    if (handle != nullptr) {
+      nvjpegDestroy(handle);
+    }
+    if (device != nullptr) {
+      cudaFree(device);
+    }
+    if (done != nullptr) {
+      cudaEventDestroy(done);
+    }
+    if (stream != nullptr) {
+      cudaStreamDestroy(stream);
+    }
+  }
+};
+
+GpuJpegDecoder::GpuJpegDecoder() : impl_(std::make_unique<Impl>())
+{
+}
+GpuJpegDecoder::~GpuJpegDecoder() = default;
+
+auto GpuJpegDecoder::create(std::string & error) -> std::unique_ptr<GpuJpegDecoder>
+{
+  std::unique_ptr<GpuJpegDecoder> d(new GpuJpegDecoder());
+  Impl & i = *d->impl_;
+  const nvjpegBackend_t b = NVJPEG_BACKEND_GPU_HYBRID;
+  if (
+    cudaStreamCreateWithFlags(&i.stream, cudaStreamNonBlocking) != cudaSuccess ||
+    // The caller sleeps until the decode is done rather than spinning on the stream.
+    cudaEventCreateWithFlags(&i.done, cudaEventBlockingSync | cudaEventDisableTiming) !=
+      cudaSuccess ||
+    nvjpegCreateEx(b, nullptr, nullptr, 0, &i.handle) != NVJPEG_STATUS_SUCCESS ||
+    nvjpegDecoderCreate(i.handle, b, &i.decoder) != NVJPEG_STATUS_SUCCESS ||
+    nvjpegDecoderStateCreate(i.handle, i.decoder, &i.state) != NVJPEG_STATUS_SUCCESS ||
+    nvjpegBufferPinnedCreate(i.handle, nullptr, &i.pinned) != NVJPEG_STATUS_SUCCESS ||
+    nvjpegBufferDeviceCreate(i.handle, nullptr, &i.buffer) != NVJPEG_STATUS_SUCCESS ||
+    nvjpegStateAttachPinnedBuffer(i.state, i.pinned) != NVJPEG_STATUS_SUCCESS ||
+    nvjpegStateAttachDeviceBuffer(i.state, i.buffer) != NVJPEG_STATUS_SUCCESS ||
+    nvjpegJpegStreamCreate(i.handle, &i.jpeg) != NVJPEG_STATUS_SUCCESS ||
+    nvjpegDecodeParamsCreate(i.handle, &i.params) != NVJPEG_STATUS_SUCCESS) {
+    error = "nvJPEG could not be initialized";
+    return nullptr;
+  }
+  return d;
+}
+
+auto GpuJpegDecoder::takes(std::string_view format) -> bool
+{
+  std::string encoding;
+  Layout l{};
+  decoded_layout(format, 3, encoding, l);
+  return l.components != 4;
+}
+
+auto GpuJpegDecoder::start(
+  const std::uint8_t * in, std::size_t n, std::string_view format, DecodedImage & image) -> bool
+{
+  Impl & i = *impl_;
+  i.started = false;
+  unsigned int width = 0;
+  unsigned int height = 0;
+  unsigned int components = 0;
+  if (
+    nvjpegJpegStreamParse(i.handle, in, n, 0, 0, i.jpeg) != NVJPEG_STATUS_SUCCESS ||
+    nvjpegJpegStreamGetFrameDimensions(i.jpeg, &width, &height) != NVJPEG_STATUS_SUCCESS ||
+    nvjpegJpegStreamGetComponentsNum(i.jpeg, &components) != NVJPEG_STATUS_SUCCESS) {
+    i.error = "nvJPEG could not read the JPEG header";
+    return false;
+  }
+  Layout l{};
+  decoded_layout(format, static_cast<int>(components), image.encoding, l);
+  if (l.components == 4) {
+    i.error = "nvJPEG does not write " + image.encoding;
+    return false;
+  }
+  const std::uint64_t step = std::uint64_t{width} * static_cast<std::uint64_t>(l.components);
+  if (width == 0 || height == 0 || step * height > kMaxDecodedBytes) {
+    i.error =
+      "the JPEG header claims " + std::to_string(width) + "x" + std::to_string(height) + " pixels";
+    return false;
+  }
+  image.width = width;
+  image.height = height;
+  image.step = static_cast<std::uint32_t>(step);
+  i.step = image.step;
+  i.height = height;
+  i.format = l.components == 1        ? NVJPEG_OUTPUT_Y
+             : l.space == JCS_EXT_RGB ? NVJPEG_OUTPUT_RGBI
+                                      : NVJPEG_OUTPUT_BGRI;
+  i.started = true;
+  return true;
+}
+
+auto GpuJpegDecoder::finish(std::uint8_t * host, void * device, void * stream) -> bool
+{
+  Impl & i = *impl_;
+  if (!i.started) {
+    i.error = "finish() without a start()";
+    return false;
+  }
+  i.started = false;
+  const std::size_t bytes = static_cast<std::size_t>(i.step) * i.height;
+  auto * s = stream != nullptr ? static_cast<cudaStream_t>(stream) : i.stream;
+  if (device == nullptr) {
+    if (bytes > i.device_size) {
+      if (i.device != nullptr) {
+        cudaFree(i.device);
+        i.device = nullptr;
+        i.device_size = 0;
+      }
+      if (cudaMalloc(&i.device, bytes) != cudaSuccess) {
+        i.error = "the device buffer for a decoded image could not be allocated";
+        return false;
+      }
+      i.device_size = bytes;
+    }
+    device = i.device;
+  }
+  nvjpegImage_t out{};
+  out.channel[0] = static_cast<unsigned char *>(device);
+  out.pitch[0] = i.step;
+  if (
+    nvjpegDecodeParamsSetOutputFormat(i.params, i.format) != NVJPEG_STATUS_SUCCESS ||
+    nvjpegDecodeJpegHost(i.handle, i.decoder, i.state, i.params, i.jpeg) != NVJPEG_STATUS_SUCCESS ||
+    nvjpegDecodeJpegTransferToDevice(i.handle, i.decoder, i.state, i.jpeg, s) !=
+      NVJPEG_STATUS_SUCCESS ||
+    nvjpegDecodeJpegDevice(i.handle, i.decoder, i.state, &out, s) != NVJPEG_STATUS_SUCCESS ||
+    cudaMemcpyAsync(host, device, bytes, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+    cudaEventRecord(i.done, s) != cudaSuccess || cudaEventSynchronize(i.done) != cudaSuccess) {
+    i.error = "nvJPEG decoding failed";
+    return false;
+  }
+  return true;
+}
+
+auto GpuJpegDecoder::error() const -> const std::string &
+{
+  return impl_->error;
+}
+#else
+struct GpuJpegDecoder::Impl
+{
+};
+GpuJpegDecoder::GpuJpegDecoder() = default;
+GpuJpegDecoder::~GpuJpegDecoder() = default;
+auto GpuJpegDecoder::create(std::string & error) -> std::unique_ptr<GpuJpegDecoder>
+{
+  error = "flux_wrapper was built without nvJPEG";
+  return nullptr;
+}
+auto GpuJpegDecoder::takes(std::string_view /*format*/) -> bool
+{
+  return false;
+}
+auto GpuJpegDecoder::start(
+  const std::uint8_t * /*in*/, std::size_t /*n*/, std::string_view /*format*/,
+  DecodedImage & /*image*/) -> bool
+{
+  return false;
+}
+auto GpuJpegDecoder::finish(std::uint8_t * /*host*/, void * /*device*/, void * /*stream*/) -> bool
+{
+  return false;
+}
+auto GpuJpegDecoder::error() const -> const std::string &
+{
+  static const std::string none = "flux_wrapper was built without nvJPEG";
+  return none;
+}
+#endif
+
 auto jpeg_format(std::string_view encoding) -> std::string
 {
   Layout l{};
@@ -623,6 +841,52 @@ auto flux_wrapper_jpeg_decode_start(
 
 auto flux_wrapper_jpeg_decode_finish(flux_wrapper::detail::JpegDecoder * d, std::uint8_t * out)
   -> int
+{
+  return d->finish(out) ? 1 : 0;
+}
+
+// nvJPEG's decoder as the libjpeg one above; null from _new when it cannot be had.
+auto flux_wrapper_jpeg_gpu_decoder_new() -> flux_wrapper::detail::GpuJpegDecoder *
+{
+  std::string unused;
+  return flux_wrapper::detail::GpuJpegDecoder::create(unused).release();
+}
+
+void flux_wrapper_jpeg_gpu_decoder_free(flux_wrapper::detail::GpuJpegDecoder * d)
+{
+  delete d;
+}
+
+auto flux_wrapper_jpeg_gpu_decoder_error(const flux_wrapper::detail::GpuJpegDecoder * d) -> const
+  char *
+{
+  return d->error().c_str();
+}
+
+auto flux_wrapper_jpeg_gpu_decoder_takes(const char * format) -> int
+{
+  return flux_wrapper::detail::GpuJpegDecoder::takes(format) ? 1 : 0;
+}
+
+auto flux_wrapper_jpeg_gpu_decode_start(
+  flux_wrapper::detail::GpuJpegDecoder * d, const std::uint8_t * in, std::size_t n,
+  const char * format, std::uint32_t * dims, char * encoding) -> int
+{
+  flux_wrapper::detail::DecodedImage image;
+  if (!d->start(in, n, format, image)) {
+    return 0;
+  }
+  dims[0] = image.width;
+  dims[1] = image.height;
+  dims[2] = image.step;
+  const std::size_t k = std::min<std::size_t>(image.encoding.size(), 31);
+  std::memcpy(encoding, image.encoding.data(), k);
+  encoding[k] = '\0';
+  return 1;
+}
+
+auto flux_wrapper_jpeg_gpu_decode_finish(
+  flux_wrapper::detail::GpuJpegDecoder * d, std::uint8_t * out) -> int
 {
   return d->finish(out) ? 1 : 0;
 }

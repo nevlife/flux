@@ -17,8 +17,7 @@ enum class Compressed { Off, OnDemand, Always };
 // Auto: nvJPEG for a frame in device memory when it can be had, the CPU otherwise.
 enum class JpegBackend { Auto, Cpu, Gpu };
 
-// SubscriptionOptions::transport of an Image subscription: Compressed takes <topic>/compressed and
-// gives each image decoded.
+// SubscriptionOptions::transport: Compressed decodes <topic>/compressed into the Image.
 enum class Transport { Raw, Compressed };
 
 namespace detail
@@ -84,6 +83,32 @@ public:
   [[nodiscard]] auto error() const -> const std::string &;
 
 private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+// nvJPEG, for the encodings it writes (rgb8, bgr8, mono8); the same output rule as JpegDecoder.
+class GpuJpegDecoder
+{
+public:
+  // Null, with why in `error`, where nvJPEG cannot be had.
+  static auto create(std::string & error) -> std::unique_ptr<GpuJpegDecoder>;
+  ~GpuJpegDecoder();
+  GpuJpegDecoder(const GpuJpegDecoder &) = delete;
+  auto operator=(const GpuJpegDecoder &) -> GpuJpegDecoder & = delete;
+  GpuJpegDecoder(GpuJpegDecoder &&) = delete;
+  auto operator=(GpuJpegDecoder &&) -> GpuJpegDecoder & = delete;
+
+  [[nodiscard]] static auto takes(std::string_view format) -> bool;
+  // As JpegDecoder's; `in` stays valid until finish(), which decodes into `device` (on `stream`)
+  // or its own buffer, then copies to `host` and sleeps until done.
+  auto start(const std::uint8_t * in, std::size_t n, std::string_view format, DecodedImage & image)
+    -> bool;
+  auto finish(std::uint8_t * host, void * device = nullptr, void * stream = nullptr) -> bool;
+  [[nodiscard]] auto error() const -> const std::string &;
+
+private:
+  GpuJpegDecoder();
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

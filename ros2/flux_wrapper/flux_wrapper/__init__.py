@@ -831,11 +831,13 @@ class Subscription:
         device="cpu",
         max_borrow=_DEFAULT_MAX_BORROW,
         transport="raw",
+        jpeg_backend="auto",
     ):
         self.callback_group = callback_group
         self._flux = None
         self._gpu = None
         self._ros = None
+        self._decoding = None
         self._rejects = [0]
         logger = node.get_logger()
         if transport not in ("raw", "compressed"):
@@ -853,7 +855,13 @@ class Subscription:
         if max_borrow < 1:
             raise ValueError("flux_wrapper: max_borrow must be >= 1")
         if transport == "compressed":
-            decode = _Decoding(logger, topic + "/compressed", callback, self._rejects)
+            if jpeg_backend not in _BACKENDS:
+                raise ValueError(
+                    f"flux_wrapper: jpeg_backend is auto, cpu or gpu, not {jpeg_backend!r}"
+                )
+            # "auto" is the CPU: a Python decoding subscription gives host memory only.
+            decode = _Decoding(logger, topic + "/compressed", callback, self._rejects, jpeg_backend)
+            self._decoding = decode
             inner = Subscription(
                 node,
                 CompressedImage,
@@ -929,6 +937,11 @@ class Subscription:
     def uses_device(self):
         """device="cuda" was asked for and is used."""
         return self._cuda
+
+    @property
+    def decodes_on_gpu(self):
+        """transport="compressed" decodes with nvJPEG (jpeg_backend="gpu")."""
+        return self._decoding is not None and self._decoding.on_gpu
 
     @property
     def rejected(self):
@@ -1020,6 +1033,15 @@ def _jpeg():
             ctypes.c_int,
         ),
         "flux_wrapper_jpeg_decode_finish": ([p, p], ctypes.c_int),
+        "flux_wrapper_jpeg_gpu_decoder_new": ([], p),
+        "flux_wrapper_jpeg_gpu_decoder_free": ([p], None),
+        "flux_wrapper_jpeg_gpu_decoder_error": ([p], ctypes.c_char_p),
+        "flux_wrapper_jpeg_gpu_decoder_takes": ([ctypes.c_char_p], ctypes.c_int),
+        "flux_wrapper_jpeg_gpu_decode_start": (
+            [p, p, sz, ctypes.c_char_p, ctypes.POINTER(u32), ctypes.c_char_p],
+            ctypes.c_int,
+        ),
+        "flux_wrapper_jpeg_gpu_decode_finish": ([p, p], ctypes.c_int),
     }
     for name, (args, res) in sigs.items():
         f = getattr(lib, name)
@@ -1067,28 +1089,51 @@ class _Pixels:
 
 class _Decoding:
     """transport="compressed": each JPEG decoded on the taking thread into a buffer used again
-    while no View holds it."""
+    while no View holds it. jpeg_backend "gpu" decodes rgb8, bgr8 and mono8 with nvJPEG."""
 
-    def __init__(self, logger, topic, callback, rejects):
+    def __init__(self, logger, topic, callback, rejects, backend):
         self._logger, self._topic, self._callback, self._rejects = logger, topic, callback, rejects
         lib = _jpeg()
         self._d = ctypes.c_void_p(lib.flux_wrapper_jpeg_decoder_new())
-        self._free = lib.flux_wrapper_jpeg_decoder_free
+        self._gpu = None
+        if backend == "gpu":
+            self._gpu = ctypes.c_void_p(lib.flux_wrapper_jpeg_gpu_decoder_new())
+            if not self._gpu:
+                lib.flux_wrapper_jpeg_decoder_free(self._d)
+                raise ValueError("flux_wrapper: nvJPEG cannot be had for jpeg_backend='gpu'")
         self._dims = (ctypes.c_uint32 * 3)()
         self._enc = ctypes.create_string_buffer(32)
         self._buf = None
+        self._last = self._d
+
+    @property
+    def on_gpu(self):
+        return bool(self._gpu)
 
     def __del__(self):
+        lib = _jpeg()
         if getattr(self, "_d", None):
-            self._free(self._d)
+            lib.flux_wrapper_jpeg_decoder_free(self._d)
+        if getattr(self, "_gpu", None):
+            lib.flux_wrapper_jpeg_gpu_decoder_free(self._gpu)
 
     def __call__(self, v):
         lib = _jpeg()
         meta = v.without_data()
         data = v.data
-        if not lib.flux_wrapper_jpeg_decode_start(
-            self._d, _address(data), len(data), meta.format.encode(), self._dims, self._enc
-        ):
+        fmt = meta.format.encode()
+        gpu = self._gpu and lib.flux_wrapper_jpeg_gpu_decoder_takes(fmt)
+        start, finish, d = (
+            (
+                lib.flux_wrapper_jpeg_gpu_decode_start,
+                lib.flux_wrapper_jpeg_gpu_decode_finish,
+                self._gpu,
+            )
+            if gpu
+            else (lib.flux_wrapper_jpeg_decode_start, lib.flux_wrapper_jpeg_decode_finish, self._d)
+        )
+        self._last = d
+        if not start(d, _address(data), len(data), fmt, self._dims, self._enc):
             self._reject()
             return
         width, height, step = self._dims
@@ -1096,7 +1141,7 @@ class _Decoding:
         # The callback's View is the other holder; a held one keeps the buffer past it.
         if self._buf is None or len(self._buf) != n or sys.getrefcount(self._buf) > 2:
             self._buf = np.empty(n, np.uint8)
-        if not lib.flux_wrapper_jpeg_decode_finish(self._d, self._buf.ctypes.data):
+        if not finish(d, self._buf.ctypes.data):
             self._reject()
             return
         m = Image(header=meta.header, height=height, width=width, step=step)
@@ -1106,7 +1151,13 @@ class _Decoding:
     def _reject(self):
         self._rejects[0] += 1
         if self._rejects[0] == 1:
-            why = _jpeg().flux_wrapper_jpeg_decoder_error(self._d).decode()
+            lib = _jpeg()
+            error = (
+                lib.flux_wrapper_jpeg_gpu_decoder_error
+                if self._last is self._gpu
+                else lib.flux_wrapper_jpeg_decoder_error
+            )
+            why = error(self._last).decode()
             self._logger.error(
                 f"{self._topic}: skipped an image that did not decode: {why}; later ones are "
                 "counted in rejected, not logged"

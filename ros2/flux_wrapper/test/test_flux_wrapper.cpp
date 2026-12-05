@@ -2885,3 +2885,69 @@ TEST_F(WrapperTest, DecimatedTakesOnlyPointCloudsWithAnXyz)
   EXPECT_EQ(got, 0);
   EXPECT_EQ(pub.decimator()->decimated(), 0U);
 }
+
+TEST(Jpeg, TheGpuDecoderGivesWhatTheCpuDecoderGives)
+{
+  SKIP_WITHOUT_CUDA();
+  std::string why;
+  auto gpu = flux_wrapper::detail::GpuJpegDecoder::create(why);
+  if (!gpu) {
+    GTEST_SKIP() << why;
+  }
+  auto e = flux_wrapper::detail::JpegEncoder::create(flux_wrapper::JpegBackend::Cpu, why);
+  ASSERT_TRUE(e) << why;
+  for (const std::string enc : {"rgb8", "bgr8", "mono8"}) {
+    const std::vector<std::uint8_t> jpeg = encode(*e, gradient_image(enc, 8));
+    const std::string format = flux_wrapper::detail::jpeg_format(enc);
+    ASSERT_TRUE(flux_wrapper::detail::GpuJpegDecoder::takes(format));
+    flux_wrapper::detail::DecodedImage image;
+    ASSERT_TRUE(gpu->start(jpeg.data(), jpeg.size(), format, image)) << gpu->error();
+    EXPECT_EQ(image.encoding, enc);
+    EXPECT_EQ(image.width, kJpegW);
+    std::vector<std::uint8_t> out(static_cast<std::size_t>(image.step) * image.height);
+    ASSERT_TRUE(gpu->finish(out.data())) << gpu->error();
+    EXPECT_LE(jpeg_error(as_decoded(out.data(), kJpegW, kJpegH, image.step, enc)), 8) << enc;
+  }
+  EXPECT_FALSE(flux_wrapper::detail::GpuJpegDecoder::takes("bgra8; jpeg compressed bgr8"));
+  const std::vector<std::uint8_t> junk(100, 7);
+  flux_wrapper::detail::DecodedImage image;
+  EXPECT_FALSE(gpu->start(junk.data(), junk.size(), "rgb8; jpeg compressed bgr8", image));
+}
+
+// jpeg_backend Gpu decodes host images with nvJPEG; bgra8, which it does not write, on the CPU.
+TEST_F(WrapperTest, AGpuDecodingSubscriptionGivesTheImage)
+{
+  SKIP_WITHOUT_CUDA();
+  std::string why;
+  if (!flux_wrapper::detail::GpuJpegDecoder::create(why)) {
+    GTEST_SKIP() << why;
+  }
+  for (const std::string enc : {"rgb8", "bgra8"}) {
+    std::optional<Image> got;
+    std::atomic<bool> done{false};
+    flux_wrapper::SubscriptionOptions so;
+    so.transport = flux_wrapper::Transport::Compressed;
+    so.jpeg_backend = flux_wrapper::JpegBackend::Gpu;
+    const std::string topic = "gpu_decoded_" + enc;
+    flux_wrapper::Subscription<Image> sub(
+      node(), topic, rclcpp::QoS(4),
+      [&](const flux_wrapper::View<Image> & v) {
+        if (!done) {
+          got = v.to_msg();
+          done = true;
+        }
+      },
+      so);
+    EXPECT_TRUE(sub.decodes_on_gpu());
+    flux_wrapper::PublisherOptions options;
+    options.compressed = flux_wrapper::Compressed::Always;
+    options.jpeg_backend = flux_wrapper::JpegBackend::Cpu;
+    flux_wrapper::Publisher<Image> pub(node(), topic, rclcpp::QoS(4), options);
+    const Image m = gradient_image(enc, 0);
+    run_until(done, [&] { EXPECT_TRUE(pub.publish(m)); });
+    ASSERT_TRUE(got) << enc;
+    EXPECT_EQ(got->encoding, enc);
+    EXPECT_LE(jpeg_error(as_decoded(got->data.data(), kJpegW, kJpegH, got->step, enc)), 8) << enc;
+    EXPECT_EQ(sub.rejected(), 0U);
+  }
+}

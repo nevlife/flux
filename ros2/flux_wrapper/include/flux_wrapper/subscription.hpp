@@ -56,10 +56,14 @@ struct SubscriptionOptions
   // none free is skipped. flux's QoS default.
   std::uint32_t max_borrow = detail::default_max_borrow();
   // Image only. Compressed subscribes to <topic>/compressed, image_transport's JPEG topic or a
-  // PublisherOptions::compressed channel, and gives each image decoded on the CPU, in the encoding
-  // its format names (rgb8, bgr8, rgba8, bgra8, mono8). An image that does not decode is skipped
-  // and counted in rejected().
+  // PublisherOptions::compressed channel, and gives each image decoded, in the encoding its format
+  // names (rgb8, bgr8, rgba8, bgra8, mono8). An image that does not decode is skipped and counted
+  // in rejected().
   Transport transport = Transport::Raw;
+  // Transport::Compressed's decoder: Cpu (libjpeg-turbo), Gpu (nvJPEG, for rgb8, bgr8 and mono8;
+  // the CPU decodes the others), or Auto: nvJPEG with Device::Cuda, the CPU otherwise. Gpu throws
+  // std::invalid_argument at construction where nvJPEG cannot be had.
+  JpegBackend jpeg_backend = JpegBackend::Auto;
 };
 
 namespace detail
@@ -160,6 +164,23 @@ public:
     return pool;
   }
 
+  // A free buffer of n bytes to write on its stream. Empty when every buffer is held or the
+  // buffer could not grow.
+  auto lease(std::size_t n) -> Lease
+  {
+    for (std::size_t i = 0; i < bufs_.size(); ++i) {
+      if (busy_[i].exchange(true, std::memory_order_acquire)) {
+        continue;
+      }
+      const void * d = bufs_[i]->reserve(n != 0 ? n : 1);
+      if (d == nullptr) {
+        busy_[i].store(false, std::memory_order_release);
+        return {};
+      }
+      return {shared_from_this(), i, d};
+    }
+    return {};
+  }
   // Copies n bytes to a free buffer. Empty when every buffer is held or the copy failed.
   auto upload(const std::uint8_t * src, std::size_t n) -> Lease
   {
@@ -198,10 +219,20 @@ struct StagedMessage
 class Decoding
 {
 public:
-  Decoding(rclcpp::Logger logger, std::string topic)
+  Decoding(rclcpp::Logger logger, std::string topic, JpegBackend backend, bool cuda)
   : logger_(std::move(logger)), topic_(std::move(topic))
   {
+    if (backend == JpegBackend::Gpu || (backend == JpegBackend::Auto && cuda)) {
+      std::string why;
+      gpu_ = GpuJpegDecoder::create(why);
+      if (!gpu_ && backend == JpegBackend::Gpu) {
+        throw std::invalid_argument("flux_wrapper: " + why);
+      }
+    }
   }
+
+  // nvJPEG decodes this subscription's images.
+  [[nodiscard]] auto gpu() const noexcept -> bool { return gpu_ != nullptr; }
 
   template <class SinkT>
   void operator()(const View<sensor_msgs::msg::CompressedImage> & v, const SinkT & sink)
@@ -210,19 +241,43 @@ public:
       image_ = std::make_shared<sensor_msgs::msg::Image>();
     }
     const auto in = v.data();
-    if (!decoder_.decode(in.data(), in.size(), v.format(), meta_, image_->data)) {
+    const std::string_view format = v.format();
+    if (gpu_ && GpuJpegDecoder::takes(format)) {
+      if (!gpu_->start(in.data(), in.size(), format, meta_)) {
+        reject(gpu_->error());
+        return;
+      }
+      const std::size_t bytes = static_cast<std::size_t>(meta_.step) * meta_.height;
+      image_->data.resize(bytes);
+#ifdef FLUX_WRAPPER_CUDA
+      if (pool) {
+        StagingPool::Lease lease = pool->lease(bytes);
+        // The lease's buffer is this decode's until the View that reads it goes.
+        if (
+          !lease ||
+          !gpu_->finish(image_->data.data(), const_cast<void *>(lease.device()), lease.stream())) {
+          reject(lease ? gpu_->error() : "its max_borrow device buffers are held");
+          return;
+        }
+        fill(v);
+        sink(
+          StagedMessage<sensor_msgs::msg::Image>{image_, std::move(lease)},
+          [](const StagedMessage<sensor_msgs::msg::Image> & s) {
+            return View<sensor_msgs::msg::Image>(*s.msg, s.lease.device(), s.lease.stream());
+          });
+        return;
+      }
+#endif
+      if (!gpu_->finish(image_->data.data())) {
+        reject(gpu_->error());
+        return;
+      }
+    } else if (!decoder_.decode(in.data(), in.size(), format, meta_, image_->data)) {
       reject(decoder_.error());
       return;
     }
-    image_->header.stamp = v.stamp();
-    image_->header.frame_id = v.frame_id();
-    image_->height = meta_.height;
-    image_->width = meta_.width;
-    image_->step = meta_.step;
-    image_->encoding = meta_.encoding;
-    image_->is_bigendian = 0;
+    fill(v);
 #ifdef FLUX_WRAPPER_CUDA
-    // shortcut: decoded on the CPU and copied to the device; nvJPEG could decode on the device.
     if (pool) {
       StagingPool::Lease lease = pool->upload(image_->data.data(), image_->data.size());
       if (!lease) {
@@ -254,6 +309,17 @@ public:
 #endif
 
 private:
+  void fill(const View<sensor_msgs::msg::CompressedImage> & v)
+  {
+    image_->header.stamp = v.stamp();
+    image_->header.frame_id = v.frame_id();
+    image_->height = meta_.height;
+    image_->width = meta_.width;
+    image_->step = meta_.step;
+    image_->encoding = meta_.encoding;
+    image_->is_bigendian = 0;
+  }
+
   void reject(const std::string & why)
   {
     if (rejected_.fetch_add(1, std::memory_order_relaxed) == 0) {
@@ -268,6 +334,7 @@ private:
   rclcpp::Logger logger_;
   std::string topic_;
   JpegDecoder decoder_;
+  std::unique_ptr<GpuJpegDecoder> gpu_;
   DecodedImage meta_;
   std::shared_ptr<sensor_msgs::msg::Image> image_;
   std::atomic<std::uint64_t> rejected_{0};
@@ -320,6 +387,11 @@ public:
 
   // Device::Cuda was asked for and is used.
   [[nodiscard]] auto uses_device() const noexcept -> bool { return device_; }
+  // Transport::Compressed decodes with nvJPEG (SubscriptionOptions::jpeg_backend).
+  [[nodiscard]] auto decodes_on_gpu() const noexcept -> bool
+  {
+    return decoding_ && decoding_->gpu();
+  }
 
   // Frames of a Device::Cuda publisher skipped for a bad aux header, and with
   // Transport::Compressed images that did not decode; the first is logged.
@@ -460,7 +532,8 @@ private:
     const SubscriptionOptions & options, [[maybe_unused]] bool cuda)
   {
     const std::string name = topic + "/compressed";
-    decoding_ = std::make_shared<detail::Decoding>(node.get_logger(), name);
+    decoding_ =
+      std::make_shared<detail::Decoding>(node.get_logger(), name, options.jpeg_backend, cuda);
 #ifdef FLUX_WRAPPER_CUDA
     if (cuda) {
       decoding_->pool = detail::StagingPool::create(options.max_borrow);
