@@ -1468,3 +1468,23 @@ def test_a_gpu_decoding_subscription_gives_the_image(node):
         assert jpeg_error(data, enc, step) <= 8, enc
         assert sub.rejected == 0
         pub.set_compressed("off")
+
+
+def test_a_compressor_works_on_a_node_nobody_spins(node):
+    """A publishing loop that never spins its node still gets <topic>/compressed: the compressor
+    takes the images on a thread, and on the ROS path a node, of its own."""
+    viewer = Node("viewer", namespace=node.get_namespace(), context=node.context)
+    got, done = [], threading.Event()
+
+    def on_image(v):
+        if not done.is_set():
+            got.append(v.encoding)
+            done.set()
+
+    sub = flux_wrapper.Subscription(viewer, Image, "py_unspun", on_image, 4, transport="compressed")
+    pub = flux_wrapper.Publisher(node, Image, "py_unspun", 4, compressed="always")
+    m = gradient_image("rgb8")
+    run_until(viewer, sub, done, lambda: pub.publish(m))
+    assert got == ["rgb8"]
+    pub.set_compressed("off")
+    viewer.destroy_node()

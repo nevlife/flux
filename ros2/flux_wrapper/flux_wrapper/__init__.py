@@ -9,6 +9,7 @@ import array
 import ctypes
 import functools
 import importlib
+import itertools
 import keyword
 import os
 import sys
@@ -18,6 +19,7 @@ import numpy as np
 from ament_index_python.packages import PackageNotFoundError as _PackageNotFoundError
 from ament_index_python.packages import get_package_prefix as _get_package_prefix
 from ament_index_python.resources import has_resource as _has_resource_in
+import rclpy
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.qos import QoSProfile
 from rclpy.qos import ReliabilityPolicy
@@ -1167,10 +1169,13 @@ class _Decoding:
 class _DerivedTopic:
     """A topic made from another on a thread of its own, as C++ detail::DerivedTopic: only the
     latest message is used when the thread falls behind, and each once however many subscribe to
-    the output. On the flux path that thread also takes the messages, from its own flux executor;
-    on the ROS path the node's executor hands them over, so the node is spun. mode "on_demand"
-    works only while the output topic has a subscriber. close() stops it. A subclass sets its own
-    state, then calls this __init__, and implements _use(view)."""
+    the output. That thread takes the messages itself: on the flux path from a flux executor of
+    its own, on the ROS path from a node of its own (`<node>_derived_<n>`, in the node's namespace
+    and context), so the node needs no spinning. mode "on_demand" works only while the output topic
+    has a subscriber. close() stops it. A subclass sets its own state, then calls this __init__,
+    and implements _use(view)."""
+
+    _count = itertools.count()
 
     def __init__(self, node, in_type, in_topic, out_type, out_topic, mode, mirror_to_ros, qos):
         _check_mode(mode)
@@ -1181,18 +1186,29 @@ class _DerivedTopic:
         self._failed_logged = False
         self._out = Publisher(node, out_type, out_topic, qos, mirror_to_ros=mirror_to_ros)
         self._closed = False
+        self._own = None
         best_effort = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
         if use_flux():
             self._in = Subscription(node, in_type, in_topic, self._take, best_effort, max_borrow=1)
             self._ex = Executor()
             self._ex.add(self._in)
-            self._thread = threading.Thread(target=self._ex.spin, daemon=True)
         else:
-            self._latest = None
-            self._cv = threading.Condition()
-            self._in = Subscription(node, in_type, in_topic, self._hand_over, best_effort)
-            self._ex = None
-            self._thread = threading.Thread(target=self._work, daemon=True)
+            # rclpy has no executor of one callback group, and the node's own executor may never
+            # spin (a publishing loop), so the subscription lives on a node of this thread's.
+            name = f"{node.get_name()}_derived_{next(_DerivedTopic._count)}"
+            self._own = rclpy.create_node(
+                name,
+                namespace=node.get_namespace(),
+                context=node.context,
+                start_parameter_services=False,
+                enable_rosout=False,
+            )
+            self._in = Subscription(
+                self._own, in_type, node.resolve_topic_name(in_topic), self._take, best_effort
+            )
+            self._ex = SingleThreadedExecutor(context=node.context)
+            self._ex.add_node(self._own)
+        self._thread = threading.Thread(target=self._ex.spin, daemon=True)
         self._thread.start()
 
     def close(self):
@@ -1200,14 +1216,13 @@ class _DerivedTopic:
         if self._closed:
             return
         self._closed = True
-        if self._ex is not None:
+        if self._own is None:
             self._ex.cancel()
         else:
-            with self._cv:
-                self._cv.notify()
+            self._ex.shutdown(timeout_sec=0)
         self._thread.join()
-        if self._in._ros is not None:
-            self._in._ros.destroy()
+        if self._own is not None:
+            self._own.destroy_node()
         if self._out._ros is not None:
             self._out._ros.destroy()
         self._out._flux = None
@@ -1231,21 +1246,6 @@ class _DerivedTopic:
     def _take(self, v):
         if self.running:
             self._use(v)
-
-    def _hand_over(self, v):
-        with self._cv:
-            self._latest = v
-            self._cv.notify()
-
-    def _work(self):
-        while True:
-            with self._cv:
-                while self._latest is None and not self._closed:
-                    self._cv.wait()
-                if self._closed:
-                    return
-                v, self._latest = self._latest, None
-            self._take(v)
 
     def _fail(self, what, why):
         if not self._failed_logged:
