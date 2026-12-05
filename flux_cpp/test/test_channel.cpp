@@ -172,6 +172,31 @@ TEST(Channel, FailuresCarryTheirStatus)
   EXPECT_EQ(status_of(open, typed), flux::Status::Mismatch);
 }
 
+// An executor attaches a subscription with no publisher on every pass: that is an empty result,
+// not a thrown Error. Any other refusal still throws.
+TEST(Channel, OpenIfReadyIsEmptyUntilAPublisherIsUp)
+{
+  using flux::detail::Channel;
+  const std::string name = unique_name("ifready");
+  const flux::detail::Watch watch(name);
+  EXPECT_FALSE(Channel::open_if_ready(watch, flux::kNoSchema, flux::QoS{}));
+  auto pub = Channel::create(name, 64, 2);
+  std::optional<Channel> sub = Channel::open_if_ready(watch, flux::kNoSchema, flux::QoS{});
+  ASSERT_TRUE(sub);
+  EXPECT_EQ(pub.publish("abc", 3), flux::Published::Ok);
+  EXPECT_EQ(text(sub->take()), "abc");
+
+  const std::string typed = unique_name("ifready_typed", 7);
+  const flux::detail::Watch typed_watch(typed);
+  auto pub7 = Channel::create(typed, 64, 2, 7);
+  try {
+    (void)Channel::open_if_ready(typed_watch, flux::kNoSchema, flux::QoS{});
+    FAIL() << "a fingerprint mismatch was not thrown";
+  } catch (const flux::Error & e) {
+    EXPECT_EQ(e.status(), flux::Status::Mismatch);
+  }
+}
+
 TEST(Channel, ThePublisherSetsHowManyProcessesMaySubscribe)
 {
   const std::string name = unique_name("maxsubs");

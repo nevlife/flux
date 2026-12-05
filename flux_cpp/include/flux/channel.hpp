@@ -749,6 +749,21 @@ public:
       watch.raw(), fingerprint, qos.q_, static_cast<std::int32_t>(mem), stream.raw(), &ch));
     return Channel(ch);
   }
+  // As open(watch, ...), empty instead of Error(NotReady) while no publisher is up: an executor
+  // asks on every pass, and a throw each time costs more than the attach.
+  static auto open_if_ready(
+    const Watch & watch, std::uint64_t fingerprint, const QoS & qos, MemoryPolicy mem = {},
+    const gpu::Stream & stream = {}) -> std::optional<Channel>
+  {
+    flux_channel * ch = nullptr;
+    const flux_status st = flux_channel_open_watched(
+      watch.raw(), fingerprint, qos.q_, static_cast<std::int32_t>(mem), stream.raw(), &ch);
+    if (st == FLUX_NOT_READY) {
+      return std::nullopt;
+    }
+    detail::check(st);
+    return Channel(ch);
+  }
 
   ~Channel() { flux_channel_free(ch_); }
   Channel(Channel && o) noexcept : ch_(o.ch_) { o.ch_ = nullptr; }

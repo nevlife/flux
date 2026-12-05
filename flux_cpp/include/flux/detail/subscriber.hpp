@@ -327,7 +327,12 @@ private:
         if (!watch_) {
           watch_.emplace(signpost_);
         }
-        ch_.emplace(Channel::open(*watch_, fingerprint_, qos_, mem_, stream_));
+        std::optional<Channel> ch =
+          Channel::open_if_ready(*watch_, fingerprint_, qos_, mem_, stream_);
+        if (!ch) {
+          return false;
+        }
+        ch_.emplace(std::move(*ch));
       } catch (const Error & e) {
         if (e.status() == Status::NotReady) {
           return false;
