@@ -103,7 +103,10 @@ if(BUILD_TESTING)
   ament_add_gtest_executable(test_flux_wrapper test/test_flux_wrapper.cpp)
   # libjpeg decodes what the compressor encoded.
   target_link_libraries(test_flux_wrapper flux_wrapper ${flux_wrapper_test_msgs_TARGETS} JPEG::JPEG)
-  target_compile_options(test_flux_wrapper PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  # The test replaces operator new and delete with malloc and free; once optimized, GCC inlines them
+  # and takes each delete for a free of a new.
+  target_compile_options(test_flux_wrapper PRIVATE -Wall -Wextra -Wpedantic -Werror
+    -Wno-mismatched-new-delete)
   # Each run switch the build can take; a build without flux takes only the ROS path.
   set(runs 0)
   if(FLUX_WRAPPER_WITH_FLUX)
