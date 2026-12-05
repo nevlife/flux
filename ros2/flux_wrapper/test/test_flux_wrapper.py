@@ -1332,3 +1332,105 @@ def test_compressed_takes_only_images(node):
         )
     with pytest.raises(ValueError):
         flux_wrapper.Publisher(node, Image, "py_bad_mode", 1, compressed="sometimes")
+
+
+def lattice(rows=7):
+    """As C++: a 10 x 10 x 10 lattice 0.05 m apart, x y z intensity FLOAT32, intensity the point's
+    index, in `rows` padded rows, then a point of NaN x."""
+    i = np.arange(1000)
+    pts = np.stack(
+        [0.05 * (i % 10) + 0.01, 0.05 * (i // 10 % 10) + 0.01, 0.05 * (i // 100) + 0.01, i], axis=1
+    ).astype(np.float32)
+    pts = np.concatenate([pts, np.array([[np.nan, 0, 0, -1]], np.float32)])
+    width = len(pts) // rows
+    row_step = width * 16 + 8
+    data = np.zeros(row_step * rows, np.uint8)
+    for r in range(rows):
+        data[r * row_step : r * row_step + width * 16] = (
+            pts[r * width : (r + 1) * width].view(np.uint8).ravel()
+        )
+    fields = [
+        PointField(name=n, offset=4 * k, datatype=PointField.FLOAT32, count=1)
+        for k, n in enumerate(("x", "y", "z", "intensity"))
+    ]
+    return PointCloud2(
+        header=header(9, "lidar"),
+        height=rows,
+        width=width,
+        fields=fields,
+        point_step=16,
+        row_step=row_step,
+        data=data.tobytes(),
+        is_dense=False,
+    )
+
+
+@pytest.mark.parametrize("method,want", [("voxel", 125), ("stride", 100)])
+def test_decimated_publishes_fewer_points_on_its_own_topic(node, method, want):
+    got, done = [], threading.Event()
+
+    def on_cloud(v):
+        if not done.is_set():
+            got.append(v.to_msg())
+            done.set()
+
+    topic = f"py_{method}_cloud"
+    sub = flux_wrapper.Subscription(node, PointCloud2, topic + "/decimated", on_cloud, 4)
+    pub = flux_wrapper.Publisher(
+        node, PointCloud2, topic, 4, decimated="always", decimation=method, voxel_size=0.1
+    )
+    m = lattice()
+    run_until(node, sub, done, lambda: pub.publish(m))
+    assert got
+    out = got[0]
+    assert (out.width, out.height, out.point_step, out.row_step) == (want, 1, 16, want * 16)
+    assert out.is_dense
+    assert [f.name for f in out.fields] == ["x", "y", "z", "intensity"]
+    assert (out.header.stamp.sec, out.header.frame_id) == (9, "lidar")
+    idx = np.frombuffer(bytes(out.data), np.float32).reshape(-1, 4)[:, 3].astype(int)
+    if method == "stride":
+        assert list(idx) == list(range(0, 1000, 10))
+    else:
+        assert all(k % 2 == 0 and k // 10 % 2 == 0 and k // 100 % 2 == 0 for k in idx)
+    assert pub.decimator.decimated > 0
+    pub.set_decimated("off")
+    assert pub.decimator is None
+
+
+def test_on_demand_decimates_only_while_the_decimated_topic_has_a_subscriber(node):
+    pub = flux_wrapper.Publisher(node, PointCloud2, "py_dec_on_demand", 4)
+    decimator = flux_wrapper.CloudDecimator(node, "py_dec_on_demand", mode="on_demand")
+    m = lattice(1)
+    never, sent = threading.Event(), [0]
+
+    def send():
+        pub.publish(m)
+        sent[0] += 1
+        if sent[0] >= 30:
+            never.set()
+
+    run_until(node, None, never, send)
+    assert decimator.decimated == 0
+    assert not decimator.decimating
+    done = threading.Event()
+    sub = flux_wrapper.Subscription(
+        node,
+        PointCloud2,
+        "py_dec_on_demand/decimated",
+        lambda v: v.width == 125 and done.set(),
+        4,
+    )
+    run_until(node, sub, done, lambda: pub.publish(m))
+    assert done.is_set()
+    decimator.close()
+
+
+def test_decimated_takes_only_point_clouds(node):
+    with pytest.raises(ValueError):
+        flux_wrapper.Publisher(node, Image, "py_not_a_cloud", 1, decimated="always")
+    with pytest.raises(ValueError):
+        flux_wrapper.Publisher(
+            node, PointCloud2, "py_bad_voxel", 1, decimated="always", voxel_size=0
+        )
+    with pytest.raises(ValueError):
+        flux_wrapper.Publisher(node, PointCloud2, "py_bad_method", 1, decimation="random")

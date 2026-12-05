@@ -28,6 +28,7 @@ from sensor_msgs.msg import PointField
 from std_msgs.msg import Header
 
 __all__ = [
+    "CloudDecimator",
     "Executor",
     "ImageCompressor",
     "Loan",
@@ -418,11 +419,16 @@ class Publisher:
         compressed="off",
         jpeg_quality=95,
         jpeg_backend="auto",
+        decimated="off",
+        decimation="voxel",
+        voxel_size=0.1,
+        decimation_stride=10,
     ):
         self._type = msg_type
         self._flux = None
         self._ros = None
         self._compressor = None
+        self._decimator = None
         self._logger = node.get_logger()
         self._fault_logged = False
         self._device_logged = False
@@ -479,6 +485,43 @@ class Publisher:
             self.set_compressed(compressed)
         elif compressed != "off":
             raise ValueError("flux_wrapper: compressed takes sensor_msgs/Image only")
+        self._decimator = None
+        self._make_decimator = None
+        if msg_type is PointCloud2:
+            _check_decimation(decimation, voxel_size, decimation_stride)
+            self._make_decimator = functools.partial(
+                CloudDecimator,
+                node,
+                topic,
+                method=decimation,
+                voxel_size=voxel_size,
+                stride=decimation_stride,
+                mirror_to_ros=mirror_to_ros,
+                qos=qos,
+            )
+            self.set_decimated(decimated)
+        elif decimated != "off":
+            raise ValueError("flux_wrapper: decimated takes sensor_msgs/PointCloud2 only")
+
+    def set_decimated(self, mode):
+        """PointCloud2 only: starts ("on_demand", "always"), changes or stops ("off")
+        <topic>/decimated, fewer points for a viewer (CloudDecimator)."""
+        if self._make_decimator is None:
+            raise ValueError("flux_wrapper: decimated takes sensor_msgs/PointCloud2 only")
+        _check_mode(mode, off=True)
+        if mode == "off":
+            if self._decimator is not None:
+                self._decimator.close()
+                self._decimator = None
+        elif self._decimator is not None:
+            self._decimator.set_mode(mode)
+        else:
+            self._decimator = self._make_decimator(mode=mode)
+
+    @property
+    def decimator(self):
+        """The CloudDecimator of decimated, or None."""
+        return self._decimator
 
     def set_compressed(self, mode):
         """Image only: starts ("on_demand", "always"), changes or stops ("off") <topic>/compressed,
@@ -549,14 +592,15 @@ class Publisher:
         return _OK
 
     def get_subscription_count(self):
-        """The flux path counts subscribing processes. With compressed, the compressor counts as
-        one while it encodes."""
+        """The flux path counts subscribing processes. With compressed or decimated, that thread
+        counts as one while it works."""
         if self._flux is not None:
             n = self._flux.subscriber_count
         else:
             n = self._ros.get_subscription_count()
-        if self._compressor is not None and n and not self._compressor.encoding:
-            n -= 1
+        for derived in (self._compressor, self._decimator):
+            if derived is not None and n and not derived.running:
+                n -= 1
         return n
 
     def _commit_gpu(self, loan):
@@ -1069,14 +1113,113 @@ class _Decoding:
             )
 
 
-class ImageCompressor:
+class _DerivedTopic:
+    """A topic made from another on a thread of its own, as C++ detail::DerivedTopic: only the
+    latest message is used when the thread falls behind, and each once however many subscribe to
+    the output. On the flux path that thread also takes the messages, from its own flux executor;
+    on the ROS path the node's executor hands them over, so the node is spun. mode "on_demand"
+    works only while the output topic has a subscriber. close() stops it. A subclass sets its own
+    state, then calls this __init__, and implements _use(view)."""
+
+    def __init__(self, node, in_type, in_topic, out_type, out_topic, mode, mirror_to_ros, qos):
+        _check_mode(mode)
+        self._mode = mode
+        self._topic = out_topic
+        self._logger = node.get_logger()
+        self._produced = 0
+        self._failed_logged = False
+        self._out = Publisher(node, out_type, out_topic, qos, mirror_to_ros=mirror_to_ros)
+        self._closed = False
+        best_effort = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+        if use_flux():
+            self._in = Subscription(node, in_type, in_topic, self._take, best_effort, max_borrow=1)
+            self._ex = Executor()
+            self._ex.add(self._in)
+            self._thread = threading.Thread(target=self._ex.spin, daemon=True)
+        else:
+            self._latest = None
+            self._cv = threading.Condition()
+            self._in = Subscription(node, in_type, in_topic, self._hand_over, best_effort)
+            self._ex = None
+            self._thread = threading.Thread(target=self._work, daemon=True)
+        self._thread.start()
+
+    def close(self):
+        """Stops the thread and the output topic's publisher."""
+        if self._closed:
+            return
+        self._closed = True
+        if self._ex is not None:
+            self._ex.cancel()
+        else:
+            with self._cv:
+                self._cv.notify()
+        self._thread.join()
+        if self._in._ros is not None:
+            self._in._ros.destroy()
+        if self._out._ros is not None:
+            self._out._ros.destroy()
+        self._out._flux = None
+        self._in._flux = None
+        self._ex = None
+
+    def set_mode(self, mode):
+        _check_mode(mode)
+        self._mode = mode
+
+    @property
+    def mode(self):
+        return self._mode
+
+    @property
+    def running(self):
+        """Whether messages are being used: always, or on_demand while the output topic has a
+        subscriber."""
+        return self._mode == "always" or self._out.get_subscription_count() != 0
+
+    def _take(self, v):
+        if self.running:
+            self._use(v)
+
+    def _hand_over(self, v):
+        with self._cv:
+            self._latest = v
+            self._cv.notify()
+
+    def _work(self):
+        while True:
+            with self._cv:
+                while self._latest is None and not self._closed:
+                    self._cv.wait()
+                if self._closed:
+                    return
+                v, self._latest = self._latest, None
+            self._take(v)
+
+    def _fail(self, what, why):
+        if not self._failed_logged:
+            self._failed_logged = True
+            self._logger.error(f"{self._topic}: {what}: {why}; later ones are not logged")
+
+    def _publish(self, meta, src, n):
+        """meta (a message without data) and n bytes at address src as its data."""
+        loan = self._out.loan()
+        if not loan:
+            return
+        loan.set_from(meta)
+        buf = loan.alloc_data(n)
+        if buf is None:
+            return
+        ctypes.memmove(buf.ctypes.data, src, n)
+        if self._out.publish(loan):
+            self._produced += 1
+
+
+class ImageCompressor(_DerivedTopic):
     """Encodes the images of a topic as JPEG into <topic>/compressed, a sensor_msgs/CompressedImage
     in image_transport's compressed format, as C++ flux_wrapper::ImageCompressor and with its
-    encoder. It encodes on a thread of its own, only the latest image when it falls behind, and
-    once however many subscribe. On the flux path that thread also takes the images, from its own
-    flux executor; on the ROS path the node's executor hands them over. mode "on_demand" encodes
-    only while the compressed topic has a subscriber. It takes rgb8, bgr8, rgba8, bgra8 and mono8;
-    another encoding is logged once and not encoded. close() stops it.
+    encoder, on a thread of its own (see _DerivedTopic). It takes rgb8, bgr8, rgba8, bgra8 and
+    mono8; another encoding is logged once and not encoded.
     """
 
     def __init__(
@@ -1103,98 +1246,44 @@ class ImageCompressor:
             lib.flux_wrapper_jpeg_encoder_free(e)
             raise ValueError(f"flux_wrapper: {why}")
         self._e = e
-        self._mode = mode
         self._quality = jpeg_quality
-        self._topic = topic + "/compressed"
-        self._logger = node.get_logger()
-        self._encoded = 0
-        self._failed_logged = False
         self._format_of = {}
-        self._out = Publisher(node, CompressedImage, self._topic, qos, mirror_to_ros=mirror_to_ros)
-        self._closed = False
-        best_effort = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
-        if use_flux():
-            self._in = Subscription(node, Image, topic, self._encode, best_effort, max_borrow=1)
-            self._ex = Executor()
-            self._ex.add(self._in)
-            self._thread = threading.Thread(target=self._ex.spin, daemon=True)
-        else:
-            self._latest = None
-            self._cv = threading.Condition()
-            self._in = Subscription(node, Image, topic, self._hand_over, best_effort)
-            self._ex = None
-            self._thread = threading.Thread(target=self._work, daemon=True)
-        self._thread.start()
+        self._jpeg_out = ctypes.POINTER(ctypes.c_uint8)()
+        self._jpeg_len = ctypes.c_size_t()
+        super().__init__(
+            node, Image, topic, CompressedImage, topic + "/compressed", mode, mirror_to_ros, qos
+        )
 
     def close(self):
-        """Stops the thread and the compressed topic's publisher."""
-        if self._closed:
-            return
-        self._closed = True
-        if self._ex is not None:
-            self._ex.cancel()
-        else:
-            with self._cv:
-                self._cv.notify()
-        self._thread.join()
-        if self._in._ros is not None:
-            self._in._ros.destroy()
-        if self._out._ros is not None:
-            self._out._ros.destroy()
-        self._out._flux = None
-        self._in._flux = None
-        _jpeg().flux_wrapper_jpeg_encoder_free(self._e)
-
-    def set_mode(self, mode):
-        _check_mode(mode)
-        self._mode = mode
+        if not self._closed:
+            super().close()
+            _jpeg().flux_wrapper_jpeg_encoder_free(self._e)
 
     def set_jpeg_quality(self, quality):
         _check_quality(quality)
         self._quality = quality
 
     @property
-    def mode(self):
-        return self._mode
-
-    @property
     def encoding(self):
-        """Whether images are being encoded: always, or on_demand while the compressed topic has a
-        subscriber."""
-        return self._mode == "always" or self._out.get_subscription_count() != 0
+        """Whether images are being encoded."""
+        return self.running
 
     @property
     def encoded(self):
-        return self._encoded
+        return self._produced
 
-    def _hand_over(self, v):
-        with self._cv:
-            self._latest = v
-            self._cv.notify()
-
-    def _work(self):
-        while True:
-            with self._cv:
-                while self._latest is None and not self._closed:
-                    self._cv.wait()
-                if self._closed:
-                    return
-                v, self._latest = self._latest, None
-            self._encode(v)
-
-    def _encode(self, v):
-        if not self.encoding:
-            return
+    def _use(self, v):
         enc = v.encoding
         fmt = self._format_of.get(enc)
         if fmt is None:
             fmt = self._format_of[enc] = _jpeg_format(enc)
+        if not fmt:
+            self._fail("an image was not compressed", f"encoding '{enc}' is not taken")
+            return
         lib = _jpeg()
-        out, n = ctypes.POINTER(ctypes.c_uint8)(), ctypes.c_size_t()
-        data = v.data
-        ok = bool(fmt) and lib.flux_wrapper_jpeg_encode(
+        if not lib.flux_wrapper_jpeg_encode(
             self._e,
-            _address(data),
+            _address(v.data),
             0,
             None,
             v.width,
@@ -1202,28 +1291,157 @@ class ImageCompressor:
             v.step,
             enc.encode(),
             self._quality,
-            ctypes.byref(out),
-            ctypes.byref(n),
+            ctypes.byref(self._jpeg_out),
+            ctypes.byref(self._jpeg_len),
+        ):
+            why = lib.flux_wrapper_jpeg_encoder_error(self._e).decode()
+            self._fail("an image was not compressed", why)
+            return
+        meta = CompressedImage(header=v.header, format=fmt)
+        self._publish(meta, self._jpeg_out, self._jpeg_len.value)
+
+
+@functools.cache
+def _sampler():
+    lib = ctypes.CDLL(
+        os.path.join(_get_package_prefix("flux_wrapper"), "lib", "libflux_wrapper_cloud.so")
+    )
+    p, u32 = ctypes.c_void_p, ctypes.c_uint32
+    lib.flux_wrapper_sampler_new.argtypes, lib.flux_wrapper_sampler_new.restype = [], p
+    lib.flux_wrapper_sampler_free.argtypes, lib.flux_wrapper_sampler_free.restype = [p], None
+    lib.flux_wrapper_sample.argtypes = [
+        p,
+        ctypes.c_int,
+        ctypes.c_double,
+        p,
+        u32,
+        u32,
+        u32,
+        u32,
+        ctypes.POINTER(u32),
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)),
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.flux_wrapper_sample.restype = u32
+    return lib
+
+
+_METHODS = {"voxel": 0, "stride": 1}
+
+
+def _check_decimation(method, voxel_size, stride):
+    if method not in _METHODS:
+        raise ValueError(f'flux_wrapper: decimation is "voxel" or "stride", not {method!r}')
+    if not voxel_size > 0 or voxel_size != voxel_size or voxel_size == float("inf"):
+        raise ValueError("flux_wrapper: voxel_size must be > 0")
+    if not 1 <= stride < 2**32:
+        raise ValueError("flux_wrapper: the decimation stride must be >= 1")
+
+
+class CloudDecimator(_DerivedTopic):
+    """Publishes a lighter copy of a PointCloud2 topic to <topic>/decimated for a viewer, as C++
+    flux_wrapper::CloudDecimator and with its sampler, on a thread of its own (see _DerivedTopic).
+    method "voxel" keeps the first point of each voxel_size (m) cube, "stride" every stride-th
+    point. The output keeps every field of the kept points, as one row, dense: points whose x, y
+    or z is not finite are dropped. x, y and z must be FLOAT32; another cloud is logged once and
+    not decimated.
+    """
+
+    def __init__(
+        self,
+        node,
+        topic,
+        *,
+        mode="always",
+        method="voxel",
+        voxel_size=0.1,
+        stride=10,
+        mirror_to_ros=False,
+        qos=1,
+    ):
+        _check_mode(mode)
+        _check_decimation(method, voxel_size, stride)
+        self._method, self._voxel_size, self._stride = method, voxel_size, stride
+        lib = _sampler()
+        self._s = ctypes.c_void_p(lib.flux_wrapper_sampler_new())
+        self._xyz = (ctypes.c_uint32 * 3)()
+        self._points = ctypes.POINTER(ctypes.c_uint8)()
+        self._points_len = ctypes.c_size_t()
+        super().__init__(
+            node, PointCloud2, topic, PointCloud2, topic + "/decimated", mode, mirror_to_ros, qos
         )
-        if not ok:
-            if not self._failed_logged:
-                self._failed_logged = True
-                why = (
-                    lib.flux_wrapper_jpeg_encoder_error(self._e).decode()
-                    if fmt
-                    else f"encoding '{enc}' is not taken"
-                )
-                self._logger.error(
-                    f"{self._topic}: an image was not compressed: {why}; later ones are not logged"
-                )
+
+    def close(self):
+        if not self._closed:
+            super().close()
+            _sampler().flux_wrapper_sampler_free(self._s)
+
+    def set_method(self, method):
+        _check_decimation(method, self._voxel_size, self._stride)
+        self._method = method
+
+    def set_voxel_size(self, size):
+        _check_decimation(self._method, size, self._stride)
+        self._voxel_size = size
+
+    def set_stride(self, n):
+        _check_decimation(self._method, self._voxel_size, n)
+        self._stride = n
+
+    @property
+    def decimating(self):
+        return self.running
+
+    @property
+    def decimated(self):
+        return self._produced
+
+    def _use(self, v):
+        fields = v.fields
+        point_step, row_step, width, height = v.point_step, v.row_step, v.width, v.height
+        found = {}
+        for f in fields:
+            if f.name in ("x", "y", "z"):
+                if f.datatype != PointField.FLOAT32 or f.offset + 4 > point_step:
+                    self._fail("a cloud was not decimated", f"field {f.name} is not a FLOAT32")
+                    return
+                found[f.name] = f.offset
+        if len(found) != 3:
+            self._fail("a cloud was not decimated", "it has no x, y and z")
             return
-        loan = self._out.loan()
-        if not loan:
+        data = v.data
+        if (
+            width
+            and height
+            and (
+                point_step == 0 or width > row_step // point_step or height > len(data) // row_step
+            )
+        ):
+            self._fail("a cloud was not decimated", "its data is shorter than its shape")
             return
-        loan.set_from(CompressedImage(header=v.header, format=fmt))
-        buf = loan.alloc_data(n.value)
-        if buf is None:
-            return
-        ctypes.memmove(buf.ctypes.data, out, n.value)
-        if self._out.publish(loan):
-            self._encoded += 1
+        self._xyz[0], self._xyz[1], self._xyz[2] = found["x"], found["y"], found["z"]
+        stride = self._method == "stride"
+        kept = _sampler().flux_wrapper_sample(
+            self._s,
+            _METHODS[self._method],
+            self._stride if stride else self._voxel_size,
+            _address(data),
+            width,
+            height,
+            point_step,
+            row_step,
+            self._xyz,
+            ctypes.byref(self._points),
+            ctypes.byref(self._points_len),
+        )
+        meta = PointCloud2(
+            header=v.header,
+            height=1,
+            width=kept,
+            fields=list(fields),
+            is_bigendian=v.is_bigendian,
+            point_step=point_step,
+            row_step=kept * point_step,
+            is_dense=True,
+        )
+        self._publish(meta, self._points, self._points_len.value)
