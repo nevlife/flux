@@ -220,7 +220,7 @@ sync.registerCallback(std::function<void(const Ptr &, const Ptr &)>(
 - `decimation`은 `Decimation::Voxel`(기본값)과 `Decimation::Stride`다. `Voxel`은 한 변이 `voxel_size`(m, 기본 0.1)인 정육면체마다 처음 온 점 하나를 남기고, `Stride`는 `decimation_stride`(기본 10)번째 점마다 하나를 남긴다. 평균을 내지 않고 원래 점의 바이트를 그대로 옮기므로 `intensity` 같은 다른 필드도 남는다. x, y, z 중 하나라도 유한하지 않은 점은 버린다. 출력은 한 줄(`height` 1)이고 `is_dense`는 참이다. `Voxel`의 칸 번호는 축마다 21비트라 2^20칸보다 멀리 떨어진 칸은 같은 칸이 될 수 있다(0.1 m 칸이면 약 105 km).
 - x, y, z가 `FLOAT32`이어야 한다. 그렇지 않거나, `data`가 `height x row_step`보다 짧은 cloud는 솎지 않고, 처음 한 번 오류 로그를 남긴다.
 - 스레드, depth 1, `OnDemand`, QoS, `mirror_to_ros`, `get_subscription_count()`는 JPEG 압축본과 같다. 실행 중에는 `set_decimated(mode)`로 켜고 끄며, `decimator()`가 돌려주는 `flux_wrapper::CloudDecimator`의 `set_method()`, `set_voxel_size()`, `set_stride()`로 방법과 크기를 바꾼다.
-- VLP-16 cloud 하나(57,984점, 1.28 MB)에서 i7-14700K의 시간은 `Voxel` 0.1 m가 약 1.5 ms(점 45%가 남는다), `Stride` 10이 약 0.4 ms(9.5%)다.
+- VLP-16 cloud 하나(57,984점, 1.28 MB)에서 i7-14700K의 시간은 `Voxel` 0.1 m가 약 0.7 ms(점 45%가 남는다), `Stride` 10이 약 0.13 ms(9.5%)다.
 - 발행자를 고칠 수 없으면 `cloud_decimator` 노드(컴포넌트 `flux_wrapper::CloudDecimatorNode`)를 다른 프로세스로 띄운다. 파라미터는 `topic`(기본 `points`), `mode`(`always`, `on_demand`), `method`(`voxel`, `stride`), `voxel_size`, `stride`, `mirror_to_ros`이고, 실행 중에는 `topic`과 `mirror_to_ros` 말고는 모두 바꿀 수 있다.
 - Python은 `Publisher(..., decimated="off"|"on_demand"|"always", decimation="voxel"|"stride", voxel_size=0.1, decimation_stride=10)`, `set_decimated(mode)`, `decimator`, `flux_wrapper.CloudDecimator(node, topic, mode=..., method=..., voxel_size=..., stride=..., mirror_to_ros=..., qos=...)`다. C++과 같은 라이브러리(`libflux_wrapper_cloud`)를 `ctypes`로 부른다.
 
