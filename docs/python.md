@@ -108,7 +108,7 @@ flux.create_subscription(node, topic, qos, callback, *, fingerprint=flux.NO_SCHE
 - 인자 순서는 C++ `flux::create_subscription`과 같다. `qos`가 `None`이면 `flux.QoS()`이고, `callback`이 `None`이면 `take()`로 받는다. `callback` 뒤의 인자는 이름으로만 받는다. `flux.Subscription(node, topic, callback=None, *, qos=None, ...)` 생성자도 같은 인자를 받는다.
 
 - 콜백과 `take()`는 `flux.Frame`을 준다. `frame.array`는 슬롯을 가리키는 읽기 전용 numpy 배열이다. `np.asarray(frame)`도 같은 배열이고, `bytes(frame)`은 복사본이다. `shape`, `dtype`, `nbytes`, `aux`(aux 바이트)도 읽는다. `bfloat16` 프레임은 bit가 같은 `uint16` 배열로 읽힌다.
-- Frame이나 그 배열(과 slice, view)이 남아 있는 동안 구독은 그 슬롯을 점유한다. `frame.release()`나 `with frame:` 블록의 끝에서 Frame은 슬롯을 놓지만, 이미 내준 배열은 자기가 사라질 때까지 슬롯을 점유한다. 콜백 밖에서 쓸 값은 `frame.array.copy()`처럼 복사한다. 동시에 보유 가능한 프레임 수는 QoS `max_borrow`(기본 4)다.
+- Frame이나 그 배열(과 slice, view)이 남아 있는 동안 구독은 그 슬롯을 점유한다. `frame.release()`나 `with frame:` 블록의 끝에서 Frame은 슬롯을 놓지만, 이미 내준 배열은 자기가 사라질 때까지 슬롯을 점유한다. 콜백 밖에서 쓸 값은 `frame.array.copy()`처럼 복사한다. 동시에 보유 가능한 프레임 수는 QoS `max_borrow`(기본 4)다. 장치 메모리 프레임의 `__cuda_array_interface__`를 한 번이라도 읽으면(`hasattr`로 확인만 해도) `release()`와 `with` 블록의 끝은 슬롯을 놓지 않고, Frame 객체가 사라질 때 놓는다. 받는 쪽이 그 메모리를 언제까지 읽을지 알 수 없기 때문이다([gpu.md](gpu.md)). torch는 `torch.from_dlpack()`으로 받는다.
 - CPU 구독의 Frame은 `np.array(frame, copy=..., dtype=...)`의 `copy`와 `dtype`을 numpy의 규칙대로 따른다. `__dlpack__`은 `frame.array`의 것과 같다. 읽기 전용 배열이라서 numpy 2는 DLPack 1.0을 요청한 소비자(`max_version`)에게만 읽기 전용 표시와 함께 내주고, numpy 1.x는 항상 거절한다. GPU 구독의 Frame은 [gpu.md](gpu.md)에 있다.
 - QoS에 거절되는 값이 있으면 생성자가 `flux.Error`를 던진다.
 

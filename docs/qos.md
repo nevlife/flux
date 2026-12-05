@@ -6,7 +6,7 @@
 | --- | --- | --- | --- |
 | `depth` | 8 | History KEEP_LAST(depth) | 최신 프레임에서 몇 개까지 뒤처져도 되는가 |
 | `replay` | 0 | Durability TRANSIENT_LOCAL | 연결 시 이미 링에 있던 프레임을 몇 개 먼저 받는가. 0은 volatile이다 |
-| `max_borrow` | 1 | 없음 | 동시에 보유 가능한 view 수 |
+| `max_borrow` | 4 | 없음 | 동시에 보유 가능한 view 수 |
 
 ```cpp doc:cpp_qos
 const flux::QoS qos = flux::QoS(4).transient_local(2).max_borrow(2);

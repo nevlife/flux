@@ -199,7 +199,7 @@ sync.registerCallback(std::function<void(const Ptr &, const Ptr &)>(
 - GPU 기능은 CMake가 CUDAToolkit을 찾은 경우에 컴파일된다. 찾지 못해도 `Device::Cuda`, `stream()`, `after()`는 있으므로 코드는 그대로 빌드된다. 그 빌드에서 `stream()`은 null이고 `after()`는 참이다.
 - 이미지 형식을 준 `Cuda` 발행자가 `Cuda`를 쓰지 못하면, 경고를 남기고 형식을 버린 `Cpu` 발행자가 된다. `Cpu`를 요청하면서 형식을 주면 생성자가 `flux::Error`를 던진다.
 
-### JPEG 압축본(C++)
+### JPEG 압축본
 
 - `sensor_msgs/Image` 발행자에 `PublisherOptions::compressed`를 `Compressed::Always`나 `Compressed::OnDemand`로 주면 `<토픽>/compressed`에 `sensor_msgs/CompressedImage`도 발행한다. 기본값은 `Off`다. 토픽 이름과 `format` 문자열(`"rgb8; jpeg compressed bgr8"`, mono8은 `"mono8; jpeg compressed mono8"`)은 image_transport의 compressed 플러그인과 같다. 다른 타입의 발행자에 주면 생성자가 `std::invalid_argument`를 던진다.
 - 인코딩은 발행 스레드에서 하지 않는다. 발행자가 만든 압축 스레드가 원본 토픽을 depth 1로 구독해 인코딩한다. 인코딩이 영상 주기보다 오래 걸리면 그 사이의 영상은 건너뛰고 가장 최근 영상을 인코딩한다. 구독자 수와 상관없이 영상마다 한 번 인코딩한다.
@@ -210,12 +210,24 @@ sync.registerCallback(std::function<void(const Ptr &, const Ptr &)>(
 - 실행 중에는 `set_compressed(mode)`와 `set_jpeg_quality(q)`로 바꾼다. `Off`로 바꾸면 압축 스레드와 `<토픽>/compressed` 발행자가 없어진다. `compressed`를 쓰는 발행자는 `node`보다 먼저 소멸해야 한다. 노드의 멤버로 두면 그렇다.
 - 압축본은 영상 발행자와 같은 QoS로 발행한다. flux 경로에서 압축본은 flux 채널이다. `mirror_to_ros`를 켜면 압축본도 같은 방식으로 ROS 2에 mirror한다.
 - 발행자를 고칠 수 없으면 `image_compressor` 노드(컴포넌트 `flux_wrapper::ImageCompressorNode`)를 다른 프로세스로 띄운다. 압축본의 QoS는 depth 1, reliable이다. 파라미터는 `topic`(기본 `image`), `mode`(`always`, `on_demand`), `jpeg_quality`, `backend`(`auto`, `cpu`, `gpu`), `cuda_input`(`Device::Cuda` 발행자의 영상을 GPU 메모리로 받는다), `mirror_to_ros`다. 실행 중에는 `mode`와 `jpeg_quality`만 바꿀 수 있다. 같은 기능을 코드에서 쓰려면 `flux_wrapper::ImageCompressor`를 만든다.
-- Python `flux_wrapper`에는 아직 이 옵션이 없다.
+- 받는 쪽은 `Image` 구독에 `SubscriptionOptions::transport = Transport::Compressed`를 준다. 구독은 `<토픽>/compressed`를 받아 CPU(libjpeg-turbo)로 디코딩하고, 콜백은 원본과 같은 `View<sensor_msgs::msg::Image>`를 받는다. 인코딩은 `format`이 이름 붙인 것(`rgb8`, `bgr8`, `rgba8`, `bgra8`, `mono8`)이고, 이름이 없으면 색 영상은 `bgr8`, 흑백은 `mono8`이다. `rgba8`, `bgra8`의 alpha는 255다. image_transport compressed 플러그인이 발행한 토픽도 받는다. PNG(`format`에 `png`)와 디코딩하지 못한 영상은 건너뛰고 `rejected()`로 세며, 처음 한 번 오류 로그를 남긴다. 디코딩한 영상의 버퍼는 그것을 쥔 View가 없으면 다음 영상에 다시 쓴다. 그래서 크기가 같은 영상은 할당하지 않는다. `Device::Cuda`를 주면 디코딩한 영상을 구독의 GPU 버퍼(`max_borrow`개)로 복사해 준다. `Image`가 아닌 타입에 주면 생성자가 `std::invalid_argument`를 던진다.
+- 압축본의 `View<sensor_msgs::msg::CompressedImage>`는 `format()`을 준다.
+- Python `flux_wrapper`도 같다. `Publisher(..., compressed="off"|"on_demand"|"always", jpeg_quality=95, jpeg_backend="auto"|"cpu"|"gpu")`, `set_compressed(mode)`, `set_jpeg_quality(q)`, `compressor`(그 `ImageCompressor`)가 있고, 구독은 `Subscription(..., transport="compressed")`다. 인코딩과 디코딩은 C++과 같은 라이브러리(`libflux_wrapper_jpeg`)를 `ctypes`로 부르고, 그 호출 동안 GIL을 놓는다. flux 경로에서는 압축기가 자기 스레드의 executor로 원본을 받고, ROS 경로에서는 노드의 executor가 원본을 압축기 스레드에 넘긴다. 그래서 ROS 경로에서는 노드를 spin해야 압축본이 나온다. Python 압축기는 GPU 메모리의 영상도 호스트 사본으로 받는다. `transport="compressed"`의 `device="cuda"`는 경고를 남기고 `"cpu"`가 된다. `flux_wrapper.ImageCompressor(node, topic, mode=..., jpeg_quality=..., jpeg_backend=..., mirror_to_ros=..., qos=...)`를 직접 만들 수도 있고, `close()`로 멈춘다.
+
+### PointCloud2 솎기본
+
+- `sensor_msgs/PointCloud2` 발행자에 `PublisherOptions::decimated`를 `Decimated::Always`나 `Decimated::OnDemand`로 주면 점을 줄인 사본을 `<토픽>/decimated`에 같은 타입으로 발행한다. 기본값은 `Off`다. 시각화 도구가 원본 대신 이 토픽을 구독하면 발행자가 그 도구에게 보내는 바이트가 준다. 다른 타입의 발행자에 주면 생성자가 `std::invalid_argument`를 던진다.
+- `decimation`은 `Decimation::Voxel`(기본값)과 `Decimation::Stride`다. `Voxel`은 한 변이 `voxel_size`(m, 기본 0.1)인 정육면체마다 처음 온 점 하나를 남기고, `Stride`는 `decimation_stride`(기본 10)번째 점마다 하나를 남긴다. 평균을 내지 않고 원래 점의 바이트를 그대로 옮기므로 `intensity` 같은 다른 필드도 남는다. x, y, z 중 하나라도 유한하지 않은 점은 버린다. 출력은 한 줄(`height` 1)이고 `is_dense`는 참이다. `Voxel`의 칸 번호는 축마다 21비트라 2^20칸보다 멀리 떨어진 칸은 같은 칸이 될 수 있다(0.1 m 칸이면 약 105 km).
+- x, y, z가 `FLOAT32`이어야 한다. 그렇지 않거나, `data`가 `height x row_step`보다 짧은 cloud는 솎지 않고, 처음 한 번 오류 로그를 남긴다.
+- 스레드, depth 1, `OnDemand`, QoS, `mirror_to_ros`, `get_subscription_count()`는 JPEG 압축본과 같다. 실행 중에는 `set_decimated(mode)`로 켜고 끄며, `decimator()`가 돌려주는 `flux_wrapper::CloudDecimator`의 `set_method()`, `set_voxel_size()`, `set_stride()`로 방법과 크기를 바꾼다.
+- VLP-16 cloud 하나(57,984점, 1.28 MB)에서 i7-14700K의 시간은 `Voxel` 0.1 m가 약 1.5 ms(점 45%가 남는다), `Stride` 10이 약 0.4 ms(9.5%)다.
+- 발행자를 고칠 수 없으면 `cloud_decimator` 노드(컴포넌트 `flux_wrapper::CloudDecimatorNode`)를 다른 프로세스로 띄운다. 파라미터는 `topic`(기본 `points`), `mode`(`always`, `on_demand`), `method`(`voxel`, `stride`), `voxel_size`, `stride`, `mirror_to_ros`이고, 실행 중에는 `topic`과 `mirror_to_ros` 말고는 모두 바꿀 수 있다.
+- Python은 `Publisher(..., decimated="off"|"on_demand"|"always", decimation="voxel"|"stride", voxel_size=0.1, decimation_stride=10)`, `set_decimated(mode)`, `decimator`, `flux_wrapper.CloudDecimator(node, topic, mode=..., method=..., voxel_size=..., stride=..., mirror_to_ros=..., qos=...)`다. C++과 같은 라이브러리(`libflux_wrapper_cloud`)를 `ctypes`로 부른다.
 
 ### Python
 
 - Python 모듈 `flux_wrapper`도 같은 구조다. 다만 `HeldCallback`은 없다. `Subscription(..., max_borrow=n)`은 C++의 `SubscriptionOptions::max_borrow`와 같다. `create_publisher(node, msg_type, topic, qos, **options)`, `create_subscription(node, msg_type, topic, qos, callback, **options)`는 C++과 같은 순서이고, 클래스 생성자 `Subscription(node, msg_type, topic, callback, qos, ...)`는 rclpy 순서다. `ENABLE_FLUX=1`이고, 패키지를 flux와 함께 빌드했고(C++와 같은 조건), `flux`를 import 가능하면 flux 경로다. 구독은 `flux_wrapper.Executor`에 `add()`하고, spin은 `cancel()`로 끝낸다.
-- flux 경로에서는 View와 그 `data`가 참조되는 동안 슬롯을 잡는다. 기본 `max_borrow` 1에서는 콜백 뒤에 View를 남기면 그것이 사라질 때까지 다음 프레임이 발행자의 링에서 기다린다. 남길 값은 `to_msg()`로 복사한다. ROS 경로의 View는 메시지를 잡을 뿐이라 구독이 멈추지 않는다.
+- flux 경로에서는 View와 그 `data`가 참조되는 동안 슬롯을 잡는다. 콜백 뒤에 View를 `max_borrow`개(기본 4) 남기면 그중 하나가 사라질 때까지 다음 프레임이 발행자의 링에서 기다린다. 남길 값은 `to_msg()`로 복사한다. ROS 경로의 View는 메시지를 잡을 뿐이라 구독이 멈추지 않는다.
 - flux 경로에서는 메시지 타입의 rosidl 모듈 이름(`my_msgs.msg._foo`)으로 어댑터 모듈 `my_msgs_flux.foo`와 `my_msgs_flux.foo_ros`를 찾고, `foo_ros.MESSAGE`가 그 타입인지 확인한다. 찾지 못하면 찾은 모듈 이름과 함께 `TypeError`를 던진다. include는 필요 없다.
 - loan에 쓰는 방법은 C++와 같다. `Image`와 `PointCloud2`는 필드를 ROS 메시지의 이름으로 대입하고, `loan.set_from(msg)`로 `data`를 뺀 필드를 한 번에 쓴다. 그 밖의 타입은 `loan.set_from(msg)`로 쓰고, 최상위 header가 있으면 `loan.header`만 따로 대입한다(C++ `set_header()`). 다른 필드를 대입하면 `AttributeError`다.
 - flux 경로에서는 쓰는 즉시 슬롯에 쓰므로, 슬롯에 들어가지 않는 필드가 있으면 그 자리에서 loan이 `False`가 되고 `publish()`가 거짓인 `PublishResult`(`status`는 `"too_large"`)를 반환한다.
@@ -387,7 +399,7 @@ rviz2에서 `Add` -> `flux_tools`를 고른다. 세 디스플레이 모두 rviz2
 
 | 디스플레이 | 타입 | 하는 일 |
 | --- | --- | --- |
-| `flux_tools/Image` | `sensor_msgs/Image` | 슬롯의 bytes를 텍스처로 바로 올린다. `rgb8`, `bgr8`, `rgba8`, `bgra8`, `mono8`, `8UC1`, `mono16`, `16UC1`, `32FC1`, `nv12` |
+| `flux_tools/Image` | `sensor_msgs/Image`, `sensor_msgs/CompressedImage` | 슬롯의 bytes를 텍스처로 바로 올린다. `rgb8`, `bgr8`, `rgba8`, `bgra8`, `mono8`, `8UC1`, `mono16`, `16UC1`, `32FC1`, `nv12`. `CompressedImage`(JPEG) 채널(`<토픽>/compressed`)은 GUI 스레드에서 디코딩한 뒤 올린다 |
 | `flux_tools/PointCloud2` | `sensor_msgs/PointCloud2` | 점을 메시지로 한 번 복사해 rviz2 기본 point cloud renderer에 넘긴다. `x`, `y`, `z`가 `FLOAT32`여야 한다. 점이 arena에 있는 프레임도 읽는다 |
 | `flux_tools/DepthCloud` | depth `sensor_msgs/Image` | depth 이미지(`16UC1`, `mono16`은 mm, `32FC1`은 m)를 GPU에서 3D 점으로 변환해 그린다. 같은 카메라의 `CameraInfo`는 DDS에서 받는다 |
 
