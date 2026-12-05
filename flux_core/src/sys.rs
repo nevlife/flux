@@ -321,6 +321,80 @@ fn futex_wait_op(word: &AtomicU32, op: libc::c_int, expected: u32, timeout_ns: i
     }
 }
 
+/// `struct sched_attr` up to the utilization clamps (`SCHED_ATTR_SIZE_VER1`).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SchedAttr {
+    size: u32,
+    policy: u32,
+    flags: u64,
+    nice: i32,
+    priority: u32,
+    runtime: u64,
+    deadline: u64,
+    period: u64,
+    util_min: u32,
+    util_max: u32,
+}
+
+const SCHED_FLAG_RESET_ON_FORK: u64 = 1;
+
+fn sched_attr(set: Option<&SchedAttr>) -> Option<SchedAttr> {
+    #[allow(clippy::cast_possible_truncation)]
+    let size = size_of::<SchedAttr>() as u32;
+    let mut a = set.copied().unwrap_or_default();
+    a.size = size;
+    let r = if set.is_some() {
+        // SAFETY: plain syscall on the calling thread with a valid, sized struct.
+        unsafe { libc::syscall(libc::SYS_sched_setattr, 0, &raw const a, 0) }
+    } else {
+        // SAFETY: as above; the kernel writes at most `size` bytes.
+        unsafe { libc::syscall(libc::SYS_sched_getattr, 0, &raw mut a, size, 0) }
+    };
+    (r == 0).then_some(a)
+}
+
+/// Runs `f` with the calling thread at `SCHED_FIFO` `priority` when it runs below that, then
+/// puts back its own policy, priority and nice. False when the raise was refused (no
+/// `RLIMIT_RTPRIO` or `CAP_SYS_NICE` for it) and `f` ran as the thread was. A `SCHED_DEADLINE`
+/// thread is left alone.
+pub(crate) fn at_fifo(priority: u32, f: impl FnOnce()) -> bool {
+    let Some(old) = sched_attr(None) else {
+        f();
+        return false;
+    };
+    #[allow(clippy::cast_sign_loss)]
+    let rt = [libc::SCHED_FIFO as u32, libc::SCHED_RR as u32].contains(&old.policy);
+    #[allow(clippy::cast_sign_loss)]
+    let deadline = old.policy == libc::SCHED_DEADLINE as u32;
+    if deadline || (rt && old.priority >= priority) {
+        f();
+        return true;
+    }
+    #[allow(clippy::cast_sign_loss)]
+    let raised = SchedAttr {
+        policy: libc::SCHED_FIFO as u32,
+        flags: old.flags & SCHED_FLAG_RESET_ON_FORK,
+        nice: old.nice,
+        priority,
+        ..SchedAttr::default()
+    };
+    if sched_attr(Some(&raised)).is_none() {
+        f();
+        return false;
+    }
+    f();
+    let back = SchedAttr {
+        flags: old.flags & SCHED_FLAG_RESET_ON_FORK,
+        util_min: 0,
+        util_max: 0,
+        ..old
+    };
+    // Lowering one's own priority is always permitted.
+    let _ = sched_attr(Some(&back));
+    true
+}
+
 pub(crate) fn futex_wake(word: &AtomicU32) {
     // SAFETY: word is a live u32-sized atomic.
     unsafe {
@@ -818,6 +892,33 @@ mod tests {
         let me = unsafe { libc::pthread_self() };
         // SAFETY: a valid param for the calling thread.
         unsafe { libc::pthread_setschedparam(me, libc::SCHED_FIFO, &raw const param) == 0 }
+    }
+
+    /// A raised wake runs at the priority asked for and leaves the thread as it was, nice
+    /// included; a thread already above it is left alone.
+    #[test]
+    fn a_raised_wake_puts_the_threads_own_policy_back() {
+        std::thread::spawn(|| {
+            // SAFETY: plain syscall; 0 is the calling thread.
+            assert_eq!(unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 5) }, 0);
+            let now = || super::sched_attr(None).map(|a| (a.policy, a.priority, a.nice));
+            let mut inside = None;
+            if !super::at_fifo(7, || inside = now()) {
+                eprintln!("skipped: SCHED_FIFO is not permitted here");
+                return;
+            }
+            #[allow(clippy::cast_sign_loss)]
+            let (fifo_policy, other) = (libc::SCHED_FIFO as u32, libc::SCHED_OTHER as u32);
+            // The kernel reports nice only for a fair thread.
+            assert_eq!(inside.map(|(p, r, _)| (p, r)), Some((fifo_policy, 7)));
+            assert_eq!(now(), Some((other, 0, 5)));
+            assert!(fifo(9));
+            assert!(super::at_fifo(7, || inside = now()));
+            assert_eq!(inside.map(|(p, r, _)| (p, r)), Some((fifo_policy, 9)));
+            assert_eq!(now().map(|(p, r, _)| (p, r)), Some((fifo_policy, 9)));
+        })
+        .join()
+        .unwrap();
     }
 
     /// The `priority` field of a thread's stat: -1 - its effective real-time priority.

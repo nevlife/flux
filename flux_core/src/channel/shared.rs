@@ -109,6 +109,9 @@ pub struct ChannelShared {
     pub(super) owned: PiMutex<Vec<Vec<Owned>>>,
     /// Slots with arena memory, so a claim of a channel that never used the arena skips the lock.
     pub(super) owned_slots: AtomicU32,
+    /// Publisher only: the `SCHED_FIFO` priority the committing thread wakes subscribers at, 0
+    /// for its own (`Channel::set_wake_priority`).
+    pub(super) wake_priority: AtomicU32,
     /// Publisher only: slots are added by `filler`, never by a claim.
     pub(super) filled: bool,
     /// Publisher only: the start slots `filler` gives memory once a subscriber attaches; 0 once
@@ -264,6 +267,7 @@ impl ChannelShared {
             gpu_waker_of: AtomicUsize::new(0),
             owned: PiMutex::new(Vec::new()),
             owned_slots: AtomicU32::new(0),
+            wake_priority: AtomicU32::new(0),
             filled: false,
             fill_start: AtomicU32::new(0),
             want_slot: AtomicBool::new(false),
@@ -1075,7 +1079,13 @@ impl ChannelShared {
                 .take(self.seg.readers_in_use(Ordering::SeqCst)) // order: readers_high
                 .any(|w| w.load(Ordering::SeqCst) > 0); // order: waiters
         if woke {
-            sys::futex_wake(&ctrl.wakeup);
+            // Raised, a subscriber woken first on this cpu cannot preempt the wake of the rest.
+            match self.wake_priority.load(Ordering::Relaxed) {
+                0 => sys::futex_wake(&ctrl.wakeup),
+                at => {
+                    let _ = sys::at_fifo(at, || sys::futex_wake(&ctrl.wakeup));
+                }
+            }
             // A subscriber killed while parked never takes its count back, and then every
             // publish pays the wake syscall.
             if now - self.last_sweep_ns.load(Ordering::Relaxed) >= SWEEP_NS {

@@ -1338,6 +1338,27 @@ impl Channel {
         }
     }
 
+    /// Wakes subscribers at `SCHED_FIFO` `priority` (1..=99) when the committing thread runs
+    /// below it, and puts the thread's own policy back after; None turns it off (the default). A
+    /// subscriber above the publisher on its cpu otherwise preempts it at the first wake, and the
+    /// others wait for that one's callback. Costs three syscalls per commit that wakes anyone.
+    /// Refused when this process may not raise a thread to `priority` (`RLIMIT_RTPRIO`).
+    pub fn set_wake_priority(&self, priority: Option<u8>) -> Result<()> {
+        let at = u32::from(priority.unwrap_or(0));
+        if at > 99 {
+            return Err(Error::InvalidArgument(format!(
+                "wake priority {at} is outside 1..=99"
+            )));
+        }
+        if at != 0 && !sys::at_fifo(at, || {}) {
+            return Err(Error::Unsupported(format!(
+                "this process may not raise a thread to SCHED_FIFO {at} (RLIMIT_RTPRIO)"
+            )));
+        }
+        self.sh.wake_priority.store(at, Ordering::Relaxed);
+        Ok(())
+    }
+
     pub fn alloc(&self) -> Alloc {
         if self.sh.slot_only() {
             Alloc::Slot
