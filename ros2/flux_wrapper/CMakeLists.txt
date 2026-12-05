@@ -54,12 +54,41 @@ else()
   set(FLUX_WRAPPER_WITH_CUDA 0)
 endif()
 
+# The JPEG encoders of PublisherOptions::compressed: libjpeg-turbo, and nvJPEG where the toolkit
+# has it. Compiled once here so that a node does not compile against libjpeg or nvJPEG itself.
+find_package(JPEG REQUIRED)
+add_library(flux_wrapper_jpeg SHARED src/jpeg.cpp)
+target_include_directories(flux_wrapper_jpeg PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include/${PROJECT_NAME}>)
+target_link_libraries(flux_wrapper_jpeg PRIVATE JPEG::JPEG)
+target_compile_options(flux_wrapper_jpeg PRIVATE -Wall -Wextra -Wpedantic -Werror)
+if(CUDAToolkit_FOUND)
+  target_link_libraries(flux_wrapper_jpeg PRIVATE CUDA::cudart)
+  target_compile_definitions(flux_wrapper_jpeg PRIVATE FLUX_WRAPPER_CUDA)
+  if(TARGET CUDA::nvjpeg)
+    target_link_libraries(flux_wrapper_jpeg PRIVATE CUDA::nvjpeg)
+    target_compile_definitions(flux_wrapper_jpeg PRIVATE FLUX_WRAPPER_NVJPEG)
+  endif()
+endif()
+target_link_libraries(flux_wrapper INTERFACE flux_wrapper_jpeg)
+
+# The compressor as a node, for a publisher that cannot be changed.
+find_package(rclcpp_components REQUIRED)
+add_library(flux_wrapper_image_compressor SHARED src/image_compressor_node.cpp)
+target_link_libraries(flux_wrapper_image_compressor PRIVATE
+  flux_wrapper rclcpp_components::component)
+target_compile_options(flux_wrapper_image_compressor PRIVATE -Wall -Wextra -Wpedantic -Werror)
+rclcpp_components_register_node(flux_wrapper_image_compressor
+  PLUGIN "flux_wrapper::ImageCompressorNode" EXECUTABLE image_compressor)
+
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   find_package(ament_cmake_pytest REQUIRED)
   find_package(flux_wrapper_test_msgs REQUIRED)
   ament_add_gtest_executable(test_flux_wrapper test/test_flux_wrapper.cpp)
-  target_link_libraries(test_flux_wrapper flux_wrapper ${flux_wrapper_test_msgs_TARGETS})
+  # libjpeg decodes what the compressor encoded.
+  target_link_libraries(test_flux_wrapper flux_wrapper ${flux_wrapper_test_msgs_TARGETS} JPEG::JPEG)
   target_compile_options(test_flux_wrapper PRIVATE -Wall -Wextra -Wpedantic -Werror)
   # Each run switch the build can take; a build without flux takes only the ROS path.
   set(runs 0)
@@ -93,7 +122,10 @@ if(BUILD_TESTING)
 endif()
 
 install(DIRECTORY include/ DESTINATION include/${PROJECT_NAME})
-install(TARGETS flux_wrapper EXPORT export_flux_wrapper)
+install(TARGETS flux_wrapper flux_wrapper_jpeg EXPORT export_flux_wrapper
+  LIBRARY DESTINATION lib ARCHIVE DESTINATION lib RUNTIME DESTINATION bin)
+install(TARGETS flux_wrapper_image_compressor
+  LIBRARY DESTINATION lib ARCHIVE DESTINATION lib RUNTIME DESTINATION bin)
 ament_export_targets(export_flux_wrapper)
 ament_export_dependencies(
   builtin_interfaces message_filters rclcpp rosidl_typesupport_introspection_cpp sensor_msgs std_msgs

@@ -199,6 +199,19 @@ sync.registerCallback(std::function<void(const Ptr &, const Ptr &)>(
 - GPU 기능은 CMake가 CUDAToolkit을 찾은 경우에 컴파일된다. 찾지 못해도 `Device::Cuda`, `stream()`, `after()`는 있으므로 코드는 그대로 빌드된다. 그 빌드에서 `stream()`은 null이고 `after()`는 참이다.
 - 이미지 형식을 준 `Cuda` 발행자가 `Cuda`를 쓰지 못하면, 경고를 남기고 형식을 버린 `Cpu` 발행자가 된다. `Cpu`를 요청하면서 형식을 주면 생성자가 `flux::Error`를 던진다.
 
+### JPEG 압축본(C++)
+
+- `sensor_msgs/Image` 발행자에 `PublisherOptions::compressed`를 `Compressed::Always`나 `Compressed::OnDemand`로 주면 `<토픽>/compressed`에 `sensor_msgs/CompressedImage`도 발행한다. 기본값은 `Off`다. 토픽 이름과 `format` 문자열(`"rgb8; jpeg compressed bgr8"`, mono8은 `"mono8; jpeg compressed mono8"`)은 image_transport의 compressed 플러그인과 같다. 다른 타입의 발행자에 주면 생성자가 `std::invalid_argument`를 던진다.
+- 인코딩은 발행 스레드에서 하지 않는다. 발행자가 만든 압축 스레드가 원본 토픽을 depth 1로 구독해 인코딩한다. 인코딩이 영상 주기보다 오래 걸리면 그 사이의 영상은 건너뛰고 가장 최근 영상을 인코딩한다. 구독자 수와 상관없이 영상마다 한 번 인코딩한다.
+- `OnDemand`는 `<토픽>/compressed`에 구독자가 있는 동안만 인코딩한다. `ros2 topic hz`, `ros2 bag record` 같은 도구가 압축본을 구독해도 인코딩한다. 압축 스레드의 원본 구독은 인코딩하지 않는 동안에도 남는다. flux 경로에서는 슬롯을 읽지 않고 돌려주지만, ROS 경로에서는 rmw가 메시지를 그 구독으로 전달하는 비용이 든다. `get_subscription_count()`는 인코딩하지 않는 동안 압축 스레드를 세지 않는다.
+- 받는 인코딩은 `rgb8`, `bgr8`, `rgba8`, `bgra8`, `mono8`이다. 다른 인코딩의 영상은 압축하지 않고, 처음 한 번 오류 로그를 남긴다.
+- `jpeg_quality`는 1~100이고 기본값은 image_transport와 같은 95다. `jpeg_backend`는 `Cpu`(libjpeg-turbo), `Gpu`(nvJPEG), `Auto`(기본값)다. `Auto`는 GPU 메모리에 있는 영상 중 nvJPEG가 받는 인코딩(`rgb8`, `bgr8`, `mono8`)이면 nvJPEG로, 나머지는 CPU로 인코딩한다. nvJPEG는 CUDA toolkit에 nvJPEG가 있는 빌드에서만 쓴다. 그런 빌드가 아니면 `Gpu`를 준 발행자의 생성자가 `std::invalid_argument`를 던진다. `Device::Cuda` 발행자의 영상은 압축 스레드가 GPU 메모리에서 바로 읽는다.
+- 1920x1200 `bgr8` 영상 하나의 인코딩 시간(i7-14700K, RTX 4070 SUPER, quality 95)은 `Cpu`가 약 5 ms, GPU 메모리의 영상을 `Gpu`로 약 0.25 ms, 호스트 메모리의 영상을 `Gpu`로 약 0.7 ms(GPU로의 복사 포함)다.
+- 실행 중에는 `set_compressed(mode)`와 `set_jpeg_quality(q)`로 바꾼다. `Off`로 바꾸면 압축 스레드와 `<토픽>/compressed` 발행자가 없어진다. `compressed`를 쓰는 발행자는 `node`보다 먼저 소멸해야 한다. 노드의 멤버로 두면 그렇다.
+- 압축본은 영상 발행자와 같은 QoS로 발행한다. flux 경로에서 압축본은 flux 채널이다. `mirror_to_ros`를 켜면 압축본도 같은 방식으로 ROS 2에 mirror한다.
+- 발행자를 고칠 수 없으면 `image_compressor` 노드(컴포넌트 `flux_wrapper::ImageCompressorNode`)를 다른 프로세스로 띄운다. 압축본의 QoS는 depth 1, reliable이다. 파라미터는 `topic`(기본 `image`), `mode`(`always`, `on_demand`), `jpeg_quality`, `backend`(`auto`, `cpu`, `gpu`), `cuda_input`(`Device::Cuda` 발행자의 영상을 GPU 메모리로 받는다), `mirror_to_ros`다. 실행 중에는 `mode`와 `jpeg_quality`만 바꿀 수 있다. 같은 기능을 코드에서 쓰려면 `flux_wrapper::ImageCompressor`를 만든다.
+- Python `flux_wrapper`에는 아직 이 옵션이 없다.
+
 ### Python
 
 - Python 모듈 `flux_wrapper`도 같은 구조다. 다만 `HeldCallback`은 없다. `Subscription(..., max_borrow=n)`은 C++의 `SubscriptionOptions::max_borrow`와 같다. `create_publisher(node, msg_type, topic, qos, **options)`, `create_subscription(node, msg_type, topic, qos, callback, **options)`는 C++과 같은 순서이고, 클래스 생성자 `Subscription(node, msg_type, topic, callback, qos, ...)`는 rclpy 순서다. `ENABLE_FLUX=1`이고, 패키지를 flux와 함께 빌드했고(C++와 같은 조건), `flux`를 import 가능하면 flux 경로다. 구독은 `flux_wrapper.Executor`에 `add()`하고, spin은 `cancel()`로 끝낸다.

@@ -1,6 +1,7 @@
 #ifndef FLUX_WRAPPER_PUBLISHER_HPP
 #define FLUX_WRAPPER_PUBLISHER_HPP
 
+#include "flux_wrapper/detail/jpeg.hpp"
 #include "flux_wrapper/messages.hpp"
 #include "flux_wrapper/runtime.hpp"
 
@@ -13,13 +14,17 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <utility>
 
 namespace flux_wrapper
 {
+
+class ImageCompressor;
 
 // Why a message did not go out; Ok when it did. Values may be added.
 enum class Published {
@@ -97,6 +102,11 @@ struct PublisherOptions
   // discrete GPU is device memory; on the ROS path publish() copies the buffer to the message. A
   // type without a root data is Cpu, with a warning.
   Device device = Device::Cpu;
+  // sensor_msgs/Image only: also publish <topic>/compressed as JPEG (ImageCompressor), on its own
+  // thread, mirrored to ROS with mirror_to_ros. set_compressed() changes it while running.
+  Compressed compressed = Compressed::Off;
+  int jpeg_quality = 95;  // 1 to 100; image_transport's default
+  JpegBackend jpeg_backend = JpegBackend::Auto;
 };
 
 // One topic over flux or over ROS, chosen once per process by use_flux(). Writing a message is
@@ -106,11 +116,45 @@ template <class MsgT>
 class Publisher
 {
 public:
+  // With `compressed`, node outlives the publisher, as it does when the publisher is its member.
   template <class NodeT>
   Publisher(
     NodeT & node, const std::string & topic, const rclcpp::QoS & qos,
     const PublisherOptions & options = {})
   : logger_(node.get_logger())
+  {
+    open(node, topic, qos, options);
+    if constexpr (std::is_same_v<MsgT, sensor_msgs::msg::Image>) {
+      jpeg_quality_ = options.jpeg_quality;
+      // No `this`: the publisher may be moved.
+      make_compressor_ = [&node, topic, qos, options](Compressed mode, int quality, bool device) {
+        return make_compressor(node, topic, qos, options, mode, quality, device);
+      };
+      if (options.compressed != Compressed::Off) {
+        compressor_ = make_compressor_(options.compressed, jpeg_quality_, device_);
+      }
+    } else if (options.compressed != Compressed::Off) {
+      throw std::invalid_argument("flux_wrapper: compressed takes sensor_msgs/Image only");
+    }
+  }
+
+  // Starts, changes or stops <topic>/compressed (PublisherOptions::compressed). One thread at a
+  // time, as publish().
+  template <class M = MsgT, std::enable_if_t<std::is_same_v<M, sensor_msgs::msg::Image>, int> = 0>
+  void set_compressed(Compressed mode);
+  // From the next image on; 1 to 100.
+  template <class M = MsgT, std::enable_if_t<std::is_same_v<M, sensor_msgs::msg::Image>, int> = 0>
+  void set_jpeg_quality(int quality);
+
+  // The flux path counts subscribing processes, and a mirror counts as one while a ROS
+  // subscriber wants it. With compressed, the compressor counts as one while it encodes.
+  [[nodiscard]] auto get_subscription_count() const -> std::size_t;
+
+private:
+  template <class NodeT>
+  void open(
+    NodeT & node, const std::string & topic, const rclcpp::QoS & qos,
+    const PublisherOptions & options)
   {
     [[maybe_unused]] const bool cuda = detail::cuda_usable<MsgT>(logger_, topic, options.device);
 #ifdef FLUX_WRAPPER_CUDA
@@ -189,6 +233,13 @@ public:
     ros_ = rclcpp::create_publisher<MsgT>(node, topic, qos);
   }
 
+  template <class NodeT>
+  static auto make_compressor(
+    NodeT & node, const std::string & topic, const rclcpp::QoS & qos,
+    const PublisherOptions & options, Compressed mode, int quality,
+    bool device) -> std::unique_ptr<ImageCompressor>;
+
+public:
   // A Loan that is false had no free flux slot: fill it or not, publish() sends nothing.
   auto loan() -> Loan<MsgT>
   {
@@ -281,18 +332,6 @@ public:
 #endif
     ros_->publish(msg);
     return PublishResult(Published::Ok);
-  }
-
-  // The flux path counts subscribing processes, and a mirror counts as one while a ROS
-  // subscriber wants it.
-  [[nodiscard]] auto get_subscription_count() const -> std::size_t
-  {
-#ifdef USE_FLUX_ENABLED
-    if (flux_) {
-      return flux_->subscriber_count();
-    }
-#endif
-    return ros_->get_subscription_count();
   }
 
   [[nodiscard]] auto uses_flux() const noexcept -> bool
@@ -457,6 +496,10 @@ private:
   bool device_ = false;
   rclcpp::Logger logger_;
   typename rclcpp::Publisher<MsgT>::SharedPtr ros_;
+  int jpeg_quality_ = 95;
+  std::function<std::unique_ptr<ImageCompressor>(Compressed, int, bool)> make_compressor_;
+  // Last, so that its thread, which takes this topic, stops first.
+  std::unique_ptr<ImageCompressor> compressor_;
 };
 
 // As rclcpp::create_publisher.
@@ -466,6 +509,75 @@ auto create_publisher(
   const PublisherOptions & options = {}) -> std::shared_ptr<Publisher<MsgT>>
 {
   return std::make_shared<Publisher<MsgT>>(node, topic, qos, options);
+}
+
+}  // namespace flux_wrapper
+
+// ImageCompressor publishes and subscribes with this header's types, and Publisher keeps one.
+#include "flux_wrapper/detail/image_compressor.hpp"
+
+namespace flux_wrapper
+{
+
+template <class MsgT>
+template <class NodeT>
+auto Publisher<MsgT>::make_compressor(
+  NodeT & node, const std::string & topic, const rclcpp::QoS & qos,
+  const PublisherOptions & options, Compressed mode, int quality,
+  bool device) -> std::unique_ptr<ImageCompressor>
+{
+  ImageCompressor::Options o;
+  o.qos = qos;
+  o.mode = mode;
+  o.jpeg_quality = quality;
+  o.backend = options.jpeg_backend;
+  o.input = device ? Device::Cuda : Device::Cpu;
+  o.mirror_to_ros = options.mirror_to_ros;
+  return std::make_unique<ImageCompressor>(node, topic, o);
+}
+
+template <class MsgT>
+template <class M, std::enable_if_t<std::is_same_v<M, sensor_msgs::msg::Image>, int>>
+void Publisher<MsgT>::set_compressed(Compressed mode)
+{
+  if (mode == Compressed::Off) {
+    compressor_.reset();
+  } else if (compressor_) {
+    compressor_->set_mode(mode);
+  } else {
+    compressor_ = make_compressor_(mode, jpeg_quality_, device_);
+  }
+}
+
+template <class MsgT>
+template <class M, std::enable_if_t<std::is_same_v<M, sensor_msgs::msg::Image>, int>>
+void Publisher<MsgT>::set_jpeg_quality(int quality)
+{
+  if (compressor_) {
+    compressor_->set_jpeg_quality(quality);
+  } else if (quality < 1 || quality > 100) {
+    throw std::invalid_argument("flux_wrapper: jpeg_quality must be 1 to 100");
+  }
+  jpeg_quality_ = quality;
+}
+
+template <class MsgT>
+auto Publisher<MsgT>::get_subscription_count() const -> std::size_t
+{
+  std::size_t n = 0;
+#ifdef USE_FLUX_ENABLED
+  if (flux_) {
+    n = flux_->subscriber_count();
+  } else
+#endif
+  {
+    n = ros_->get_subscription_count();
+  }
+  // The compressor's own subscription wants the images only while it encodes.
+  if (compressor_ && n != 0 && !compressor_->encoding()) {
+    --n;
+  }
+  return n;
 }
 
 }  // namespace flux_wrapper
