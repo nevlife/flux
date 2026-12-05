@@ -530,16 +530,50 @@ fn random_epoch(last: u32) -> u32 {
     }
 }
 
+/// Device, inode and ctime of `dir`: a create, unlink or rename in it sets its ctime. None when it
+/// cannot vouch for a listing: a change in the clock tick that set the ctime would leave it as it
+/// is, so a ctime younger than `SKEW_PROBE_NS` is not trusted.
+fn dir_stamp(dir: &str) -> Option<(u64, u64, i64, i64)> {
+    let m = std::fs::metadata(dir).ok()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    let at = Duration::new(
+        u64::try_from(m.ctime()).ok()?,
+        u32::try_from(m.ctime_nsec()).ok()?,
+    );
+    if now.saturating_sub(at) < Duration::from_nanos(SKEW_PROBE_NS) {
+        return None;
+    }
+    Some((m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
+}
+
+#[cfg(test)]
+const LISTING_DIR_ENV: &str = "FLUX_TEST_LISTING_DIR";
+#[cfg(test)]
+static LISTINGS: AtomicU32 = AtomicU32::new(0);
+
+fn listing_dir() -> String {
+    #[cfg(test)]
+    if let Some(d) = std::env::var_os(LISTING_DIR_ENV) {
+        return d.to_string_lossy().into_owned();
+    }
+    "/dev/shm".to_owned()
+}
+
 /// The layout version of another build's signpost for the same key and fingerprint, from a listing
-/// of /dev/shm the process shares and renews at most once a `SKEW_PROBE_NS`: a subscriber with no
-/// publisher yet asks on every attach.
+/// of /dev/shm the process shares. A subscriber with no publisher yet asks on every attach, and an
+/// executor attaches on every pass: at most once a `SKEW_PROBE_NS` the directory's stamp is read,
+/// and the listing renewed only when the stamp changed.
 fn other_layout(signpost: &str) -> Option<u32> {
     struct Listing {
         at_ns: u64,
+        stamp: Option<(u64, u64, i64, i64)>,
         names: Vec<(u32, String)>,
     }
     static LISTING: Mutex<Listing> = Mutex::new(Listing {
         at_ns: 0,
+        stamp: None,
         names: Vec::new(),
     });
     let ours = signpost.strip_prefix(&format!("/flux.v{LAYOUT_VERSION}."))?;
@@ -550,17 +584,25 @@ fn other_layout(signpost: &str) -> Option<u32> {
         let now = sys::monotonic_ns();
         if l.at_ns == 0 || now.saturating_sub(l.at_ns) >= SKEW_PROBE_NS {
             l.at_ns = now;
-            l.names = std::fs::read_dir("/dev/shm")
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|e| {
-                    let n = e.file_name().into_string().ok()?;
-                    let (v, rest) = n.strip_prefix("flux.v")?.split_once('.')?;
-                    let v = v.parse().ok().filter(|&v| v != LAYOUT_VERSION)?;
-                    Some((v, rest.to_owned()))
-                })
-                .collect();
+            let dir = listing_dir();
+            // Before the listing: a change after it moves the ctime past this one.
+            let stamp = dir_stamp(&dir);
+            if stamp.is_none() || stamp != l.stamp {
+                #[cfg(test)]
+                LISTINGS.fetch_add(1, Ordering::Relaxed);
+                l.names = std::fs::read_dir(&dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter_map(|e| {
+                        let n = e.file_name().into_string().ok()?;
+                        let (v, rest) = n.strip_prefix("flux.v")?.split_once('.')?;
+                        let v = v.parse().ok().filter(|&v| v != LAYOUT_VERSION)?;
+                        Some((v, rest.to_owned()))
+                    })
+                    .collect();
+            }
+            l.stamp = stamp;
         }
         l.names
             .iter()
@@ -879,6 +921,78 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    /// A subscription with no publisher is attached on every pass of its executor, which another
+    /// channel's frames wake 30 times a second and more. In steady state that reads no listing.
+    /// Alone in a child, on a directory of its own: a host's /dev/shm changes under it.
+    #[test]
+    fn a_waiting_subscription_lists_no_unchanged_directory() {
+        use std::time::{Duration, Instant};
+
+        use crate::channel::{Channel, PublisherWatch};
+        use crate::qos::{MemoryPolicy, QoS};
+
+        const TEST: &str = "discovery::tests::a_waiting_subscription_lists_no_unchanged_directory";
+        let Some(dir) = std::env::var_os(super::LISTING_DIR_ENV) else {
+            let dir = format!("/dev/shm/flux_test_listing_{}", std::process::id());
+            std::fs::create_dir(&dir).unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([TEST, "--exact", "--test-threads=1"])
+                .env(super::LISTING_DIR_ENV, &dir);
+            let out = crate::sys::test_output(&mut child);
+            std::fs::remove_dir_all(&dir).unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        };
+        let name = signpost_name(&format!("/d{}_waiting", std::process::id()), NO_SCHEMA).unwrap();
+        let watch = PublisherWatch::open(&name).unwrap();
+        let attach = || {
+            let r =
+                Channel::open_watched(&watch, NO_SCHEMA, QoS::default(), MemoryPolicy::default());
+            r.err().unwrap()
+        };
+        // Past the first listing and a ctime too young to vouch for one.
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(300) {
+            assert!(matches!(attach(), Error::NotReady(_)));
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let before = super::LISTINGS.load(Ordering::Relaxed);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            assert!(matches!(attach(), Error::NotReady(_)));
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let listed = super::LISTINGS.load(Ordering::Relaxed) - before;
+        assert_eq!(listed, 0, "{listed} listings in 2 s of nothing new");
+        // A name the directory gains is still seen within a probe or two.
+        let rest = name
+            .strip_prefix(&format!("/flux.v{LAYOUT_VERSION}."))
+            .unwrap();
+        let theirs = std::path::Path::new(&dir).join(format!("flux.v11.{rest}"));
+        std::fs::write(&theirs, b"").unwrap();
+        let start = Instant::now();
+        let err = loop {
+            match attach() {
+                Error::NotReady(_) if start.elapsed() < Duration::from_secs(1) => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                e => break e,
+            }
+        };
+        assert!(matches!(err, Error::Mismatch(_)), "{err}");
+        assert!(
+            start.elapsed() < Duration::from_nanos(3 * super::SKEW_PROBE_NS),
+            "seen after {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]
