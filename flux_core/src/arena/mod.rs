@@ -154,6 +154,65 @@ pub(crate) fn request(mem: MemoryPolicy) -> Result<()> {
         .map_err(|e| Error::io("mlock or madvise of the arena", &a.name, e))
 }
 
+/// Why `Arena::alloc` gave no block.
+#[derive(Debug)]
+pub enum Refusal {
+    /// The alignment is not a power of two.
+    Align(usize),
+    /// No free range that large is left in the arena's `size` bytes (`FLUX_ARENA_BYTES`).
+    Full { size: usize },
+    /// The pages of `[from, to)` could not be reserved; ENOSPC when `/dev/shm` is full. `free`
+    /// is what `/dev/shm` had then, free and total bytes.
+    Reserve {
+        from: u64,
+        to: u64,
+        error: io::Error,
+        free: Option<(u64, u64)>,
+    },
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refusal::Align(align) => write!(f, "the alignment {align} is not a power of two"),
+            Refusal::Full { size } => write!(
+                f,
+                "no free range that large is left in its {size} bytes (FLUX_ARENA_BYTES)"
+            ),
+            Refusal::Reserve {
+                from,
+                to,
+                error,
+                free,
+            } => {
+                write!(
+                    f,
+                    "reserving {} more bytes of /dev/shm (arena offset {from}) failed: {error}",
+                    to - from
+                )?;
+                match free {
+                    Some((free, total)) => {
+                        write!(f, "; /dev/shm has {free} of {total} bytes free")
+                    }
+                    None => Ok(()),
+                }
+            }
+        }
+    }
+}
+
+/// Free and total bytes of the file system `fd` is on.
+fn shm_free(fd: RawFd) -> Option<(u64, u64)> {
+    // SAFETY: statvfs is plain data; all zeros is a valid value.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: plain syscall into a local.
+    if unsafe { libc::fstatvfs(fd, &raw mut st) } != 0 {
+        return None;
+    }
+    let unit = st.f_frsize;
+    Some((st.f_bavail * unit, st.f_blocks * unit))
+}
+
 /// The publisher side: this process's arena, read-write.
 pub struct Arena {
     name: String,
@@ -283,15 +342,31 @@ impl Arena {
         Err(io::Error::other("no free arena name"))
     }
 
-    pub fn alloc(&self, bytes: usize, align: usize) -> Option<u64> {
+    pub fn alloc(&self, bytes: usize, align: usize) -> std::result::Result<u64, Refusal> {
         if !align.is_power_of_two() {
-            return None;
+            return Err(Refusal::Align(align));
         }
         let (fd, base) = (self.live.raw(), self.base);
+        let mut failed = None;
         let mut h = self.heap.lock();
-        let off = h.alloc(bytes as u64, align as u64, &mut |from, to| {
-            commit_file(fd, base, from, to)
-        })?;
+        let Some(off) = h.alloc(bytes as u64, align as u64, &mut |from, to| {
+            commit_file(fd, base, from, to).map_err(|e| {
+                let kind = e.kind();
+                failed = Some((from, to, e));
+                io::Error::from(kind)
+            })
+        }) else {
+            drop(h);
+            return Err(match failed {
+                Some((from, to, error)) => Refusal::Reserve {
+                    from,
+                    to,
+                    error,
+                    free: shm_free(fd),
+                },
+                None => Refusal::Full { size: self.size },
+            });
+        };
         // Another block of this size past this one would make pages usable on the caller's
         // thread: fallocate, then a fault per page on the first store. Ask the filler to make
         // them usable now, off this thread.
@@ -301,7 +376,7 @@ impl Arena {
         if short && self.ahead.fetch_max(want, Ordering::Relaxed) < want {
             crate::channel::arena_ahead();
         }
-        Some(off)
+        Ok(off)
     }
 
     /// Makes the pages up to what `alloc` asked for usable and maps them into this process, so
@@ -611,7 +686,7 @@ fn attach_hook() {
 
 unsafe extern "C" fn hook_alloc(bytes: usize, align: usize) -> *mut c_void {
     existing()
-        .and_then(|a| a.alloc(bytes, align).map(|off| a.ptr(off).cast()))
+        .and_then(|a| a.alloc(bytes, align).ok().map(|off| a.ptr(off).cast()))
         .unwrap_or(std::ptr::null_mut())
 }
 
@@ -725,6 +800,26 @@ mod tests {
         assert_eq!(h.lists_in_use(), 1);
         // SAFETY: mapped above; nothing points into it any more.
         unsafe { sys::munmap(base, size) };
+    }
+
+    /// A reservation /dev/shm has no room for names the error, the mount, the bytes it wanted
+    /// and what was free.
+    #[test]
+    fn a_refused_reservation_names_the_mount_and_the_bytes() {
+        let r = Refusal::Reserve {
+            from: 8 * COMMIT_STEP,
+            to: 9 * COMMIT_STEP,
+            error: io::Error::from_raw_os_error(libc::ENOSPC),
+            free: Some((4096, 64 << 20)),
+        };
+        let s = r.to_string();
+        for want in [
+            "reserving 4194304 more bytes of /dev/shm (arena offset 33554432)",
+            "No space left on device (os error 28)",
+            "/dev/shm has 4096 of 67108864 bytes free",
+        ] {
+            assert!(s.contains(want), "{s}");
+        }
     }
 
     #[test]

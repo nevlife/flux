@@ -68,7 +68,7 @@ impl Heap {
         let sh = unsafe { &*self.sh };
         let len = u32::try_from(bytes).ok()?;
         let a = sh.gpu_arena()?;
-        let off = alloc_or_sweep(|| a.alloc(bytes, align))?;
+        let off = alloc_or_sweep(|| a.alloc(bytes, align).ok_or(())).ok()?;
         sh.own(self.slot, Owned::Gpu(a, off, len));
         Some((a.device_ptr(off), off))
     }
@@ -80,9 +80,10 @@ impl Heap {
     pub unsafe fn alloc(&self, bytes: usize, align: usize) -> Option<(*mut u8, u64)> {
         let len = u32::try_from(bytes).ok()?;
         let a = arena::arena()?;
-        let off = alloc_or_sweep(|| a.alloc(bytes, align))?;
         // SAFETY: the live loan holds the channel.
-        unsafe { &*self.sh }.own(self.slot, Owned::Block(off, len));
+        let sh = unsafe { &*self.sh };
+        let off = sh.arena_block(alloc_or_sweep(|| a.alloc(bytes, align)), a, bytes)?;
+        sh.own(self.slot, Owned::Block(off, len));
         Some((a.ptr(off), off))
     }
 
@@ -111,8 +112,8 @@ impl Heap {
 
 /// An arena with no room tries again once the blocks of dropped publishers' slots whose readers
 /// have let go are freed.
-fn alloc_or_sweep(alloc: impl Fn() -> Option<u64>) -> Option<u64> {
-    alloc().or_else(|| if sweep_orphans() { alloc() } else { None })
+fn alloc_or_sweep<E>(alloc: impl Fn() -> Result<u64, E>) -> Result<u64, E> {
+    alloc().or_else(|e| if sweep_orphans() { alloc() } else { Err(e) })
 }
 
 impl Loan {
@@ -339,7 +340,7 @@ impl Loan {
             } else {
                 let len = u32::try_from(list).ok()?;
                 let a = arena::arena()?;
-                let off = a.alloc(list, 8)?;
+                let off = a.alloc(list, 8).ok()?;
                 // SAFETY: list bytes of the arena, this frame's from here.
                 unsafe { write_list(v, a.ptr(off)) };
                 v.push(Owned::Block(off, len));
