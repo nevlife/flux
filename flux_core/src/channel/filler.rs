@@ -57,9 +57,11 @@ pub(super) fn watch(sh: &Arc<ChannelShared>, mem: MemoryPolicy) -> bool {
     sender().is_some_and(|tx| tx.send(Ask::Watch(Arc::downgrade(sh), mem)).is_ok())
 }
 
-/// Asks for one more slot of `sh`; again only once the filler took the last ask.
+/// Asks for one more slot of `sh`; again only once the filler took the last ask, and not once the
+/// segment can add none: a channel with all its slots would wake the filler on every claim.
 pub(super) fn ask(sh: &ChannelShared) {
-    if !sh.want_slot.swap(true, Ordering::Relaxed)
+    if sh.seg.may_add_slot()
+        && !sh.want_slot.swap(true, Ordering::Relaxed)
         && let Some(tx) = sender()
     {
         let _ = tx.send(Ask::Slot);

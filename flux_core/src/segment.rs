@@ -574,6 +574,13 @@ impl Segment {
             .min(self.layout.slot_count)
     }
 
+    /// Whether `add_slot` may still add one: a slot without memory is left, and no slot has
+    /// failed to commit or lock.
+    pub(crate) fn may_add_slot(&self) -> bool {
+        self.ready.load(Ordering::Relaxed) < self.layout.slot_count
+            && !self.grown_out.load(Ordering::Relaxed)
+    }
+
     /// The publisher of a shm segment gives the next slot its memory, in `/dev/shm` committed or
     /// locked as `mem` asks, or on the device, and returns it. None once every slot has memory,
     /// when there is no room, and from the first slot that would not commit or lock: a slot short
@@ -582,10 +589,10 @@ impl Segment {
     /// `channel::filler`'s.
     pub(crate) fn add_slot(&self, mem: MemoryPolicy) -> Option<u32> {
         let fd = self.publisher_fd()?;
-        let s = self.ready.load(Ordering::Relaxed);
-        if s >= self.layout.slot_count || self.grown_out.load(Ordering::Relaxed) {
+        if !self.may_add_slot() {
             return None;
         }
+        let s = self.ready.load(Ordering::Relaxed);
         let stride = self.layout.payload_stride();
         if self.header.image_payload() {
             let Some(ImagePayload::Export(e)) = self.image.get() else {
