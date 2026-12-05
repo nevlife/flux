@@ -42,7 +42,7 @@ const NAME_MAX: usize = 255;
 const NAP: Duration = Duration::from_micros(100);
 const BOOTSTRAP_SPINS: u32 = 5000;
 const MAX_EPOCH_TRIES: u32 = 64;
-const SKEW_PROBE_NS: u64 = 100_000_000;
+pub(crate) const SKEW_PROBE_NS: u64 = 100_000_000;
 
 const _: () = {
     // "flux.v<ver>." "d<domain>." key ".<fp16>" ".e<epoch>", each at its widest.

@@ -16,7 +16,7 @@ use std::thread::{self, JoinHandle};
 use std::{mem, ptr};
 
 use crate::channel::{Channel, ChannelShared, PublisherWatch, Waiter};
-use crate::discovery::SignpostMap;
+use crate::discovery::{SKEW_PROBE_NS, SignpostMap};
 use crate::error::{Error, Result};
 use crate::sys;
 use crate::trace::{self, event};
@@ -34,7 +34,8 @@ const DISABLE_FUTEX_WAITV_ENV: &str = "FLUX_DISABLE_FUTEX_WAITV";
 const PARK_NS: i64 = 50_000_000;
 
 pub trait Source: Send {
-    /// False while there is nothing to attach to yet. Asked again every pass.
+    /// False while there is nothing to attach to yet. Asked again every pass, and while its watch
+    /// has seen no publisher at all, at most once a `SKEW_PROBE_NS` (100 ms).
     fn attach(&mut self) -> Result<bool>;
     /// Takes at most one frame and runs its callback. True if it did.
     fn deliver_one(&mut self) -> Result<bool>;
@@ -341,6 +342,8 @@ struct Entry<'a> {
     seq: u32,
     probed: bool,
     blocked: bool,
+    /// When `attach` was last asked while no publisher had ever come up.
+    asked_ns: Option<u64>,
 }
 
 pub struct Executor<'a> {
@@ -462,6 +465,7 @@ impl<'a> Executor<'a> {
             seq: 0,
             probed: false,
             blocked: false,
+            asked_ns: None,
         });
         self.order = (0..self.entries.len()).collect();
         let entries = &self.entries;
@@ -525,11 +529,25 @@ impl<'a> Executor<'a> {
     /// `yield_now` is asked between callbacks, never before the first: the frame that woke the
     /// wait is always delivered.
     pub fn dispatch_yielding(&mut self, mut yield_now: impl FnMut() -> bool) -> Result<usize> {
+        let mut now = None;
         for e in &mut self.entries {
             e.probed = false;
             e.blocked = false;
             if e.src.channel().is_none() {
                 detach(e);
+                // With no publisher ever up, only another layout's could change the answer, and an
+                // attach looks for one at most once a SKEW_PROBE_NS. The epoch a publisher writes
+                // wakes the wait and ends this.
+                if unattached_watch(e).is_some_and(|w| w.epoch() == 0) {
+                    let t = *now.get_or_insert_with(sys::monotonic_ns);
+                    if e.asked_ns
+                        .is_some_and(|a| t.saturating_sub(a) < SKEW_PROBE_NS)
+                    {
+                        e.blocked = true;
+                        continue;
+                    }
+                    e.asked_ns = Some(t);
+                }
                 if !e.src.attach()? {
                     e.blocked = true;
                     continue;
