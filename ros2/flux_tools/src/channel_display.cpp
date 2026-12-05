@@ -15,8 +15,9 @@ namespace flux_tools::rviz
 
 using rviz_common::properties::StatusProperty;
 
-ChannelDisplay::ChannelDisplay(const char * description, std::uint64_t fingerprint)
-: frames_of_type_(fingerprint)
+ChannelDisplay::ChannelDisplay(
+  const char * description, std::uint64_t fingerprint, std::uint64_t also)
+: frames_of_type_(fingerprint), also_(also)
 {
   topic_property_ = new rviz_common::properties::EditableEnumProperty(
     "Topic", "", description, this, SLOT(updateTopic()));
@@ -60,8 +61,8 @@ void ChannelDisplay::fillTopicList(rviz_common::properties::EditableEnumProperty
   property->clearOptions();
   for (const flux::Topic & t : flux::enumerate_topics()) {
     if (
-      frames_of_type_.ours(t.fingerprint) && t.key_exact &&
-      flux::read_channel_stats(t.signpost).live) {
+      (frames_of_type_.ours(t.fingerprint) || (also_ != 0 && t.fingerprint == also_)) &&
+      t.key_exact && flux::read_channel_stats(t.signpost).live) {
       property->addOptionStd(t.key);
     }
   }
@@ -77,7 +78,13 @@ void ChannelDisplay::subscribe()
   // depth 1: the newest frame only, the same policy a viewer wants. max_borrow 1: update() holds
   // one view and drops it before returning, so a second lease is never needed.
   const auto qos = flux::QoS(1).max_borrow(1);
-  const std::uint64_t fingerprint = frames_of_type_.fingerprint_for(topic);
+  second_ = false;
+  if (also_ != 0) {
+    for (const flux::Topic & t : flux::enumerate_topics()) {
+      second_ = second_ || (t.key == topic && t.fingerprint == also_);
+    }
+  }
+  const std::uint64_t fingerprint = second_ ? also_ : frames_of_type_.fingerprint_for(topic);
   try {
     sub_ = std::make_unique<flux::Subscription>(
       *node_, topic, qos, flux::Subscription::Callback(), flux::SubscriptionOptions(), fingerprint);

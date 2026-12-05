@@ -8,6 +8,7 @@
 #include <rclcpp/logger.hpp>
 #include <rclcpp/logging.hpp>
 
+#include <sensor_msgs/msg/compressed_image.hpp>
 #include <sensor_msgs/msg/image.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <sensor_msgs/msg/point_field.hpp>
@@ -1026,6 +1027,32 @@ public:
   [[nodiscard]] auto is_dense() const noexcept -> bool { FLUX_WRAPPER_GET(is_dense) }
 
   // As View<Image>::to_msg().
+  using ViewBase::to_msg;
+};
+
+template <>
+class View<sensor_msgs::msg::CompressedImage>
+: public detail::ViewBase<sensor_msgs::msg::CompressedImage>
+{
+public:
+  using ViewBase::ViewBase;
+#ifdef USE_FLUX_ENABLED
+  View(const flux::Frame & f, const sensor_msgs::flux_msg::CompressedImage::View & fields) noexcept
+  : ViewBase(f, fields)
+  {
+  }
+#endif
+
+  [[nodiscard]] auto format() const noexcept -> std::string_view
+  {
+#ifdef USE_FLUX_ENABLED
+    if (flux_) {
+      return flux::wire::until_nul(flux_->format());
+    }
+#endif
+    return msg_->format;
+  }
+
   using ViewBase::to_msg;
 };
 

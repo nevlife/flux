@@ -1,6 +1,7 @@
 #ifndef FLUX_WRAPPER_SUBSCRIPTION_HPP
 #define FLUX_WRAPPER_SUBSCRIPTION_HPP
 
+#include "flux_wrapper/detail/jpeg.hpp"
 #include "flux_wrapper/messages.hpp"
 #include "flux_wrapper/runtime.hpp"
 
@@ -54,6 +55,11 @@ struct SubscriptionOptions
   // restarts. Over ROS it bounds only the device buffers of Device::Cuda: a message that finds
   // none free is skipped. flux's QoS default.
   std::uint32_t max_borrow = detail::default_max_borrow();
+  // Image only. Compressed subscribes to <topic>/compressed, image_transport's JPEG topic or a
+  // PublisherOptions::compressed channel, and gives each image decoded on the CPU, in the encoding
+  // its format names (rgb8, bgr8, rgba8, bgra8, mono8). An image that does not decode is skipped
+  // and counted in rejected().
+  Transport transport = Transport::Raw;
 };
 
 namespace detail
@@ -187,7 +193,90 @@ struct StagedMessage
 };
 #endif
 
+// Transport::Compressed: each JPEG decoded on the taking thread into an Image that is used again
+// while no View holds it, so that one no larger than the last allocates nothing.
+class Decoding
+{
+public:
+  Decoding(rclcpp::Logger logger, std::string topic)
+  : logger_(std::move(logger)), topic_(std::move(topic))
+  {
+  }
+
+  template <class SinkT>
+  void operator()(const View<sensor_msgs::msg::CompressedImage> & v, const SinkT & sink)
+  {
+    if (!image_ || image_.use_count() > 1) {
+      image_ = std::make_shared<sensor_msgs::msg::Image>();
+    }
+    const auto in = v.data();
+    if (!decoder_.decode(in.data(), in.size(), v.format(), meta_, image_->data)) {
+      reject(decoder_.error());
+      return;
+    }
+    image_->header.stamp = v.stamp();
+    image_->header.frame_id = v.frame_id();
+    image_->height = meta_.height;
+    image_->width = meta_.width;
+    image_->step = meta_.step;
+    image_->encoding = meta_.encoding;
+    image_->is_bigendian = 0;
+#ifdef FLUX_WRAPPER_CUDA
+    // shortcut: decoded on the CPU and copied to the device; nvJPEG could decode on the device.
+    if (pool) {
+      StagingPool::Lease lease = pool->upload(image_->data.data(), image_->data.size());
+      if (!lease) {
+        reject("its max_borrow device buffers held or the copy to the device failed");
+        return;
+      }
+      sink(
+        StagedMessage<sensor_msgs::msg::Image>{image_, std::move(lease)},
+        [](const StagedMessage<sensor_msgs::msg::Image> & s) {
+          return View<sensor_msgs::msg::Image>(*s.msg, s.lease.device(), s.lease.stream());
+        });
+      return;
+    }
+#endif
+    sink(
+      std::shared_ptr<const sensor_msgs::msg::Image>(image_),
+      [](const std::shared_ptr<const sensor_msgs::msg::Image> & p) {
+        return View<sensor_msgs::msg::Image>(*p);
+      });
+  }
+
+  [[nodiscard]] auto rejected() const noexcept -> std::uint64_t
+  {
+    return rejected_.load(std::memory_order_relaxed);
+  }
+
+#ifdef FLUX_WRAPPER_CUDA
+  std::shared_ptr<StagingPool> pool;
+#endif
+
+private:
+  void reject(const std::string & why)
+  {
+    if (rejected_.fetch_add(1, std::memory_order_relaxed) == 0) {
+      RCLCPP_ERROR(
+        logger_,
+        "%s: skipped an image that did not decode: %s; later ones are counted in "
+        "rejected(), not logged",
+        topic_.c_str(), why.c_str());
+    }
+  }
+
+  rclcpp::Logger logger_;
+  std::string topic_;
+  JpegDecoder decoder_;
+  DecodedImage meta_;
+  std::shared_ptr<sensor_msgs::msg::Image> image_;
+  std::atomic<std::uint64_t> rejected_{0};
+};
+
 }  // namespace detail
+
+template <class MsgT>
+class Subscription;
 
 // One topic over flux or over ROS, chosen once per process by use_flux(). The callback gets a
 // View with the message's fields on both paths. On the flux path a Callback's View aliases the
@@ -223,7 +312,7 @@ public:
   [[nodiscard]] auto uses_flux() const noexcept -> bool
   {
 #ifdef USE_FLUX_ENABLED
-    return flux_ != nullptr;
+    return flux_ != nullptr || compressed_flux_;
 #else
     return false;
 #endif
@@ -232,9 +321,13 @@ public:
   // Device::Cuda was asked for and is used.
   [[nodiscard]] auto uses_device() const noexcept -> bool { return device_; }
 
-  // Frames of a Device::Cuda publisher skipped for a bad aux header; the first is logged.
+  // Frames of a Device::Cuda publisher skipped for a bad aux header, and with
+  // Transport::Compressed images that did not decode; the first is logged.
   [[nodiscard]] auto rejected() const noexcept -> std::uint64_t
   {
+    if (decoding_) {
+      return decoding_->rejected();
+    }
 #ifdef USE_FLUX_ENABLED
     if (rejects_) {
       return rejects_->count.load(std::memory_order_relaxed);
@@ -256,6 +349,14 @@ private:
     }
     [[maybe_unused]] const bool cuda =
       detail::cuda_usable<MsgT>(node.get_logger(), topic, options.device);
+    if (options.transport == Transport::Compressed) {
+      if constexpr (std::is_same_v<MsgT, sensor_msgs::msg::Image>) {
+        open_compressed(node, topic, qos, std::move(sink), options, cuda);
+        return;
+      } else {
+        throw std::invalid_argument("flux_wrapper: Transport::Compressed takes an Image topic");
+      }
+    }
 #ifdef USE_FLUX_ENABLED
     if (use_flux()) {
       flux::QoS q(static_cast<std::uint32_t>(qos.depth()));
@@ -353,6 +454,40 @@ private:
       ros_options);
   }
 
+  template <class NodeT>
+  void open_compressed(
+    NodeT & node, const std::string & topic, const rclcpp::QoS & qos, SinkPtr sink,
+    const SubscriptionOptions & options, [[maybe_unused]] bool cuda)
+  {
+    const std::string name = topic + "/compressed";
+    decoding_ = std::make_shared<detail::Decoding>(node.get_logger(), name);
+#ifdef FLUX_WRAPPER_CUDA
+    if (cuda) {
+      decoding_->pool = detail::StagingPool::create(options.max_borrow);
+      if (!decoding_->pool) {
+        RCLCPP_WARN(
+          node.get_logger(), "%s: Device::Cuda: no CUDA stream could be created; using Cpu",
+          topic.c_str());
+      }
+    }
+    device_ = decoding_->pool != nullptr;
+#endif
+    // Views of the JPEG end with the decode, so one is enough; a held View holds the Image.
+    SubscriptionOptions o;
+    o.callback_group = options.callback_group;
+    o.max_borrow = 1;
+    auto in = std::make_shared<Subscription<sensor_msgs::msg::CompressedImage>>(
+      node, name, qos,
+      [sink = std::move(sink), d = decoding_](const View<sensor_msgs::msg::CompressedImage> & v) {
+        (*d)(v, *sink);
+      },
+      o);
+#ifdef USE_FLUX_ENABLED
+    compressed_flux_ = in->uses_flux();
+#endif
+    compressed_ = std::move(in);
+  }
+
 #ifdef USE_FLUX_ENABLED
   struct Rejects
   {
@@ -394,8 +529,12 @@ private:
   std::unique_ptr<flux::Subscription> flux_;
   std::shared_ptr<Rejects> rejects_;
   std::unique_ptr<flux::Subscription> gpu_;
+  bool compressed_flux_ = false;
 #endif
   typename rclcpp::Subscription<MsgT>::SharedPtr ros_;
+  std::shared_ptr<detail::Decoding> decoding_;
+  // Transport::Compressed: the Subscription<CompressedImage> that feeds decoding_.
+  std::shared_ptr<void> compressed_;
   bool device_ = false;
 };
 

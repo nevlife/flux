@@ -26,7 +26,8 @@ class ChannelDisplay : public rviz_common::Display
   Q_OBJECT
 
 public:
-  ChannelDisplay(const char * description, std::uint64_t fingerprint);
+  // `also`: a second type the Topic property offers, when not 0.
+  ChannelDisplay(const char * description, std::uint64_t fingerprint, std::uint64_t also = 0);
   ChannelDisplay(const ChannelDisplay &) = delete;
   auto operator=(const ChannelDisplay &) -> ChannelDisplay & = delete;
   ChannelDisplay(ChannelDisplay &&) = delete;
@@ -46,6 +47,7 @@ protected:
   auto take() -> flux::Frame;
   // Counts a frame shown, in the Topic status.
   void shown();
+  [[nodiscard]] auto of_second_type() const -> bool { return second_; }
 
   // `frame` read as its type (TypedFrames::view).
   template <class View>
@@ -65,6 +67,8 @@ private Q_SLOTS:
 
 private:
   flux_tools::TypedFrames frames_of_type_;
+  std::uint64_t also_;
+  bool second_ = false;
   std::unique_ptr<flux::Subscription> sub_;
   std::uint64_t frames_ = 0;
 };

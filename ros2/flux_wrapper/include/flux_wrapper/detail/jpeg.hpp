@@ -17,6 +17,10 @@ enum class Compressed { Off, OnDemand, Always };
 // Auto: nvJPEG for a frame in device memory when it can be had, the CPU otherwise.
 enum class JpegBackend { Auto, Cpu, Gpu };
 
+// SubscriptionOptions::transport of an Image subscription: Compressed takes <topic>/compressed and
+// gives each image decoded.
+enum class Transport { Raw, Compressed };
+
 namespace detail
 {
 
@@ -46,6 +50,42 @@ public:
   virtual auto encode(const ImageRef & in, int quality, std::vector<std::uint8_t> & out)
     -> bool = 0;
   [[nodiscard]] virtual auto error() const -> const std::string & = 0;
+};
+
+struct DecodedImage
+{
+  std::uint32_t width = 0;
+  std::uint32_t height = 0;
+  std::uint32_t step = 0;
+  std::string encoding;
+};
+
+// libjpeg-turbo. The output is the encoding before ';' in an image_transport format (rgb8, bgr8,
+// rgba8, bgra8, mono8), else bgr8 or mono8 by the JPEG's components.
+class JpegDecoder
+{
+public:
+  JpegDecoder();
+  ~JpegDecoder();
+  JpegDecoder(const JpegDecoder &) = delete;
+  auto operator=(const JpegDecoder &) -> JpegDecoder & = delete;
+  JpegDecoder(JpegDecoder &&) = delete;
+  auto operator=(JpegDecoder &&) -> JpegDecoder & = delete;
+
+  // False with why in error(); `out` keeps its capacity across calls.
+  auto decode(
+    const std::uint8_t * in, std::size_t n, std::string_view format, DecodedImage & image,
+    std::vector<std::uint8_t> & out) -> bool;
+  // As decode() in two steps, for a caller that owns the output: start() reads the header into
+  // `image` (step * height bytes), finish() writes the pixels. False with why in error().
+  auto start(const std::uint8_t * in, std::size_t n, std::string_view format, DecodedImage & image)
+    -> bool;
+  auto finish(std::uint8_t * out) -> bool;
+  [[nodiscard]] auto error() const -> const std::string &;
+
+private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
 };
 
 }  // namespace detail

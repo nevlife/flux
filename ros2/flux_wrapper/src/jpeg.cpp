@@ -1,5 +1,6 @@
 #include "flux_wrapper/detail/jpeg.hpp"
 
+#include <algorithm>
 #include <csetjmp>
 #include <cstdio>
 #include <cstring>
@@ -351,7 +352,143 @@ private:
   const JpegEncoder * last_ = &cpu_;
 };
 
+// A header that claims more than this is taken for a damaged one, not allocated.
+constexpr std::uint64_t kMaxDecodedBytes = std::uint64_t{1} << 30;
+
+// Corrupt-data warnings: the decoder goes on, and a viewer would print one per frame.
+void quiet(j_common_ptr /*c*/)
+{
+}
+
+// The encoding to decode into: the one before ';' in `format`, as image_transport names it.
+auto decoded_layout(std::string_view format, int components, std::string & encoding, Layout & l)
+  -> bool
+{
+  std::string_view named = format.substr(0, format.find(';'));
+  while (!named.empty() && named.front() == ' ') {
+    named.remove_prefix(1);
+  }
+  while (!named.empty() && named.back() == ' ') {
+    named.remove_suffix(1);
+  }
+  if (!layout(named, l)) {
+    named = components == 1 ? "mono8" : "bgr8";
+    layout(named, l);
+  }
+  encoding = named;
+  // libjpeg sets alpha to 0xFF only for the RGBA spaces; RGBX leaves it undefined.
+  if (l.space == JCS_EXT_RGBX) {
+    l.space = JCS_EXT_RGBA;
+  } else if (l.space == JCS_EXT_BGRX) {
+    l.space = JCS_EXT_BGRA;
+  }
+  return true;
+}
+
 }  // namespace
+
+struct JpegDecoder::Impl
+{
+  jpeg_decompress_struct c{};
+  ErrorManager err{};
+  std::vector<JSAMPROW> rows;
+  std::string error;
+  std::uint32_t step = 0;
+  bool started = false;
+};
+
+JpegDecoder::JpegDecoder() : impl_(std::make_unique<Impl>())
+{
+  impl_->c.err = jpeg_std_error(&impl_->err.pub);
+  impl_->err.pub.error_exit = error_exit;
+  impl_->err.pub.output_message = quiet;
+  jpeg_create_decompress(&impl_->c);
+}
+
+JpegDecoder::~JpegDecoder()
+{
+  jpeg_destroy_decompress(&impl_->c);
+}
+
+auto JpegDecoder::start(
+  const std::uint8_t * in, std::size_t n, std::string_view format, DecodedImage & image) -> bool
+{
+  Impl & d = *impl_;
+  if (d.started) {
+    jpeg_abort_decompress(&d.c);
+    d.started = false;
+  }
+  if (format.find("png") != std::string_view::npos) {
+    d.error = "format '" + std::string(format) + "' is not JPEG";
+    return false;
+  }
+  if (setjmp(d.err.jump) != 0) {
+    jpeg_abort_decompress(&d.c);
+    d.error = d.err.message;
+    return false;
+  }
+  jpeg_mem_src(&d.c, in, static_cast<unsigned long>(n));
+  jpeg_read_header(&d.c, TRUE);
+  Layout l{};
+  decoded_layout(format, d.c.num_components, image.encoding, l);
+  d.c.out_color_space = l.space;
+  jpeg_calc_output_dimensions(&d.c);
+  const std::uint64_t step = std::uint64_t{d.c.output_width} * l.components;
+  if (step * d.c.output_height > kMaxDecodedBytes) {
+    jpeg_abort_decompress(&d.c);
+    d.error = "the JPEG header claims " + std::to_string(d.c.output_width) + "x" +
+              std::to_string(d.c.output_height) + " pixels";
+    return false;
+  }
+  image.width = d.c.output_width;
+  image.height = d.c.output_height;
+  image.step = static_cast<std::uint32_t>(step);
+  d.step = image.step;
+  d.started = true;
+  return true;
+}
+
+auto JpegDecoder::finish(std::uint8_t * out) -> bool
+{
+  Impl & d = *impl_;
+  if (!d.started) {
+    d.error = "finish() without a start()";
+    return false;
+  }
+  d.started = false;
+  if (setjmp(d.err.jump) != 0) {
+    jpeg_abort_decompress(&d.c);
+    d.error = d.err.message;
+    return false;
+  }
+  jpeg_start_decompress(&d.c);
+  d.rows.resize(d.c.output_height);
+  for (std::uint32_t y = 0; y < d.c.output_height; ++y) {
+    d.rows[y] = out + static_cast<std::size_t>(y) * d.step;
+  }
+  while (d.c.output_scanline < d.c.output_height) {
+    jpeg_read_scanlines(
+      &d.c, d.rows.data() + d.c.output_scanline, d.c.output_height - d.c.output_scanline);
+  }
+  jpeg_finish_decompress(&d.c);
+  return true;
+}
+
+auto JpegDecoder::decode(
+  const std::uint8_t * in, std::size_t n, std::string_view format, DecodedImage & image,
+  std::vector<std::uint8_t> & out) -> bool
+{
+  if (!start(in, n, format, image)) {
+    return false;
+  }
+  out.resize(static_cast<std::size_t>(image.step) * image.height);
+  return finish(out.data());
+}
+
+auto JpegDecoder::error() const -> const std::string &
+{
+  return impl_->error;
+}
 
 auto jpeg_format(std::string_view encoding) -> std::string
 {
@@ -381,3 +518,110 @@ auto JpegEncoder::create(JpegBackend backend, std::string & error) -> std::uniqu
 }
 
 }  // namespace flux_wrapper::detail
+
+// For the Python module's ctypes, which reaches the same encoder and decoder through these; not a
+// public API. Status: 1 done, 0 failed with why in the *_error() string.
+extern "C" {
+
+struct FluxWrapperJpegEncoder
+{
+  std::unique_ptr<flux_wrapper::detail::JpegEncoder> encoder;
+  std::vector<std::uint8_t> out;
+  std::string error;
+};
+
+auto flux_wrapper_jpeg_encoder_new(int backend) -> FluxWrapperJpegEncoder *
+{
+  auto * e = new FluxWrapperJpegEncoder();
+  e->encoder = flux_wrapper::detail::JpegEncoder::create(
+    static_cast<flux_wrapper::JpegBackend>(backend), e->error);
+  return e;
+}
+
+void flux_wrapper_jpeg_encoder_free(FluxWrapperJpegEncoder * e)
+{
+  delete e;
+}
+
+auto flux_wrapper_jpeg_encoder_error(const FluxWrapperJpegEncoder * e) -> const char *
+{
+  return e->encoder ? e->encoder->error().c_str() : e->error.c_str();
+}
+
+auto flux_wrapper_jpeg_encode(
+  FluxWrapperJpegEncoder * e, const std::uint8_t * data, int on_device, void * stream,
+  std::uint32_t width, std::uint32_t height, std::uint32_t step, const char * encoding, int quality,
+  const std::uint8_t ** out, std::size_t * out_len) -> int
+{
+  if (!e->encoder) {
+    return 0;
+  }
+  flux_wrapper::detail::ImageRef ref;
+  ref.data = data;
+  ref.on_device = on_device != 0;
+  ref.stream = stream;
+  ref.width = width;
+  ref.height = height;
+  ref.step = step;
+  ref.encoding = encoding;
+  if (!e->encoder->encode(ref, quality, e->out)) {
+    return 0;
+  }
+  *out = e->out.data();
+  *out_len = e->out.size();
+  return 1;
+}
+
+// The format's length, 0 when no encoder takes `encoding`; written up to len bytes with a NUL.
+auto flux_wrapper_jpeg_format(const char * encoding, char * out, std::size_t len) -> std::size_t
+{
+  const std::string f = flux_wrapper::detail::jpeg_format(encoding);
+  if (len != 0) {
+    const std::size_t n = std::min(f.size(), len - 1);
+    std::memcpy(out, f.data(), n);
+    out[n] = '\0';
+  }
+  return f.size();
+}
+
+auto flux_wrapper_jpeg_decoder_new() -> flux_wrapper::detail::JpegDecoder *
+{
+  return new flux_wrapper::detail::JpegDecoder();
+}
+
+void flux_wrapper_jpeg_decoder_free(flux_wrapper::detail::JpegDecoder * d)
+{
+  delete d;
+}
+
+auto flux_wrapper_jpeg_decoder_error(const flux_wrapper::detail::JpegDecoder * d) -> const char *
+{
+  return d->error().c_str();
+}
+
+// The header: width, height, step and the encoding (NUL-terminated in 32 bytes) of the pixels
+// that decode_finish() writes, step * height bytes.
+auto flux_wrapper_jpeg_decode_start(
+  flux_wrapper::detail::JpegDecoder * d, const std::uint8_t * in, std::size_t n,
+  const char * format, std::uint32_t * dims, char * encoding) -> int
+{
+  flux_wrapper::detail::DecodedImage image;
+  if (!d->start(in, n, format, image)) {
+    return 0;
+  }
+  dims[0] = image.width;
+  dims[1] = image.height;
+  dims[2] = image.step;
+  const std::size_t k = std::min<std::size_t>(image.encoding.size(), 31);
+  std::memcpy(encoding, image.encoding.data(), k);
+  encoding[k] = '\0';
+  return 1;
+}
+
+auto flux_wrapper_jpeg_decode_finish(flux_wrapper::detail::JpegDecoder * d, std::uint8_t * out)
+  -> int
+{
+  return d->finish(out) ? 1 : 0;
+}
+
+}  // extern "C"

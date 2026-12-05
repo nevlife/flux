@@ -43,6 +43,7 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <optional>
 #include <string>
@@ -2492,4 +2493,218 @@ TEST_F(WrapperTest, CudaImagesAreCompressed)
   const Decoded d = decode_jpeg(got->data.data(), got->data.size());
   EXPECT_EQ(d.width, kJpegW);
   EXPECT_LE(jpeg_error(d), 8);
+}
+
+namespace
+{
+// A decoded image as RGB (gray for mono8), for jpeg_error().
+auto as_decoded(
+  const std::uint8_t * data, std::uint32_t width, std::uint32_t height, std::uint32_t step,
+  const std::string & encoding) -> Decoded
+{
+  const bool mono = encoding == "mono8";
+  const std::size_t c = mono ? 1 : encoding.size() == 5 ? 4 : 3;
+  const bool bgr = encoding[0] == 'b';
+  Decoded d{width, height, mono ? 1 : 3, {}};
+  for (std::uint32_t y = 0; y < height; ++y) {
+    for (std::uint32_t x = 0; x < width; ++x) {
+      const std::uint8_t * p = data + static_cast<std::size_t>(y) * step + x * c;
+      if (mono) {
+        d.pixels.push_back(p[0]);
+      } else {
+        d.pixels.push_back(bgr ? p[2] : p[0]);
+        d.pixels.push_back(p[1]);
+        d.pixels.push_back(bgr ? p[0] : p[2]);
+      }
+    }
+  }
+  return d;
+}
+}  // namespace
+
+TEST(Jpeg, TheDecoderGivesTheEncodingTheFormatNames)
+{
+  std::string why;
+  auto e = flux_wrapper::detail::JpegEncoder::create(flux_wrapper::JpegBackend::Cpu, why);
+  ASSERT_TRUE(e) << why;
+  flux_wrapper::detail::JpegDecoder decoder;
+  for (const std::string enc : {"rgb8", "bgr8", "rgba8", "bgra8", "mono8"}) {
+    const std::vector<std::uint8_t> jpeg = encode(*e, gradient_image(enc, 8));
+    flux_wrapper::detail::DecodedImage image;
+    std::vector<std::uint8_t> out;
+    ASSERT_TRUE(
+      decoder.decode(jpeg.data(), jpeg.size(), flux_wrapper::detail::jpeg_format(enc), image, out))
+      << enc << ": " << decoder.error();
+    EXPECT_EQ(image.encoding, enc);
+    EXPECT_EQ(image.width, kJpegW);
+    EXPECT_EQ(image.height, kJpegH);
+    const std::size_t c = enc == "mono8" ? 1 : enc.size() == 5 ? 4 : 3;
+    EXPECT_EQ(image.step, kJpegW * c) << enc;
+    ASSERT_EQ(out.size(), static_cast<std::size_t>(image.step) * kJpegH) << enc;
+    EXPECT_LE(jpeg_error(as_decoded(out.data(), kJpegW, kJpegH, image.step, enc)), 8) << enc;
+    if (c == 4) {
+      EXPECT_EQ(out[3], 255) << enc << ": alpha";
+    }
+  }
+  // A format that names no encoding (an old publisher's "jpeg") gives bgr8 for color.
+  const std::vector<std::uint8_t> jpeg = encode(*e, gradient_image("rgb8", 0));
+  flux_wrapper::detail::DecodedImage image;
+  std::vector<std::uint8_t> out;
+  ASSERT_TRUE(decoder.decode(jpeg.data(), jpeg.size(), "jpeg", image, out)) << decoder.error();
+  EXPECT_EQ(image.encoding, "bgr8");
+  EXPECT_LE(jpeg_error(as_decoded(out.data(), kJpegW, kJpegH, image.step, "bgr8")), 8);
+  // Damaged bytes and a PNG fail with why, and the decoder goes on.
+  const std::vector<std::uint8_t> junk(100, 7);
+  EXPECT_FALSE(decoder.decode(junk.data(), junk.size(), "rgb8; jpeg compressed bgr8", image, out));
+  EXPECT_FALSE(decoder.error().empty());
+  EXPECT_FALSE(decoder.decode(jpeg.data(), jpeg.size(), "rgb8; png compressed rgb8", image, out));
+  EXPECT_NE(decoder.error().find("not JPEG"), std::string::npos);
+  EXPECT_TRUE(decoder.decode(jpeg.data(), jpeg.size(), "rgb8; jpeg compressed bgr8", image, out));
+}
+
+TEST_F(WrapperTest, CompressedTransportGivesTheDecodedImage)
+{
+  std::optional<Image> got;
+  std::atomic<bool> done{false};
+  flux_wrapper::SubscriptionOptions so;
+  so.transport = flux_wrapper::Transport::Compressed;
+  flux_wrapper::Subscription<Image> sub(
+    node(), "decoded", rclcpp::QoS(4),
+    [&](const flux_wrapper::View<Image> & v) {
+      if (!done) {
+        got = v.to_msg();
+        done = true;
+      }
+    },
+    so);
+  EXPECT_EQ(sub.uses_flux(), expect_flux());
+  flux_wrapper::PublisherOptions options;
+  options.compressed = flux_wrapper::Compressed::Always;
+  options.jpeg_backend = flux_wrapper::JpegBackend::Cpu;
+  flux_wrapper::Publisher<Image> pub(node(), "decoded", rclcpp::QoS(4), options);
+  const Image m = gradient_image("bgra8", 4);
+  run_until(done, [&] { EXPECT_TRUE(pub.publish(m)); });
+  ASSERT_TRUE(got);
+  EXPECT_EQ(got->encoding, "bgra8");
+  EXPECT_EQ(got->width, kJpegW);
+  EXPECT_EQ(got->height, kJpegH);
+  EXPECT_EQ(got->step, kJpegW * 4);
+  EXPECT_EQ(got->header.stamp.sec, 5);
+  EXPECT_EQ(got->header.frame_id, "camera");
+  EXPECT_LE(jpeg_error(as_decoded(got->data.data(), kJpegW, kJpegH, got->step, "bgra8")), 8);
+  EXPECT_EQ(sub.rejected(), 0U);
+}
+
+// Each image is encoded once however many subscribe to the compressed topic.
+TEST_F(WrapperTest, FourDecodingSubscribersShareOneEncode)
+{
+  flux_wrapper::Publisher<Image> pub(node(), "shared", rclcpp::QoS(4));
+  flux_wrapper::ImageCompressor::Options o;
+  o.backend = flux_wrapper::JpegBackend::Cpu;
+  flux_wrapper::ImageCompressor compressor(node(), "shared", o);
+  flux_wrapper::SubscriptionOptions so;
+  so.transport = flux_wrapper::Transport::Compressed;
+  std::array<std::atomic<int>, 4> got{};
+  std::vector<std::unique_ptr<flux_wrapper::Subscription<Image>>> subs;
+  for (auto & g : got) {
+    subs.push_back(std::make_unique<flux_wrapper::Subscription<Image>>(
+      node(), "shared", rclcpp::QoS(4),
+      [&g](const flux_wrapper::View<Image> & v) {
+        EXPECT_EQ(v.encoding(), "mono8");
+        ++g;
+      },
+      so));
+  }
+  const Image m = gradient_image("mono8", 0);
+  std::atomic<bool> done{false};
+  int sent = 0;
+  run_until(done, [&] {
+    EXPECT_TRUE(pub.publish(m));
+    ++sent;
+    done = std::all_of(got.begin(), got.end(), [](const auto & g) { return g >= 3; });
+  });
+  ASSERT_TRUE(done);
+  EXPECT_LE(compressor.encoded(), static_cast<std::uint64_t>(sent));
+  EXPECT_GE(compressor.encoded(), 3U);
+}
+
+// A held View keeps its image while the next ones are decoded into another.
+TEST_F(WrapperTest, AHeldDecodedImageIsNotWrittenOver)
+{
+  std::vector<std::shared_ptr<const flux_wrapper::View<Image>>> held;
+  std::mutex mu;
+  std::atomic<bool> done{false};
+  flux_wrapper::SubscriptionOptions so;
+  so.transport = flux_wrapper::Transport::Compressed;
+  flux_wrapper::Subscription<Image> sub(
+    node(), "held", rclcpp::QoS(4),
+    flux_wrapper::Subscription<Image>::HeldCallback(
+      [&](std::shared_ptr<const flux_wrapper::View<Image>> v) {
+        const std::lock_guard<std::mutex> lock(mu);
+        if (held.size() < 2) {
+          held.push_back(std::move(v));
+        }
+        done = held.size() == 2;
+      }),
+    so);
+  flux_wrapper::PublisherOptions options;
+  options.compressed = flux_wrapper::Compressed::Always;
+  options.jpeg_backend = flux_wrapper::JpegBackend::Cpu;
+  flux_wrapper::Publisher<Image> pub(node(), "held", rclcpp::QoS(4), options);
+  Image m = gradient_image("rgb8", 0);
+  run_until(done, [&] {
+    ++m.header.stamp.sec;
+    EXPECT_TRUE(pub.publish(m));
+  });
+  ASSERT_TRUE(done);
+  EXPECT_LT(held[0]->stamp().sec, held[1]->stamp().sec);
+  EXPECT_NE(held[0]->data().data(), held[1]->data().data());
+  EXPECT_LE(
+    jpeg_error(as_decoded(held[0]->data().data(), kJpegW, kJpegH, held[0]->step(), "rgb8")), 8);
+}
+
+TEST_F(WrapperTest, CompressedTransportTakesOnlyImages)
+{
+  flux_wrapper::SubscriptionOptions so;
+  so.transport = flux_wrapper::Transport::Compressed;
+  EXPECT_THROW(
+    flux_wrapper::Subscription<Imu>(
+      node(), "not_an_image", rclcpp::QoS(1), [](const flux_wrapper::View<Imu> &) {}, so),
+    std::invalid_argument);
+}
+
+TEST_F(WrapperTest, ACudaDecodingSubscriptionGetsTheImageOnTheDevice)
+{
+  SKIP_WITHOUT_CUDA();
+#ifdef FLUX_WRAPPER_CUDA
+  std::vector<std::uint8_t> host;
+  std::atomic<bool> done{false};
+  flux_wrapper::SubscriptionOptions so;
+  so.transport = flux_wrapper::Transport::Compressed;
+  so.device = flux_wrapper::Device::Cuda;
+  flux_wrapper::Subscription<Image> sub(
+    node(), "cuda_decoded", rclcpp::QoS(4),
+    [&](const flux_wrapper::View<Image> & v) {
+      if (done || !v.on_device()) {
+        return;
+      }
+      host.resize(static_cast<std::size_t>(v.step()) * v.height());
+      EXPECT_EQ(
+        cudaMemcpyAsync(
+          host.data(), v.device_ptr(), host.size(), cudaMemcpyDeviceToHost, v.stream()),
+        cudaSuccess);
+      EXPECT_EQ(cudaStreamSynchronize(v.stream()), cudaSuccess);
+      done = true;
+    },
+    so);
+  EXPECT_TRUE(sub.uses_device());
+  flux_wrapper::PublisherOptions options;
+  options.compressed = flux_wrapper::Compressed::Always;
+  options.jpeg_backend = flux_wrapper::JpegBackend::Cpu;
+  flux_wrapper::Publisher<Image> pub(node(), "cuda_decoded", rclcpp::QoS(4), options);
+  const Image m = gradient_image("rgb8", 0);
+  run_until(done, [&] { EXPECT_TRUE(pub.publish(m)); });
+  ASSERT_TRUE(done);
+  EXPECT_LE(jpeg_error(as_decoded(host.data(), kJpegW, kJpegH, kJpegW * 3, "rgb8")), 8);
+#endif
 }

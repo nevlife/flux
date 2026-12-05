@@ -15,6 +15,9 @@ set(CMAKE_AUTOMOC ON)
 find_package(ament_cmake REQUIRED)
 find_package(flux_cpp REQUIRED)
 find_package(flux_std_adapters REQUIRED)
+# The JPEG decoder of flux_wrapper's Transport::Compressed, for the Image display's compressed
+# channels.
+find_package(flux_wrapper REQUIRED)
 find_package(image_transport REQUIRED)
 find_package(pluginlib REQUIRED)
 find_package(rclcpp REQUIRED)
@@ -42,6 +45,7 @@ target_include_directories(flux_tools_rviz
   PRIVATE ${flux_std_adapters_INCLUDE_DIRS})
 target_link_libraries(flux_tools_rviz
   flux_cpp::flux_cpp
+  flux_wrapper::flux_wrapper_jpeg
   image_transport::image_transport
   pluginlib::pluginlib
   rclcpp::rclcpp

@@ -3,6 +3,7 @@
 
 #ifndef Q_MOC_RUN
 #include "flux_tools/rviz/channel_display.hpp"
+#include "flux_wrapper/detail/jpeg.hpp"
 #include "rviz_common/properties/bool_property.hpp"
 #include "rviz_common/properties/float_property.hpp"
 #include "rviz_common/render_panel.hpp"
@@ -29,7 +30,8 @@ namespace flux_tools::rviz
 // rviz2 Display that reads a sensor_msgs/Image flux channel from inside the rviz2 process.
 // One frame is taken per render tick on the GUI thread and its bytes go straight into the Ogre
 // texture; the view is dropped before the tick ends, so the slot is byte-locked for the upload
-// only.
+// only. A sensor_msgs/CompressedImage channel (<topic>/compressed) is decoded on the GUI thread
+// first.
 class ImageDisplay : public ChannelDisplay
 {
   Q_OBJECT
@@ -79,6 +81,9 @@ private:
   std::uint32_t height_ = 0;
   Ogre::PixelFormat format_ = Ogre::PF_UNKNOWN;
   std::vector<std::uint8_t> packed_;
+  flux_wrapper::detail::JpegDecoder decoder_;
+  flux_wrapper::detail::DecodedImage decoded_;
+  std::vector<std::uint8_t> pixels_;
 };
 
 }  // namespace flux_tools::rviz

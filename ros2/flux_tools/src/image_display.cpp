@@ -10,6 +10,7 @@
 #include <QString>
 #include <pluginlib/class_list_macros.hpp>
 
+#include "sensor_msgs/flux/compressed_image.hpp"
 #include "sensor_msgs/flux/image.hpp"
 
 #include <OgreGpuProgramParams.h>
@@ -109,7 +110,9 @@ auto next_id() -> int
 }  // namespace
 
 ImageDisplay::ImageDisplay()
-: ChannelDisplay("flux channel carrying sensor_msgs/Image frames.", Image::kFingerprint)
+: ChannelDisplay(
+    "flux channel carrying sensor_msgs/Image frames, or sensor_msgs/CompressedImage JPEG frames.",
+    Image::kFingerprint, sensor_msgs::flux_msg::CompressedImage::kFingerprint)
 {
   normalize_property_ = new rviz_common::properties::BoolProperty(
     "Normalize Range", true,
@@ -372,15 +375,42 @@ void ImageDisplay::update(float, float)
     return;
   }
 
-  const Image::View view = view_of<Image::View>(frame);
-  const std::uint32_t width = view.width();
-  const std::uint32_t height = view.height();
-  const std::uint32_t step = view.step();
-  const std::string_view encoding = view.encoding();
-  flux::wire::Span<const std::uint8_t> data = view.data();
-  if (!view.ok__()) {
-    setStatus(StatusProperty::Error, "Image", "Frame does not parse as sensor_msgs/Image");
-    return;
+  std::uint32_t width = 0;
+  std::uint32_t height = 0;
+  std::uint32_t step = 0;
+  std::string_view encoding;
+  flux::wire::Span<const std::uint8_t> data;
+  if (of_second_type()) {
+    const sensor_msgs::flux_msg::CompressedImage::View jpeg(frame);
+    const auto in = jpeg.data();
+    if (!jpeg.ok__()) {
+      setStatus(
+        StatusProperty::Error, "Image", "Frame does not parse as sensor_msgs/CompressedImage");
+      return;
+    }
+    if (!decoder_.decode(
+          in.data(), in.size(), flux::wire::until_nul(jpeg.format()), decoded_, pixels_)) {
+      setStatus(
+        StatusProperty::Error, "Image",
+        QString("JPEG did not decode: %1").arg(QString::fromStdString(decoder_.error())));
+      return;
+    }
+    width = decoded_.width;
+    height = decoded_.height;
+    step = decoded_.step;
+    encoding = decoded_.encoding;
+    data = {pixels_.data(), pixels_.size()};
+  } else {
+    const Image::View view = view_of<Image::View>(frame);
+    width = view.width();
+    height = view.height();
+    step = view.step();
+    encoding = view.encoding();
+    data = view.data();
+    if (!view.ok__()) {
+      setStatus(StatusProperty::Error, "Image", "Frame does not parse as sensor_msgs/Image");
+      return;
+    }
   }
 
   const bool nv12 = encoding == "nv12";
