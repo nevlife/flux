@@ -1142,3 +1142,193 @@ def test_a_message_filters_input_needs_a_header(node):
 
     with pytest.raises(TypeError, match="header"):
         Subscriber(node, String, "sync_none", 10, 4)
+
+
+JPEG_W, JPEG_H = 64, 48
+
+
+def gradient_rgb():
+    """A smooth RGB gradient, which JPEG at quality 95 keeps within a few levels (as in C++)."""
+    x = np.arange(JPEG_W) * 255 // (JPEG_W - 1)
+    y = np.arange(JPEG_H) * 255 // (JPEG_H - 1)
+    rgb = np.empty((JPEG_H, JPEG_W, 3), np.uint8)
+    rgb[..., 0] = x[None, :]
+    rgb[..., 1] = y[:, None]
+    rgb[..., 2] = 128
+    return rgb
+
+
+def gradient_image(encoding, sec=5):
+    rgb = gradient_rgb()
+    if encoding == "mono8":
+        px = rgb[..., :1]
+    elif encoding.startswith("bgr"):
+        px = rgb[..., ::-1]
+    else:
+        px = rgb
+    if encoding in ("rgba8", "bgra8"):
+        px = np.concatenate([px, np.full((JPEG_H, JPEG_W, 1), 255, np.uint8)], axis=2)
+    px = np.ascontiguousarray(px)
+    return Image(
+        header=header(sec, "camera"),
+        height=JPEG_H,
+        width=JPEG_W,
+        encoding=encoding,
+        step=JPEG_W * px.shape[2],
+        data=px.tobytes(),
+    )
+
+
+def jpeg_error(data, encoding, step):
+    """The largest difference from the gradient (its red channel for gray)."""
+    c = 1 if encoding == "mono8" else 4 if encoding in ("rgba8", "bgra8") else 3
+    px = np.frombuffer(bytes(data), np.uint8).reshape(JPEG_H, step)[:, : JPEG_W * c]
+    px = px.reshape(JPEG_H, JPEG_W, c)[..., :3]
+    if encoding.startswith("bgr"):
+        px = px[..., ::-1]
+    want = gradient_rgb()[..., : px.shape[2]]
+    return int(np.abs(px.astype(int) - want.astype(int)).max())
+
+
+def test_a_compressed_image_decodes_to_what_was_published(node):
+    got, done = [], threading.Event()
+
+    def on_image(v):
+        if not done.is_set():
+            got.append(v.to_msg())
+            done.set()
+
+    sub = flux_wrapper.Subscription(node, Image, "py_jpeg", on_image, 4, transport="compressed")
+    assert sub.uses_flux == EXPECT_FLUX
+    pub = flux_wrapper.Publisher(node, Image, "py_jpeg", 4, compressed="always", jpeg_backend="cpu")
+    m = gradient_image("bgra8")
+    run_until(node, sub, done, lambda: pub.publish(m))
+    assert got
+    out = got[0]
+    assert (out.encoding, out.width, out.height, out.step) == ("bgra8", JPEG_W, JPEG_H, JPEG_W * 4)
+    assert (out.header.stamp.sec, out.header.frame_id) == (5, "camera")
+    assert jpeg_error(out.data, "bgra8", out.step) <= 8
+    assert sub.rejected == 0
+    assert pub.compressor.encoded > 0
+    pub.set_compressed("off")
+    assert pub.compressor is None
+    with pytest.raises(ValueError):
+        pub.set_jpeg_quality(0)
+
+
+def test_the_python_compressor_writes_what_the_cpp_decoder_reads(node):
+    """Each encoding through the Python compressor, read back by a decoding subscription."""
+    for enc in ("rgb8", "bgr8", "rgba8", "mono8"):
+        got, done = [], threading.Event()
+
+        def on_image(v, got=got, done=done):
+            if not done.is_set():
+                got.append((v.encoding, v.step, bytes(v.data)))
+                done.set()
+
+        topic = f"py_jpeg_{enc}"
+        sub = flux_wrapper.Subscription(node, Image, topic, on_image, 4, transport="compressed")
+        pub = flux_wrapper.Publisher(node, Image, topic, 4, compressed="always")
+        m = gradient_image(enc)
+        run_until(node, sub, done, lambda pub=pub, m=m: pub.publish(m))
+        assert got, enc
+        encoding, step, data = got[0]
+        assert encoding == enc
+        assert jpeg_error(data, enc, step) <= 8, enc
+        pub.set_compressed("off")
+
+
+def test_on_demand_encodes_only_while_the_compressed_topic_has_a_subscriber(node):
+    pub = flux_wrapper.Publisher(node, Image, "py_on_demand", 4)
+    compressor = flux_wrapper.ImageCompressor(
+        node, "py_on_demand", mode="on_demand", jpeg_backend="cpu"
+    )
+    m = gradient_image("mono8")
+    never, sent = threading.Event(), [0]
+
+    def send():
+        pub.publish(m)
+        sent[0] += 1
+        if sent[0] >= 30:
+            never.set()
+
+    run_until(node, None, never, send)
+    assert compressor.encoded == 0
+    assert not compressor.encoding
+    done = threading.Event()
+    sub = flux_wrapper.Subscription(
+        node, Image, "py_on_demand", lambda v: done.set(), 4, transport="compressed"
+    )
+    run_until(node, sub, done, lambda: pub.publish(m))
+    assert done.is_set()
+    assert compressor.encoded > 0
+    compressor.close()
+
+
+def test_four_decoding_subscriptions_share_one_encode(node):
+    pub = flux_wrapper.Publisher(node, Image, "py_shared", 4)
+    compressor = flux_wrapper.ImageCompressor(node, "py_shared", jpeg_backend="cpu")
+    counts = [0, 0, 0, 0]
+    done = threading.Event()
+    ex = flux_wrapper.Executor()
+    subs = []
+    for i in range(4):
+
+        def on_image(v, i=i):
+            assert v.encoding == "mono8"
+            counts[i] += 1
+            if min(counts) >= 3:
+                done.set()
+
+        subs.append(
+            flux_wrapper.Subscription(node, Image, "py_shared", on_image, 4, transport="compressed")
+        )
+        if i:
+            ex.add(subs[i])
+    m = gradient_image("mono8")
+    sent = [0]
+
+    def send():
+        pub.publish(m)
+        sent[0] += 1
+
+    run_until(node, subs[0], done, send, ex=ex)
+    assert done.is_set()
+    assert 3 <= compressor.encoded <= sent[0]
+    compressor.close()
+
+
+def test_a_held_decoded_view_is_not_written_over(node):
+    held, done = [], threading.Event()
+
+    def on_image(v):
+        if len(held) < 2:
+            held.append(v)
+        if len(held) == 2:
+            done.set()
+
+    sub = flux_wrapper.Subscription(node, Image, "py_held", on_image, 4, transport="compressed")
+    pub = flux_wrapper.Publisher(node, Image, "py_held", 4, compressed="always")
+    sec = [0]
+
+    def send():
+        sec[0] += 1
+        pub.publish(gradient_image("rgb8", sec[0]))
+
+    run_until(node, sub, done, send)
+    assert done.is_set()
+    assert held[0].header.stamp.sec < held[1].header.stamp.sec
+    assert held[0].data.ctypes.data != held[1].data.ctypes.data
+    assert jpeg_error(held[0].data, "rgb8", held[0].step) <= 8
+    pub.set_compressed("off")
+
+
+def test_compressed_takes_only_images(node):
+    with pytest.raises(ValueError):
+        flux_wrapper.Publisher(node, Imu, "py_not_an_image", 1, compressed="always")
+    with pytest.raises(ValueError):
+        flux_wrapper.Subscription(
+            node, Imu, "py_not_an_image", lambda v: None, 1, transport="compressed"
+        )
+    with pytest.raises(ValueError):
+        flux_wrapper.Publisher(node, Image, "py_bad_mode", 1, compressed="sometimes")

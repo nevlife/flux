@@ -6,15 +6,22 @@ ENABLE_FLUX once for every node.
 """
 
 import array
+import ctypes
 import functools
 import importlib
 import keyword
 import os
+import sys
+import threading
 
 import numpy as np
 from ament_index_python.packages import PackageNotFoundError as _PackageNotFoundError
+from ament_index_python.packages import get_package_prefix as _get_package_prefix
 from ament_index_python.resources import has_resource as _has_resource_in
 from rclpy.executors import SingleThreadedExecutor
+from rclpy.qos import QoSProfile
+from rclpy.qos import ReliabilityPolicy
+from sensor_msgs.msg import CompressedImage
 from sensor_msgs.msg import Image
 from sensor_msgs.msg import PointCloud2
 from sensor_msgs.msg import PointField
@@ -22,6 +29,7 @@ from std_msgs.msg import Header
 
 __all__ = [
     "Executor",
+    "ImageCompressor",
     "Loan",
     "PublishResult",
     "Publisher",
@@ -407,10 +415,14 @@ class Publisher:
         image_encoding="",
         image_width=0,
         image_height=0,
+        compressed="off",
+        jpeg_quality=95,
+        jpeg_backend="auto",
     ):
         self._type = msg_type
         self._flux = None
         self._ros = None
+        self._compressor = None
         self._logger = node.get_logger()
         self._fault_logged = False
         self._device_logged = False
@@ -452,6 +464,49 @@ class Publisher:
             )
         else:
             self._ros = node.create_publisher(msg_type, topic, qos)
+        _check_quality(jpeg_quality)
+        self._jpeg_quality = jpeg_quality
+        self._make_compressor = None
+        if msg_type is Image:
+            self._make_compressor = functools.partial(
+                ImageCompressor,
+                node,
+                topic,
+                jpeg_backend=jpeg_backend,
+                mirror_to_ros=mirror_to_ros,
+                qos=qos,
+            )
+            self.set_compressed(compressed)
+        elif compressed != "off":
+            raise ValueError("flux_wrapper: compressed takes sensor_msgs/Image only")
+
+    def set_compressed(self, mode):
+        """Image only: starts ("on_demand", "always"), changes or stops ("off") <topic>/compressed,
+        the images as JPEG in image_transport's compressed format, encoded on a thread of the
+        compressor's own (ImageCompressor)."""
+        if self._make_compressor is None:
+            raise ValueError("flux_wrapper: compressed takes sensor_msgs/Image only")
+        _check_mode(mode, off=True)
+        if mode == "off":
+            if self._compressor is not None:
+                self._compressor.close()
+                self._compressor = None
+        elif self._compressor is not None:
+            self._compressor.set_mode(mode)
+        else:
+            self._compressor = self._make_compressor(mode=mode, jpeg_quality=self._jpeg_quality)
+
+    def set_jpeg_quality(self, quality):
+        """From the next image on; 1 to 100."""
+        _check_quality(quality)
+        if self._compressor is not None:
+            self._compressor.set_jpeg_quality(quality)
+        self._jpeg_quality = quality
+
+    @property
+    def compressor(self):
+        """The ImageCompressor of compressed, or None."""
+        return self._compressor
 
     @property
     def uses_flux(self):
@@ -494,10 +549,15 @@ class Publisher:
         return _OK
 
     def get_subscription_count(self):
-        """The flux path counts subscribing processes."""
+        """The flux path counts subscribing processes. With compressed, the compressor counts as
+        one while it encodes."""
         if self._flux is not None:
-            return self._flux.subscriber_count
-        return self._ros.get_subscription_count()
+            n = self._flux.subscriber_count
+        else:
+            n = self._ros.get_subscription_count()
+        if self._compressor is not None and n and not self._compressor.encoding:
+            n -= 1
+        return n
 
     def _commit_gpu(self, loan):
         slot = loan._slot
@@ -699,6 +759,9 @@ class View:
 
 class Subscription:
     """One topic over flux or ROS; the callback gets a View. Add it to a flux_wrapper.Executor.
+    transport="compressed" (Image only) subscribes to <topic>/compressed, image_transport's JPEG
+    topic or a publisher's compressed channel, and gives each image decoded in the encoding its
+    format names; an image that does not decode is skipped and counted in rejected.
     On the flux path it also takes the frames of a device="cuda" publisher of a type with a root
     data, whose fields come in the frame's aux bytes; a frame whose aux bytes do not parse is
     skipped and counted in rejected.
@@ -723,16 +786,41 @@ class Subscription:
         callback_group=None,
         device="cpu",
         max_borrow=_DEFAULT_MAX_BORROW,
+        transport="raw",
     ):
         self.callback_group = callback_group
         self._flux = None
         self._gpu = None
+        self._ros = None
         self._rejects = [0]
         logger = node.get_logger()
+        if transport not in ("raw", "compressed"):
+            raise ValueError(f'flux_wrapper: transport is "raw" or "compressed", not {transport!r}')
+        if transport == "compressed":
+            if msg_type is not Image:
+                raise ValueError('flux_wrapper: transport="compressed" takes an Image topic')
+            if device == "cuda":
+                # shortcut: decoded images stay on the host; a device copy, as C++ does, needs a
+                # device buffer the flux Python module does not give.
+                logger.warning(f'{topic}: device="cuda" with transport="compressed"; using "cpu"')
+            device = "cpu"
         cuda = _cuda_usable(logger, topic, device, msg_type)
         self._cuda = cuda
         if max_borrow < 1:
             raise ValueError("flux_wrapper: max_borrow must be >= 1")
+        if transport == "compressed":
+            decode = _Decoding(logger, topic + "/compressed", callback, self._rejects)
+            inner = Subscription(
+                node,
+                CompressedImage,
+                topic + "/compressed",
+                decode,
+                qos,
+                callback_group=callback_group,
+                max_borrow=1,
+            )
+            self._flux, self._gpu, self._ros = inner._flux, inner._gpu, inner._ros
+            return
         if use_flux():
             adapter = _adapter(msg_type)[0]
             q = _flux.QoS(depth=_depth(qos), max_borrow=max_borrow)
@@ -800,7 +888,8 @@ class Subscription:
 
     @property
     def rejected(self):
-        """Frames of a device="cuda" publisher skipped for a bad aux header; the first is logged."""
+        """Frames of a device="cuda" publisher skipped for a bad aux header, and with
+        transport="compressed" images that did not decode; the first is logged."""
         return self._rejects[0]
 
 
@@ -842,3 +931,299 @@ class Executor:
             self._ex.cancel()
         else:
             self._ex.shutdown(timeout_sec=0)
+
+
+# JPEG: the C++ encoders and decoder of libflux_wrapper_jpeg, through its C functions.
+
+
+@functools.cache
+def _jpeg():
+    lib = ctypes.CDLL(
+        os.path.join(_get_package_prefix("flux_wrapper"), "lib", "libflux_wrapper_jpeg.so")
+    )
+    p, u8p, u32, sz = (
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_uint32,
+        ctypes.c_size_t,
+    )
+    sigs = {
+        "flux_wrapper_jpeg_encoder_new": ([ctypes.c_int], p),
+        "flux_wrapper_jpeg_encoder_free": ([p], None),
+        "flux_wrapper_jpeg_encoder_error": ([p], ctypes.c_char_p),
+        "flux_wrapper_jpeg_encode": (
+            [
+                p,
+                p,
+                ctypes.c_int,
+                p,
+                u32,
+                u32,
+                u32,
+                ctypes.c_char_p,
+                ctypes.c_int,
+                ctypes.POINTER(u8p),
+                ctypes.POINTER(sz),
+            ],
+            ctypes.c_int,
+        ),
+        "flux_wrapper_jpeg_format": ([ctypes.c_char_p, ctypes.c_char_p, sz], sz),
+        "flux_wrapper_jpeg_decoder_new": ([], p),
+        "flux_wrapper_jpeg_decoder_free": ([p], None),
+        "flux_wrapper_jpeg_decoder_error": ([p], ctypes.c_char_p),
+        "flux_wrapper_jpeg_decode_start": (
+            [p, p, sz, ctypes.c_char_p, ctypes.POINTER(u32), ctypes.c_char_p],
+            ctypes.c_int,
+        ),
+        "flux_wrapper_jpeg_decode_finish": ([p, p], ctypes.c_int),
+    }
+    for name, (args, res) in sigs.items():
+        f = getattr(lib, name)
+        f.argtypes, f.restype = args, res
+    return lib
+
+
+_MODES = ("on_demand", "always")
+_BACKENDS = {"auto": 0, "cpu": 1, "gpu": 2}
+
+
+def _check_mode(mode, off=False):
+    if mode not in _MODES + (("off",) if off else ()):
+        allowed = ", ".join(repr(m) for m in (("off",) if off else ()) + _MODES)
+        raise ValueError(f"flux_wrapper: compressed is one of {allowed}, not {mode!r}")
+
+
+def _check_quality(q):
+    if not 1 <= q <= 100:
+        raise ValueError("flux_wrapper: jpeg_quality must be 1 to 100")
+
+
+def _jpeg_format(encoding):
+    """image_transport's compressed format of encoding; "" when no encoder takes it."""
+    out = ctypes.create_string_buffer(64)
+    n = _jpeg().flux_wrapper_jpeg_format(encoding.encode(), out, len(out))
+    return out.value.decode() if n else ""
+
+
+def _address(a):
+    """The address of a uint8 buffer: a numpy array or a buffer rclpy gives."""
+    return (a if isinstance(a, np.ndarray) else np.frombuffer(a, np.uint8)).ctypes.data
+
+
+class _Pixels:
+    """A decoded image's host bytes, as View reads a frame's."""
+
+    __slots__ = ("array",)
+    on_device = False
+    stream = None
+
+    def __init__(self, a):
+        self.array = a
+
+
+class _Decoding:
+    """transport="compressed": each JPEG decoded on the taking thread into a buffer used again
+    while no View holds it."""
+
+    def __init__(self, logger, topic, callback, rejects):
+        self._logger, self._topic, self._callback, self._rejects = logger, topic, callback, rejects
+        lib = _jpeg()
+        self._d = ctypes.c_void_p(lib.flux_wrapper_jpeg_decoder_new())
+        self._free = lib.flux_wrapper_jpeg_decoder_free
+        self._dims = (ctypes.c_uint32 * 3)()
+        self._enc = ctypes.create_string_buffer(32)
+        self._buf = None
+
+    def __del__(self):
+        if getattr(self, "_d", None):
+            self._free(self._d)
+
+    def __call__(self, v):
+        lib = _jpeg()
+        meta = v.without_data()
+        data = v.data
+        if not lib.flux_wrapper_jpeg_decode_start(
+            self._d, _address(data), len(data), meta.format.encode(), self._dims, self._enc
+        ):
+            self._reject()
+            return
+        width, height, step = self._dims
+        n = step * height
+        # The callback's View is the other holder; a held one keeps the buffer past it.
+        if self._buf is None or len(self._buf) != n or sys.getrefcount(self._buf) > 2:
+            self._buf = np.empty(n, np.uint8)
+        if not lib.flux_wrapper_jpeg_decode_finish(self._d, self._buf.ctypes.data):
+            self._reject()
+            return
+        m = Image(header=meta.header, height=height, width=width, step=step)
+        m.encoding = self._enc.value.decode()
+        self._callback(View(Image, msg=m, frame=_Pixels(self._buf)))
+
+    def _reject(self):
+        self._rejects[0] += 1
+        if self._rejects[0] == 1:
+            why = _jpeg().flux_wrapper_jpeg_decoder_error(self._d).decode()
+            self._logger.error(
+                f"{self._topic}: skipped an image that did not decode: {why}; later ones are "
+                "counted in rejected, not logged"
+            )
+
+
+class ImageCompressor:
+    """Encodes the images of a topic as JPEG into <topic>/compressed, a sensor_msgs/CompressedImage
+    in image_transport's compressed format, as C++ flux_wrapper::ImageCompressor and with its
+    encoder. It encodes on a thread of its own, only the latest image when it falls behind, and
+    once however many subscribe. On the flux path that thread also takes the images, from its own
+    flux executor; on the ROS path the node's executor hands them over. mode "on_demand" encodes
+    only while the compressed topic has a subscriber. It takes rgb8, bgr8, rgba8, bgra8 and mono8;
+    another encoding is logged once and not encoded. close() stops it.
+    """
+
+    def __init__(
+        self,
+        node,
+        topic,
+        *,
+        mode="always",
+        jpeg_quality=95,
+        jpeg_backend="auto",
+        mirror_to_ros=False,
+        qos=1,
+    ):
+        _check_mode(mode)
+        _check_quality(jpeg_quality)
+        if jpeg_backend not in _BACKENDS:
+            raise ValueError(
+                f"flux_wrapper: jpeg_backend is auto, cpu or gpu, not {jpeg_backend!r}"
+            )
+        lib = _jpeg()
+        e = ctypes.c_void_p(lib.flux_wrapper_jpeg_encoder_new(_BACKENDS[jpeg_backend]))
+        why = lib.flux_wrapper_jpeg_encoder_error(e).decode()
+        if why and jpeg_backend == "gpu":
+            lib.flux_wrapper_jpeg_encoder_free(e)
+            raise ValueError(f"flux_wrapper: {why}")
+        self._e = e
+        self._mode = mode
+        self._quality = jpeg_quality
+        self._topic = topic + "/compressed"
+        self._logger = node.get_logger()
+        self._encoded = 0
+        self._failed_logged = False
+        self._format_of = {}
+        self._out = Publisher(node, CompressedImage, self._topic, qos, mirror_to_ros=mirror_to_ros)
+        self._closed = False
+        best_effort = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+        if use_flux():
+            self._in = Subscription(node, Image, topic, self._encode, best_effort, max_borrow=1)
+            self._ex = Executor()
+            self._ex.add(self._in)
+            self._thread = threading.Thread(target=self._ex.spin, daemon=True)
+        else:
+            self._latest = None
+            self._cv = threading.Condition()
+            self._in = Subscription(node, Image, topic, self._hand_over, best_effort)
+            self._ex = None
+            self._thread = threading.Thread(target=self._work, daemon=True)
+        self._thread.start()
+
+    def close(self):
+        """Stops the thread and the compressed topic's publisher."""
+        if self._closed:
+            return
+        self._closed = True
+        if self._ex is not None:
+            self._ex.cancel()
+        else:
+            with self._cv:
+                self._cv.notify()
+        self._thread.join()
+        if self._in._ros is not None:
+            self._in._ros.destroy()
+        if self._out._ros is not None:
+            self._out._ros.destroy()
+        self._out._flux = None
+        self._in._flux = None
+        _jpeg().flux_wrapper_jpeg_encoder_free(self._e)
+
+    def set_mode(self, mode):
+        _check_mode(mode)
+        self._mode = mode
+
+    def set_jpeg_quality(self, quality):
+        _check_quality(quality)
+        self._quality = quality
+
+    @property
+    def mode(self):
+        return self._mode
+
+    @property
+    def encoding(self):
+        """Whether images are being encoded: always, or on_demand while the compressed topic has a
+        subscriber."""
+        return self._mode == "always" or self._out.get_subscription_count() != 0
+
+    @property
+    def encoded(self):
+        return self._encoded
+
+    def _hand_over(self, v):
+        with self._cv:
+            self._latest = v
+            self._cv.notify()
+
+    def _work(self):
+        while True:
+            with self._cv:
+                while self._latest is None and not self._closed:
+                    self._cv.wait()
+                if self._closed:
+                    return
+                v, self._latest = self._latest, None
+            self._encode(v)
+
+    def _encode(self, v):
+        if not self.encoding:
+            return
+        enc = v.encoding
+        fmt = self._format_of.get(enc)
+        if fmt is None:
+            fmt = self._format_of[enc] = _jpeg_format(enc)
+        lib = _jpeg()
+        out, n = ctypes.POINTER(ctypes.c_uint8)(), ctypes.c_size_t()
+        data = v.data
+        ok = bool(fmt) and lib.flux_wrapper_jpeg_encode(
+            self._e,
+            _address(data),
+            0,
+            None,
+            v.width,
+            v.height,
+            v.step,
+            enc.encode(),
+            self._quality,
+            ctypes.byref(out),
+            ctypes.byref(n),
+        )
+        if not ok:
+            if not self._failed_logged:
+                self._failed_logged = True
+                why = (
+                    lib.flux_wrapper_jpeg_encoder_error(self._e).decode()
+                    if fmt
+                    else f"encoding '{enc}' is not taken"
+                )
+                self._logger.error(
+                    f"{self._topic}: an image was not compressed: {why}; later ones are not logged"
+                )
+            return
+        loan = self._out.loan()
+        if not loan:
+            return
+        loan.set_from(CompressedImage(header=v.header, format=fmt))
+        buf = loan.alloc_data(n.value)
+        if buf is None:
+            return
+        ctypes.memmove(buf.ctypes.data, out, n.value)
+        if self._out.publish(loan):
+            self._encoded += 1
