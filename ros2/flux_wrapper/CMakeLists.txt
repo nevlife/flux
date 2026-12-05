@@ -73,6 +73,14 @@ if(CUDAToolkit_FOUND)
 endif()
 target_link_libraries(flux_wrapper INTERFACE flux_wrapper_jpeg)
 
+# PublisherOptions::decimated's point sampler, compiled once as the JPEG coders are.
+add_library(flux_wrapper_cloud SHARED src/cloud.cpp)
+target_include_directories(flux_wrapper_cloud PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include/${PROJECT_NAME}>)
+target_compile_options(flux_wrapper_cloud PRIVATE -Wall -Wextra -Wpedantic -Werror)
+target_link_libraries(flux_wrapper INTERFACE flux_wrapper_cloud)
+
 # The compressor as a node, for a publisher that cannot be changed.
 find_package(rclcpp_components REQUIRED)
 add_library(flux_wrapper_image_compressor SHARED src/image_compressor_node.cpp)
@@ -81,6 +89,12 @@ target_link_libraries(flux_wrapper_image_compressor PRIVATE
 target_compile_options(flux_wrapper_image_compressor PRIVATE -Wall -Wextra -Wpedantic -Werror)
 rclcpp_components_register_node(flux_wrapper_image_compressor
   PLUGIN "flux_wrapper::ImageCompressorNode" EXECUTABLE image_compressor)
+add_library(flux_wrapper_cloud_decimator SHARED src/cloud_decimator_node.cpp)
+target_link_libraries(flux_wrapper_cloud_decimator PRIVATE
+  flux_wrapper rclcpp_components::component)
+target_compile_options(flux_wrapper_cloud_decimator PRIVATE -Wall -Wextra -Wpedantic -Werror)
+rclcpp_components_register_node(flux_wrapper_cloud_decimator
+  PLUGIN "flux_wrapper::CloudDecimatorNode" EXECUTABLE cloud_decimator)
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
@@ -122,9 +136,9 @@ if(BUILD_TESTING)
 endif()
 
 install(DIRECTORY include/ DESTINATION include/${PROJECT_NAME})
-install(TARGETS flux_wrapper flux_wrapper_jpeg EXPORT export_flux_wrapper
+install(TARGETS flux_wrapper flux_wrapper_jpeg flux_wrapper_cloud EXPORT export_flux_wrapper
   LIBRARY DESTINATION lib ARCHIVE DESTINATION lib RUNTIME DESTINATION bin)
-install(TARGETS flux_wrapper_image_compressor
+install(TARGETS flux_wrapper_image_compressor flux_wrapper_cloud_decimator
   LIBRARY DESTINATION lib ARCHIVE DESTINATION lib RUNTIME DESTINATION bin)
 ament_export_targets(export_flux_wrapper)
 ament_export_dependencies(

@@ -2708,3 +2708,180 @@ TEST_F(WrapperTest, ACudaDecodingSubscriptionGetsTheImageOnTheDevice)
   EXPECT_LE(jpeg_error(as_decoded(host.data(), kJpegW, kJpegH, kJpegW * 3, "rgb8")), 8);
 #endif
 }
+
+namespace
+{
+// A 10 x 10 x 10 lattice 0.05 m apart, x y z intensity FLOAT32 with intensity the point's index,
+// in `rows` rows, then one point of NaN x.
+auto lattice(std::uint32_t rows = 1) -> PointCloud2
+{
+  PointCloud2 c;
+  c.header = header(9, "lidar");
+  for (const char * n : {"x", "y", "z", "intensity"}) {
+    PointField f;
+    f.name = n;
+    f.offset = static_cast<std::uint32_t>(4 * c.fields.size());
+    f.datatype = PointField::FLOAT32;
+    f.count = 1;
+    c.fields.push_back(f);
+  }
+  std::vector<std::array<float, 4>> pts;
+  for (int i = 0; i < 1000; ++i) {
+    pts.push_back(
+      {0.05F * static_cast<float>(i % 10) + 0.01F, 0.05F * static_cast<float>(i / 10 % 10) + 0.01F,
+       0.05F * static_cast<float>(i / 100) + 0.01F, static_cast<float>(i)});
+  }
+  pts.push_back({std::nanf(""), 0, 0, -1});
+  c.point_step = 16;
+  c.height = rows;
+  c.width = static_cast<std::uint32_t>(pts.size() / rows);
+  c.row_step = c.width * c.point_step + 8;  // padded rows
+  c.data.assign(static_cast<std::size_t>(c.row_step) * rows, 0);
+  for (std::size_t i = 0; i < static_cast<std::size_t>(c.width) * rows; ++i) {
+    std::memcpy(&c.data[i / c.width * c.row_step + i % c.width * 16], pts[i].data(), 16);
+  }
+  c.is_dense = false;
+  return c;
+}
+
+auto ref_of(const PointCloud2 & c) -> flux_wrapper::detail::CloudRef
+{
+  return {c.data.data(), c.width, c.height, c.point_step, c.row_step, 0, 4, 8};
+}
+
+auto point(const std::vector<std::uint8_t> & bytes, std::size_t i) -> std::array<float, 4>
+{
+  std::array<float, 4> p{};
+  std::memcpy(p.data(), &bytes[i * 16], 16);
+  return p;
+}
+}  // namespace
+
+TEST(PointSampler, AVoxelKeepsItsFirstPoint)
+{
+  flux_wrapper::detail::PointSampler s;
+  std::vector<std::uint8_t> out;
+  for (std::uint32_t rows : {1U, 7U}) {
+    const PointCloud2 c = lattice(rows);
+    // 0.1 m cells hold 2 x 2 x 2 lattice points; the NaN point is dropped.
+    ASSERT_EQ(s.voxel(ref_of(c), 0.1F, out), 125U) << rows;
+    ASSERT_EQ(out.size(), 125U * 16);
+    // The first point of the first cell is point 0, of the next cell along x point 2.
+    EXPECT_EQ(point(out, 0)[3], 0.0F);
+    EXPECT_EQ(point(out, 1)[3], 2.0F);
+    for (std::size_t i = 0; i < 125; ++i) {
+      const auto p = point(out, i);
+      const int k = static_cast<int>(p[3]);
+      EXPECT_TRUE(k % 2 == 0 && k / 10 % 2 == 0 && k / 100 % 2 == 0) << k;
+    }
+  }
+  // The same sampler again, on a smaller cloud: the cells of the last one do not carry over.
+  PointCloud2 c = lattice();
+  c.width = 10;
+  EXPECT_EQ(s.voxel(ref_of(c), 0.1F, out), 5U);
+}
+
+TEST(PointSampler, AStrideKeepsEveryNthFinitePoint)
+{
+  flux_wrapper::detail::PointSampler s;
+  std::vector<std::uint8_t> out;
+  const PointCloud2 c = lattice(7);
+  ASSERT_EQ(s.stride(ref_of(c), 10, out), 100U);
+  for (std::size_t i = 0; i < 100; ++i) {
+    EXPECT_EQ(point(out, i)[3], static_cast<float>(i * 10));
+  }
+  EXPECT_EQ(s.stride(ref_of(c), 1, out), 1000U);
+}
+
+TEST_F(WrapperTest, DecimatedPublishesFewerPointsOnItsOwnTopic)
+{
+  for (const auto method : {flux_wrapper::Decimation::Voxel, flux_wrapper::Decimation::Stride}) {
+    const std::string topic =
+      method == flux_wrapper::Decimation::Voxel ? "voxel_cloud" : "stride_cloud";
+    std::optional<PointCloud2> got;
+    std::atomic<bool> done{false};
+    flux_wrapper::Subscription<PointCloud2> sub(
+      node(), topic + "/decimated", rclcpp::QoS(4), [&](const flux_wrapper::View<PointCloud2> & v) {
+        if (!done) {
+          got = v.to_msg();
+          done = true;
+        }
+      });
+    flux_wrapper::PublisherOptions options;
+    options.decimated = flux_wrapper::Decimated::Always;
+    options.decimation = method;
+    options.voxel_size = 0.1F;
+    options.decimation_stride = 10;
+    flux_wrapper::Publisher<PointCloud2> pub(node(), topic, rclcpp::QoS(4), options);
+    const PointCloud2 m = lattice(7);
+    run_until(done, [&] { EXPECT_TRUE(pub.publish(m)); });
+    ASSERT_TRUE(got) << topic;
+    const std::uint32_t want = method == flux_wrapper::Decimation::Voxel ? 125 : 100;
+    EXPECT_EQ(got->width, want);
+    EXPECT_EQ(got->height, 1U);
+    EXPECT_EQ(got->point_step, 16U);
+    EXPECT_EQ(got->row_step, want * 16);
+    EXPECT_TRUE(got->is_dense);
+    ASSERT_EQ(got->fields.size(), 4U);
+    EXPECT_EQ(got->fields[3].name, "intensity");
+    EXPECT_EQ(got->header.stamp.sec, 9);
+    EXPECT_EQ(got->header.frame_id, "lidar");
+    ASSERT_EQ(got->data.size(), static_cast<std::size_t>(want) * 16);
+    ASSERT_NE(pub.decimator(), nullptr);
+    EXPECT_GT(pub.decimator()->decimated(), 0U);
+    pub.set_decimated(flux_wrapper::Decimated::Off);
+    EXPECT_EQ(pub.decimator(), nullptr);
+  }
+}
+
+TEST_F(WrapperTest, OnDemandDecimatesOnlyWhileTheDecimatedTopicHasASubscriber)
+{
+  flux_wrapper::Publisher<PointCloud2> pub(node(), "dec_on_demand", rclcpp::QoS(4));
+  flux_wrapper::CloudDecimator::Options o;
+  o.mode = flux_wrapper::Decimated::OnDemand;
+  flux_wrapper::CloudDecimator decimator(node(), "dec_on_demand", o);
+  const PointCloud2 m = lattice();
+  std::atomic<bool> never{false};
+  int sent = 0;
+  run_until(never, [&] {
+    EXPECT_TRUE(pub.publish(m));
+    never = ++sent >= 30;
+  });
+  EXPECT_EQ(decimator.decimated(), 0U);
+  EXPECT_FALSE(decimator.decimating());
+  std::atomic<bool> done{false};
+  flux_wrapper::Subscription<PointCloud2> sub(
+    node(), "dec_on_demand/decimated", rclcpp::QoS(4),
+    [&](const flux_wrapper::View<PointCloud2> & v) { done = v.width() == 125; });
+  run_until(done, [&] { EXPECT_TRUE(pub.publish(m)); });
+  EXPECT_TRUE(done);
+}
+
+TEST_F(WrapperTest, DecimatedTakesOnlyPointCloudsWithAnXyz)
+{
+  flux_wrapper::PublisherOptions options;
+  options.decimated = flux_wrapper::Decimated::Always;
+  EXPECT_THROW(
+    flux_wrapper::Publisher<Image>(node(), "not_a_cloud", rclcpp::QoS(1), options),
+    std::invalid_argument);
+  options.voxel_size = 0;
+  EXPECT_THROW(
+    flux_wrapper::Publisher<PointCloud2>(node(), "bad_voxel", rclcpp::QoS(1), options),
+    std::invalid_argument);
+  // A cloud without x, y, z is logged and not decimated.
+  options.voxel_size = 0.1F;
+  flux_wrapper::Publisher<PointCloud2> pub(node(), "no_xyz", rclcpp::QoS(4), options);
+  std::atomic<int> got{0};
+  flux_wrapper::Subscription<PointCloud2> sub(
+    node(), "no_xyz/decimated", rclcpp::QoS(4),
+    [&](const flux_wrapper::View<PointCloud2> &) { ++got; });
+  const PointCloud2 m = cloud(3, 2);
+  std::atomic<bool> never{false};
+  int sent = 0;
+  run_until(never, [&] {
+    EXPECT_TRUE(pub.publish(m));
+    never = ++sent >= 20;
+  });
+  EXPECT_EQ(got, 0);
+  EXPECT_EQ(pub.decimator()->decimated(), 0U);
+}

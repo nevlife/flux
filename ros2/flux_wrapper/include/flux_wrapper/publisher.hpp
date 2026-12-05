@@ -1,6 +1,7 @@
 #ifndef FLUX_WRAPPER_PUBLISHER_HPP
 #define FLUX_WRAPPER_PUBLISHER_HPP
 
+#include "flux_wrapper/detail/cloud.hpp"
 #include "flux_wrapper/detail/jpeg.hpp"
 #include "flux_wrapper/messages.hpp"
 #include "flux_wrapper/runtime.hpp"
@@ -24,6 +25,7 @@
 namespace flux_wrapper
 {
 
+class CloudDecimator;
 class ImageCompressor;
 
 // Why a message did not go out; Ok when it did. Values may be added.
@@ -107,6 +109,13 @@ struct PublisherOptions
   Compressed compressed = Compressed::Off;
   int jpeg_quality = 95;  // 1 to 100; image_transport's default
   JpegBackend jpeg_backend = JpegBackend::Auto;
+  // sensor_msgs/PointCloud2 only: also publish <topic>/decimated, fewer points for a viewer
+  // (CloudDecimator), on its own thread, mirrored to ROS with mirror_to_ros. set_decimated()
+  // changes it while running.
+  Decimated decimated = Decimated::Off;
+  Decimation decimation = Decimation::Voxel;
+  float voxel_size = 0.1F;               // metres
+  std::uint32_t decimation_stride = 10;  // Decimation::Stride keeps every n-th point
 };
 
 // One topic over flux or over ROS, chosen once per process by use_flux(). Writing a message is
@@ -136,6 +145,16 @@ public:
     } else if (options.compressed != Compressed::Off) {
       throw std::invalid_argument("flux_wrapper: compressed takes sensor_msgs/Image only");
     }
+    if constexpr (std::is_same_v<MsgT, sensor_msgs::msg::PointCloud2>) {
+      make_decimator_ = [&node, topic, qos, options](Decimated mode) {
+        return make_decimator(node, topic, qos, options, mode);
+      };
+      if (options.decimated != Decimated::Off) {
+        decimator_ = make_decimator_(options.decimated);
+      }
+    } else if (options.decimated != Decimated::Off) {
+      throw std::invalid_argument("flux_wrapper: decimated takes sensor_msgs/PointCloud2 only");
+    }
   }
 
   // Starts, changes or stops <topic>/compressed (PublisherOptions::compressed). One thread at a
@@ -145,9 +164,16 @@ public:
   // From the next image on; 1 to 100.
   template <class M = MsgT, std::enable_if_t<std::is_same_v<M, sensor_msgs::msg::Image>, int> = 0>
   void set_jpeg_quality(int quality);
+  // Starts, changes or stops <topic>/decimated (PublisherOptions::decimated), with the method and
+  // sizes the publisher was made with. One thread at a time, as publish().
+  template <
+    class M = MsgT, std::enable_if_t<std::is_same_v<M, sensor_msgs::msg::PointCloud2>, int> = 0>
+  void set_decimated(Decimated mode);
+  // The decimator while decimated is not Off, to change its method and sizes; null otherwise.
+  [[nodiscard]] auto decimator() const noexcept -> CloudDecimator * { return decimator_.get(); }
 
   // The flux path counts subscribing processes, and a mirror counts as one while a ROS
-  // subscriber wants it. With compressed, the compressor counts as one while it encodes.
+  // subscriber wants it. With compressed or decimated, that thread counts as one while it works.
   [[nodiscard]] auto get_subscription_count() const -> std::size_t;
 
 private:
@@ -238,6 +264,10 @@ private:
     NodeT & node, const std::string & topic, const rclcpp::QoS & qos,
     const PublisherOptions & options, Compressed mode, int quality,
     bool device) -> std::unique_ptr<ImageCompressor>;
+  template <class NodeT>
+  static auto make_decimator(
+    NodeT & node, const std::string & topic, const rclcpp::QoS & qos,
+    const PublisherOptions & options, Decimated mode) -> std::unique_ptr<CloudDecimator>;
 
 public:
   // A Loan that is false had no free flux slot: fill it or not, publish() sends nothing.
@@ -500,6 +530,8 @@ private:
   std::function<std::unique_ptr<ImageCompressor>(Compressed, int, bool)> make_compressor_;
   // Last, so that its thread, which takes this topic, stops first.
   std::unique_ptr<ImageCompressor> compressor_;
+  std::function<std::unique_ptr<CloudDecimator>(Decimated)> make_decimator_;
+  std::unique_ptr<CloudDecimator> decimator_;
 };
 
 // As rclcpp::create_publisher.
@@ -514,6 +546,7 @@ auto create_publisher(
 }  // namespace flux_wrapper
 
 // ImageCompressor publishes and subscribes with this header's types, and Publisher keeps one.
+#include "flux_wrapper/detail/cloud_decimator.hpp"
 #include "flux_wrapper/detail/image_compressor.hpp"
 
 namespace flux_wrapper
@@ -562,6 +595,35 @@ void Publisher<MsgT>::set_jpeg_quality(int quality)
 }
 
 template <class MsgT>
+template <class NodeT>
+auto Publisher<MsgT>::make_decimator(
+  NodeT & node, const std::string & topic, const rclcpp::QoS & qos,
+  const PublisherOptions & options, Decimated mode) -> std::unique_ptr<CloudDecimator>
+{
+  CloudDecimator::Options o;
+  o.qos = qos;
+  o.mode = mode;
+  o.method = options.decimation;
+  o.voxel_size = options.voxel_size;
+  o.stride = options.decimation_stride;
+  o.mirror_to_ros = options.mirror_to_ros;
+  return std::make_unique<CloudDecimator>(node, topic, o);
+}
+
+template <class MsgT>
+template <class M, std::enable_if_t<std::is_same_v<M, sensor_msgs::msg::PointCloud2>, int>>
+void Publisher<MsgT>::set_decimated(Decimated mode)
+{
+  if (mode == Decimated::Off) {
+    decimator_.reset();
+  } else if (decimator_) {
+    decimator_->set_mode(mode);
+  } else {
+    decimator_ = make_decimator_(mode);
+  }
+}
+
+template <class MsgT>
 auto Publisher<MsgT>::get_subscription_count() const -> std::size_t
 {
   std::size_t n = 0;
@@ -575,6 +637,9 @@ auto Publisher<MsgT>::get_subscription_count() const -> std::size_t
   }
   // The compressor's own subscription wants the images only while it encodes.
   if (compressor_ && n != 0 && !compressor_->encoding()) {
+    --n;
+  }
+  if (decimator_ && n != 0 && !decimator_->decimating()) {
     --n;
   }
   return n;

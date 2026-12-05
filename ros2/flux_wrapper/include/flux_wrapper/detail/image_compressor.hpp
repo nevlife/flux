@@ -2,9 +2,8 @@
 #define FLUX_WRAPPER_DETAIL_IMAGE_COMPRESSOR_HPP
 
 // Included by publisher.hpp after Publisher, which this uses and which keeps one of these.
+#include "flux_wrapper/detail/derived_topic.hpp"
 #include "flux_wrapper/detail/jpeg.hpp"
-#include "flux_wrapper/executor.hpp"
-#include "flux_wrapper/subscription.hpp"
 
 #include <rclcpp/rclcpp.hpp>
 
@@ -17,19 +16,19 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace flux_wrapper
 {
 
 // Encodes the images of a topic as JPEG into <topic>/compressed, a sensor_msgs/CompressedImage in
-// image_transport's compressed format, on a thread of its own that subscribes to the topic with
-// depth 1: when encoding falls behind, only the latest image is encoded. Each image is encoded
-// once, however many subscribe. Both paths as Publisher and Subscription; on the flux path the
-// compressed topic is a flux channel, mirrored to ROS when asked. It takes rgb8, bgr8, rgba8, bgra8
-// and mono8; another encoding is logged once and not encoded.
+// image_transport's compressed format, on a thread of its own (detail::DerivedTopic): when encoding
+// falls behind only the latest image is encoded, and each image is encoded once however many
+// subscribe. Both paths as Publisher and Subscription; on the flux path the compressed topic is a
+// flux channel, mirrored to ROS when asked. It takes rgb8, bgr8, rgba8, bgra8 and mono8; another
+// encoding is logged once and not encoded.
 class ImageCompressor
+: public detail::DerivedTopic<sensor_msgs::msg::Image, sensor_msgs::msg::CompressedImage>
 {
 public:
   struct Options
@@ -50,43 +49,23 @@ public:
   // had (Gpu without nvJPEG).
   template <class NodeT>
   ImageCompressor(NodeT & node, const std::string & image_topic, const Options & options)
-  : mode_(options.mode),
-    quality_(options.jpeg_quality),
-    topic_(image_topic + "/compressed"),
-    logger_(node.get_logger())
+  : DerivedTopic(
+      node, image_topic + "/compressed", options.qos, options.mirror_to_ros,
+      check_mode(options.mode) == Compressed::OnDemand),
+    quality_(check_quality(options.jpeg_quality))
   {
-    if (options.mode == Compressed::Off) {
-      throw std::invalid_argument("flux_wrapper: an ImageCompressor needs a mode other than Off");
-    }
-    check_quality(options.jpeg_quality);
     std::string error;
     encoder_ = detail::JpegEncoder::create(options.backend, error);
     if (!encoder_) {
       throw std::invalid_argument("flux_wrapper: " + error);
     }
-    PublisherOptions po;
-    po.mirror_to_ros = options.mirror_to_ros;
-    out_ =
-      std::make_unique<Publisher<sensor_msgs::msg::CompressedImage>>(node, topic_, options.qos, po);
-    group_ = node.create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive, false);
-    SubscriptionOptions so;
-    so.callback_group = group_;
-    so.max_borrow = 1;
-    so.device = options.input == Device::Cuda && options.backend != JpegBackend::Cpu ? Device::Cuda
-                                                                                     : Device::Cpu;
-    in_ = std::make_unique<Subscription<sensor_msgs::msg::Image>>(
-      node, image_topic, rclcpp::QoS(1).best_effort(),
-      [this](const View<sensor_msgs::msg::Image> & v) { on_image(v); }, so);
-    executor_ = std::make_unique<Executor>();
-    executor_->add_callback_group(group_, node.get_node_base_interface());
-    thread_ = std::thread([this] { executor_->spin(); });
+    start(
+      node, image_topic,
+      options.input == Device::Cuda && options.backend != JpegBackend::Cpu ? Device::Cuda
+                                                                           : Device::Cpu);
   }
 
-  ~ImageCompressor()
-  {
-    executor_->cancel();
-    thread_.join();
-  }
+  ~ImageCompressor() { stop(); }
   ImageCompressor(const ImageCompressor &) = delete;
   auto operator=(const ImageCompressor &) -> ImageCompressor & = delete;
   ImageCompressor(ImageCompressor &&) = delete;
@@ -98,46 +77,41 @@ public:
     if (mode == Compressed::Off) {
       throw std::invalid_argument("flux_wrapper: set_mode(Off): destroy the ImageCompressor");
     }
-    mode_.store(mode, std::memory_order_relaxed);
+    set_on_demand(mode == Compressed::OnDemand);
   }
   // Any thread; from the next image on.
-  void set_jpeg_quality(int quality)
-  {
-    check_quality(quality);
-    quality_.store(quality, std::memory_order_relaxed);
-  }
+  void set_jpeg_quality(int quality) { quality_.store(check_quality(quality)); }
 
   [[nodiscard]] auto mode() const noexcept -> Compressed
   {
-    return mode_.load(std::memory_order_relaxed);
+    return on_demand() ? Compressed::OnDemand : Compressed::Always;
   }
   // Whether images are being encoded: Always, or OnDemand while the compressed topic has a
   // subscriber.
-  [[nodiscard]] auto encoding() const -> bool
-  {
-    return mode() == Compressed::Always || out_->get_subscription_count() != 0;
-  }
-  [[nodiscard]] auto encoded() const noexcept -> std::uint64_t
-  {
-    return encoded_.load(std::memory_order_relaxed);
-  }
+  [[nodiscard]] auto encoding() const -> bool { return running(); }
+  [[nodiscard]] auto encoded() const noexcept -> std::uint64_t { return produced(); }
 
 private:
-  static void check_quality(int q)
+  static auto check_mode(Compressed m) -> Compressed
+  {
+    if (m == Compressed::Off) {
+      throw std::invalid_argument("flux_wrapper: an ImageCompressor needs a mode other than Off");
+    }
+    return m;
+  }
+  static auto check_quality(int q) -> int
   {
     if (q < 1 || q > 100) {
       throw std::invalid_argument("flux_wrapper: jpeg_quality must be 1 to 100");
     }
+    return q;
   }
 
-  void on_image(const View<sensor_msgs::msg::Image> & v)
+  void use(const View<sensor_msgs::msg::Image> & v) override
   {
-    if (!encoding()) {
-      return;
-    }
     detail::ImageRef ref;
     const auto host = v.data();
-    if (v.on_device() && (host.empty() || in_->uses_device())) {
+    if (v.on_device() && (host.empty() || subscription().uses_device())) {
       ref.data = static_cast<const std::uint8_t *>(v.device_ptr());
       ref.on_device = true;
       ref.stream = v.stream();
@@ -156,7 +130,8 @@ private:
       if (!failed_logged_) {
         failed_logged_ = true;
         RCLCPP_ERROR(
-          logger_, "%s: an image was not compressed: %s; later ones are not logged", topic_.c_str(),
+          logger(), "%s: an image was not compressed: %s; later ones are not logged",
+          topic().c_str(),
           meta_.format.empty() ? ("encoding '" + encoding_ + "' is not taken").c_str()
                                : encoder_->error().c_str());
       }
@@ -164,7 +139,7 @@ private:
     }
     meta_.header.stamp = v.stamp();
     meta_.header.frame_id = v.frame_id();
-    Loan<sensor_msgs::msg::CompressedImage> l = out_->loan();
+    Loan<sensor_msgs::msg::CompressedImage> l = loan();
     if (!l) {
       return;
     }
@@ -173,28 +148,16 @@ private:
     if (d.size() == jpeg_.size()) {
       std::memcpy(d.data(), jpeg_.data(), jpeg_.size());
     }
-    if (out_->publish(std::move(l))) {
-      encoded_.fetch_add(1, std::memory_order_relaxed);
-    }
+    publish(std::move(l));
   }
 
-  std::atomic<Compressed> mode_;
   std::atomic<int> quality_;
-  std::string topic_;
-  rclcpp::Logger logger_;
   std::unique_ptr<detail::JpegEncoder> encoder_;
-  std::unique_ptr<Publisher<sensor_msgs::msg::CompressedImage>> out_;
-  rclcpp::CallbackGroup::SharedPtr group_;
-  std::unique_ptr<Subscription<sensor_msgs::msg::Image>> in_;
-  std::unique_ptr<Executor> executor_;
-  std::thread thread_;
-  // The executor thread's own: kept across images so that one no larger than the last allocates
-  // nothing.
+  // The thread's own: kept across images so that one no larger than the last allocates nothing.
   sensor_msgs::msg::CompressedImage meta_;
   std::string encoding_;
   std::vector<std::uint8_t> jpeg_;
   bool failed_logged_ = false;
-  std::atomic<std::uint64_t> encoded_{0};
 };
 
 }  // namespace flux_wrapper
