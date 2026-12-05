@@ -197,7 +197,10 @@ public:
       cudaStreamCreateWithFlags(&e->stream_, cudaStreamNonBlocking) != cudaSuccess ||
       nvjpegCreateSimple(&e->handle_) != NVJPEG_STATUS_SUCCESS ||
       nvjpegEncoderStateCreate(e->handle_, &e->state_, e->stream_) != NVJPEG_STATUS_SUCCESS ||
-      nvjpegEncoderParamsCreate(e->handle_, &e->params_, e->stream_) != NVJPEG_STATUS_SUCCESS) {
+      nvjpegEncoderParamsCreate(e->handle_, &e->params_, e->stream_) != NVJPEG_STATUS_SUCCESS ||
+      // The state and params are made on stream_, and a device frame is encoded on its own
+      // stream: without this wait the first encode could read params not yet written.
+      cudaStreamSynchronize(e->stream_) != cudaSuccess) {
       error = "nvJPEG could not be initialized";
       return nullptr;
     }
