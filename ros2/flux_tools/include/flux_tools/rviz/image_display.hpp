@@ -82,6 +82,10 @@ private:
   Ogre::PixelFormat format_ = Ogre::PF_UNKNOWN;
   std::vector<std::uint8_t> packed_;
   flux_wrapper::detail::JpegDecoder decoder_;
+  // nvJPEG where it can be had (made at the first JPEG frame): the decode runs on the GUI thread,
+  // and the GPU takes 3.3 ms of a 1920x1200 frame that libjpeg-turbo takes 6.9 ms for.
+  std::unique_ptr<flux_wrapper::detail::GpuJpegDecoder> gpu_;
+  bool gpu_tried_ = false;
   flux_wrapper::detail::DecodedImage decoded_;
   std::vector<std::uint8_t> pixels_;
 };

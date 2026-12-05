@@ -388,11 +388,29 @@ void ImageDisplay::update(float, float)
         StatusProperty::Error, "Image", "Frame does not parse as sensor_msgs/CompressedImage");
       return;
     }
-    if (!decoder_.decode(
-          in.data(), in.size(), flux::wire::until_nul(jpeg.format()), decoded_, pixels_)) {
+    const std::string_view format = flux::wire::until_nul(jpeg.format());
+    if (!gpu_tried_) {
+      gpu_tried_ = true;
+      std::string unused;
+      gpu_ = flux_wrapper::detail::GpuJpegDecoder::create(unused);
+    }
+    bool ok = false;
+    std::string why;
+    if (gpu_ && flux_wrapper::detail::GpuJpegDecoder::takes(format)) {
+      ok = gpu_->start(in.data(), in.size(), format, decoded_);
+      if (ok) {
+        pixels_.resize(static_cast<std::size_t>(decoded_.step) * decoded_.height);
+        ok = gpu_->finish(pixels_.data());
+      }
+      why = ok ? "" : gpu_->error();
+    } else {
+      ok = decoder_.decode(in.data(), in.size(), format, decoded_, pixels_);
+      why = ok ? "" : decoder_.error();
+    }
+    if (!ok) {
       setStatus(
         StatusProperty::Error, "Image",
-        QString("JPEG did not decode: %1").arg(QString::fromStdString(decoder_.error())));
+        QString("JPEG did not decode: %1").arg(QString::fromStdString(why)));
       return;
     }
     width = decoded_.width;
