@@ -34,7 +34,8 @@ add_library(flux_cpp
   src/subscription.cpp
   src/executor.cpp
   src/partitioned_executor.cpp
-  src/group_member.cpp)
+  src/group_member.cpp
+  src/chain.cpp)
 add_library(flux::cpp ALIAS flux_cpp)
 set_target_properties(flux_cpp PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_features(flux_cpp PUBLIC cxx_std_17)
@@ -56,7 +57,7 @@ if(BUILD_TESTING)
   find_package(sensor_msgs REQUIRED)
   find_package(rclcpp_lifecycle REQUIRED)
   foreach(t test_channel test_executor test_ros test_partitioned test_message_filters test_gpu
-      test_arena)
+      test_arena test_chain)
     ament_add_gtest(${t} test/${t}.cpp TIMEOUT 120)
     target_link_libraries(${t} flux_cpp ${std_msgs_TARGETS} ${sensor_msgs_TARGETS})
     target_compile_options(${t} PRIVATE -Wall -Wextra -Werror)
