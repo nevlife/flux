@@ -1,8 +1,9 @@
 //! The thread that gives a fixed-slot publisher's slots their memory, so its loans never do: the
 //! start slots once a subscriber has attached, then one more each time a claim asks for it. It
-//! also makes the segment a growable publisher moves to (`resize`).
+//! also makes the segment a growable publisher moves to (`resize`), and the process arena's pages
+//! ahead of its blocks (`arena::Arena::make_ahead`).
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
@@ -18,7 +19,11 @@ const POLL: Duration = Duration::from_millis(10);
 enum Ask {
     Watch(Weak<ChannelShared>, MemoryPolicy),
     Slot,
+    Arena,
 }
+
+/// An arena ask is on the queue: one is enough.
+static ARENA_ASKED: AtomicBool = AtomicBool::new(false);
 
 /// The filler's queue and the fork generation it runs in.
 static FILLER: OnceLock<Option<(Sender<Ask>, u32)>> = OnceLock::new();
@@ -61,6 +66,16 @@ pub(super) fn ask(sh: &ChannelShared) {
     }
 }
 
+/// Has the filler make the arena's pages usable ahead of its blocks; the caller does nothing
+/// when there is no filler, and its next blocks make their pages usable themselves.
+pub(crate) fn arena_ahead() {
+    if !ARENA_ASKED.swap(true, Ordering::Relaxed)
+        && let Some(tx) = sender()
+    {
+        let _ = tx.send(Ask::Arena);
+    }
+}
+
 /// Has the filler look over its channels, for a resize `want_larger` asked for.
 pub(super) fn wake() {
     if let Some(tx) = sender() {
@@ -79,6 +94,13 @@ fn run(rx: &Receiver<Ask>) {
         };
         match got {
             Ok(Ask::Watch(w, mem)) => watched.push((w, mem)),
+            Ok(Ask::Arena) => {
+                ARENA_ASKED.store(false, Ordering::Relaxed);
+                if let Some(a) = crate::arena::existing() {
+                    a.make_ahead();
+                }
+                continue;
+            }
             Ok(Ask::Slot) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }

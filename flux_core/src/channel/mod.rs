@@ -1459,6 +1459,7 @@ fn attach_subscriber(
 }
 
 mod filler;
+pub(crate) use filler::arena_ahead;
 #[cfg(test)]
 pub(crate) use filler::{loan_soon, soon};
 #[cfg(test)]

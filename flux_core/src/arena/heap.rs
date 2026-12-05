@@ -236,6 +236,16 @@ impl Heap {
         Some(start + HEADER)
     }
 
+    /// How far `committed` moves at a time.
+    pub(crate) fn step(&self) -> u64 {
+        self.step
+    }
+
+    /// Takes pages up to `to` as usable: someone made them so outside the lock.
+    pub(crate) fn extend(&mut self, to: u64) {
+        self.committed = self.committed.max(to.min(self.size));
+    }
+
     pub(crate) fn free(&mut self, payload: u64) {
         let mut b = payload - HEADER;
         let h = self.get(b);

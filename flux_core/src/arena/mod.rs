@@ -22,7 +22,7 @@ use std::ffi::{CStr, c_void};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use crate::discovery::name_still_bound;
@@ -122,8 +122,9 @@ fn policy() -> u8 {
     POLICY.load(Ordering::Relaxed)
 }
 
+const MADV_POPULATE_WRITE: libc::c_int = 23;
+
 fn policy_apply(p: NonNull<u8>, len: usize, policy: u8) -> io::Result<()> {
-    const MADV_POPULATE_WRITE: libc::c_int = 23;
     let failed = if policy & LOCK != 0 {
         // SAFETY: the caller passes a range inside the mapping.
         unsafe { libc::mlock(p.as_ptr().cast(), len) != 0 }
@@ -161,6 +162,8 @@ pub struct Arena {
     heap: PiMutex<Heap>,
     live: LiveFd,
     born: u32,
+    /// How far `flux-filler` is asked to make pages usable ahead of the blocks (`ahead`).
+    ahead: AtomicU64,
 }
 
 // SAFETY: the mapping is fixed for the process's life and the heap is behind its lock.
@@ -274,6 +277,7 @@ impl Arena {
                 heap: PiMutex::new(heap),
                 live,
                 born: sys::fork_gen(),
+                ahead: AtomicU64::new(0),
             });
         }
         Err(io::Error::other("no free arena name"))
@@ -284,11 +288,48 @@ impl Arena {
             return None;
         }
         let (fd, base) = (self.live.raw(), self.base);
-        self.heap
-            .lock()
-            .alloc(bytes as u64, align as u64, &mut |from, to| {
-                commit_file(fd, base, from, to)
-            })
+        let mut h = self.heap.lock();
+        let off = h.alloc(bytes as u64, align as u64, &mut |from, to| {
+            commit_file(fd, base, from, to)
+        })?;
+        // Another block of this size past this one would make pages usable on the caller's
+        // thread: fallocate, then a fault per page on the first store. Ask the filler to make
+        // them usable now, off this thread.
+        let want = (off + 2 * bytes as u64).min(self.size as u64);
+        let short = want > h.committed;
+        drop(h);
+        if short && self.ahead.fetch_max(want, Ordering::Relaxed) < want {
+            crate::channel::arena_ahead();
+        }
+        Some(off)
+    }
+
+    /// Makes the pages up to what `alloc` asked for usable and maps them into this process, so
+    /// the blocks that reach them neither fallocate nor fault. Run by `flux-filler`. The file
+    /// calls run outside the heap's lock: they touch only pages no block has reached, and an
+    /// allocation that reaches them meanwhile makes the same pages usable itself.
+    pub(crate) fn make_ahead(&self) {
+        let want = self.ahead.load(Ordering::Relaxed);
+        let (from, step) = {
+            let h = self.heap.lock();
+            (h.committed, h.step())
+        };
+        if want <= from {
+            return;
+        }
+        let to = (want.div_ceil(step) * step).min(self.size as u64);
+        let (fd, base) = (self.live.raw(), self.base);
+        if commit_file(fd, base, from, to).is_err() {
+            return;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let (at, len) = (from as usize, (to - from) as usize);
+        // SAFETY: from is inside the mapping.
+        let p = unsafe { base.add(at) };
+        // SAFETY: [from, to) is inside the mapping. A kernel without MADV_POPULATE_WRITE (before
+        // 5.14) refuses it, and the pages then fault on first store as before.
+        unsafe { libc::madvise(p.as_ptr().cast(), len, MADV_POPULATE_WRITE) };
+        self.heap.lock().extend(to);
     }
 
     pub fn free(&self, off: u64) {
@@ -636,6 +677,21 @@ mod tests {
             sized(Some(&(MAX_ARENA_BYTES * 2).to_string())),
             Some(MAX_ARENA_BYTES)
         );
+    }
+
+    /// A block that leaves no room for another of its size has the filler make the pages of one
+    /// more usable, so the next frame of that size neither fallocates nor faults.
+    #[test]
+    fn the_filler_makes_the_pages_of_one_more_block_usable() {
+        let a = arena().expect("arena");
+        let bytes = 6 << 20;
+        let off = a.alloc(bytes, 16).unwrap();
+        let want = (off + 2 * bytes as u64).min(a.size as u64);
+        assert!(crate::channel::soon(|| a.heap.lock().committed >= want));
+        let next = a.alloc(bytes, 16).unwrap();
+        assert!(next + bytes as u64 <= a.heap.lock().committed);
+        a.free(next);
+        a.free(off);
     }
 
     /// The pages of a block are reserved before it is written; a block whose pages cannot be has
