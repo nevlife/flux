@@ -169,6 +169,82 @@ fn a_slot_publisher_with_every_slot_held_gets_one_more_off_its_loan() {
     assert_eq!(p.slots_ready(), 6, "max_slot_count");
 }
 
+/// `flux-filler`'s context switches in this process.
+fn filler_switches() -> u64 {
+    let mut n = 0;
+    for task in std::fs::read_dir("/proc/self/task").unwrap() {
+        let dir = task.unwrap().path();
+        if std::fs::read_to_string(dir.join("comm"))
+            .unwrap_or_default()
+            .trim()
+            != "flux-filler"
+        {
+            continue;
+        }
+        let status = std::fs::read_to_string(dir.join("status")).unwrap_or_default();
+        n += status
+            .lines()
+            .filter(|l| l.contains("ctxt_switches:"))
+            .filter_map(|l| l.split(':').nth(1)?.trim().parse::<u64>().ok())
+            .sum::<u64>();
+    }
+    n
+}
+
+/// A slot publisher with every slot it may have and a subscriber whose depth reaches its oldest
+/// frame: the filler has nothing to add, so the publishes leave it asleep.
+#[test]
+fn a_slot_publisher_with_all_its_slots_does_not_wake_the_filler() {
+    in_child("child_publishes_with_all_its_slots");
+}
+
+#[test]
+fn child_publishes_with_all_its_slots() {
+    if std::env::var_os(CHILD_ENV).is_none() {
+        return;
+    }
+    let n = name("all_slots");
+    let mut p = slot_publisher(&n, 4, 4, false);
+    let mut s = subscriber(&n, QoS::new(4).unwrap());
+    for i in 0..8u8 {
+        assert_eq!(p.publish(&[i]), Published::Ok);
+        assert!(s.take().is_some());
+    }
+    let before = filler_switches();
+    for i in 0..40u8 {
+        assert_eq!(p.publish(&[i]), Published::Ok);
+        assert!(s.take().is_some());
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let woke = filler_switches() - before;
+    assert!(woke < 4, "40 publishes woke the filler {woke} times");
+    assert_eq!(p.slots_ready(), 4);
+}
+
+/// A subscriber opened through a watch keeps its own depth of frames: more than the default, and
+/// a publisher alone keeps none for it.
+#[test]
+fn a_watched_subscriber_announces_its_own_depth() {
+    let n = name("watched");
+    let mut p = publisher(&n, 0);
+    let depth = || {
+        p.sh.seg
+            .ctrl()
+            .depth_high
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    assert_eq!(depth(), 0);
+    let w = super::PublisherWatch::open(&n).unwrap();
+    let qos = QoS::new(20).unwrap();
+    let mut s = Channel::open_watched(&w, NO_SCHEMA, qos, MemoryPolicy::default()).unwrap();
+    assert_eq!(depth(), 20);
+    for i in 0..30u8 {
+        assert_eq!(p.publish(&[i]), Published::Ok);
+    }
+    let got: Vec<u8> = std::iter::from_fn(|| s.take().map(|v| v.data()[0])).collect();
+    assert_eq!(got, (10..30).collect::<Vec<_>>());
+}
+
 #[test]
 fn a_subscriber_that_commits_its_pages_commits_the_added_slots_it_reads() {
     let n = name("commit");
