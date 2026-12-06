@@ -109,6 +109,9 @@ pub struct ChannelShared {
     pub(super) owned: PiMutex<Vec<Vec<Owned>>>,
     /// Slots with arena memory, so a claim of a channel that never used the arena skips the lock.
     pub(super) owned_slots: AtomicU32,
+    /// Publisher only: arena blocks refused since the last one given, so the refusals are logged
+    /// once when they start and once when they end.
+    pub(super) arena_refused: AtomicU64,
     /// Publisher only: slots are added by `filler`, never by a claim.
     pub(super) filled: bool,
     /// Publisher only: the start slots `filler` gives memory once a subscriber attaches; 0 once
@@ -264,6 +267,7 @@ impl ChannelShared {
             gpu_waker_of: AtomicUsize::new(0),
             owned: PiMutex::new(Vec::new()),
             owned_slots: AtomicU32::new(0),
+            arena_refused: AtomicU64::new(0),
             filled: false,
             fill_start: AtomicU32::new(0),
             want_slot: AtomicBool::new(false),
@@ -520,6 +524,45 @@ impl ChannelShared {
                 self.owned_slots.fetch_add(1, Ordering::Relaxed);
             }
             v.push(o);
+        }
+    }
+
+    /// The block of an arena allocation for this channel. The first refusal is logged with why,
+    /// later ones are counted, and the next block given ends them with a line of its own.
+    pub(super) fn arena_block(
+        &self,
+        r: std::result::Result<u64, arena::Refusal>,
+        a: &arena::Arena,
+        bytes: usize,
+    ) -> Option<u64> {
+        if let Some(line) = self.arena_note(&r, a.name(), bytes) {
+            eprintln!("{line}");
+        }
+        r.ok()
+    }
+
+    pub(super) fn arena_note(
+        &self,
+        r: &std::result::Result<u64, arena::Refusal>,
+        arena: &str,
+        bytes: usize,
+    ) -> Option<String> {
+        let name = self.seg.name();
+        match r {
+            Ok(_) if self.arena_refused.load(Ordering::Relaxed) == 0 => None,
+            Ok(_) => {
+                let n = self.arena_refused.swap(0, Ordering::Relaxed);
+                (n != 0).then(|| {
+                    format!("flux: {name}: the arena {arena} gives blocks again, {n} were refused")
+                })
+            }
+            Err(why) => (self.arena_refused.fetch_add(1, Ordering::Relaxed) == 0).then(|| {
+                format!(
+                    "flux: {name}: the arena {arena} refused a block of {bytes} bytes: {why}. \
+                     Frames that need the arena fail as too large until it has room; later \
+                     refusals are counted, not logged"
+                )
+            }),
         }
     }
 

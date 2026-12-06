@@ -485,7 +485,15 @@ private:
 
   auto report(flux::Published p) -> PublishResult
   {
-    if (flux::faulted(p) && !fault_logged_) {
+    if (p == flux::Published::TooLarge && !fault_logged_) {
+      fault_logged_ = true;
+      // TooLarge is also an arena that refused a block; flux core logs that cause on its own line.
+      RCLCPP_ERROR(
+        logger_,
+        "flux publish on %s failed: too large for the slot (%u bytes) or the arena (a refused "
+        "arena block is logged before this line); later failures are not logged",
+        flux_->topic_name().c_str(), flux_->slot_size());
+    } else if (flux::faulted(p) && !fault_logged_) {
       fault_logged_ = true;
       RCLCPP_ERROR(
         logger_, "flux publish on %s failed: %s (slot %u bytes); later failures are not logged",

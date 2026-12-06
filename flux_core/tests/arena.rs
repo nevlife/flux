@@ -222,6 +222,47 @@ fn a_slot_publisher_loans_no_arena_and_starts_with_the_slot_defaults() {
     assert!(p.loan().unwrap().heap().is_none());
 }
 
+/// A channel whose arena blocks are refused says why on the first refusal, counts the rest, and
+/// says so once when it gets a block again.
+#[test]
+fn refused_arena_blocks_are_logged_once_per_change_with_why() {
+    const TEST: &str = "refused_arena_blocks_are_logged_once_per_change_with_why";
+    let mib = 1usize << 20;
+    if std::env::var("FLUX_ARENA_CHILD").as_deref() == Ok(TEST) {
+        let (mut p, _s) = channel("refused", 4);
+        for n in [32 * mib, 32 * mib, mib, 32 * mib] {
+            let mut w = p.loan().unwrap();
+            let heap = w.heap().unwrap();
+            // SAFETY: w is live.
+            let got = unsafe { heap.alloc(n, 64) };
+            assert_eq!(got.is_some(), n == mib, "{n}");
+            w.data_mut()[..8].fill(0);
+            assert_eq!(w.commit_len(8), Published::Ok);
+        }
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+        .env("FLUX_ARENA_CHILD", TEST)
+        .env("FLUX_ARENA_BYTES", (16 * mib).to_string())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    let lines: Vec<&str> = err.lines().filter(|l| l.contains("the arena")).collect();
+    assert_eq!(lines.len(), 3, "{err}");
+    let refused = format!("refused a block of {} bytes", 32 * mib);
+    assert!(
+        lines[0].contains(&refused) && lines[0].contains("FLUX_ARENA_BYTES"),
+        "{err}"
+    );
+    assert!(
+        lines[1].contains("gives blocks again, 2 were refused"),
+        "{err}"
+    );
+    assert!(lines[2].contains(&refused), "{err}");
+}
+
 #[test]
 fn an_arena_of_0_bytes_is_off() {
     in_child("an_arena_of_0_bytes_is_off", 0, || {
