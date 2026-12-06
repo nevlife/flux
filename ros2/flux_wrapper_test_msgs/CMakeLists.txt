@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.16)
 project(flux_wrapper_test_msgs)
 
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "" FORCE)
+endif()
+
 # Messages for flux_wrapper's tests, and the shape of a message package that builds with and
 # without flux: the adapters are generated only where flux is built.
 find_package(ament_cmake REQUIRED)

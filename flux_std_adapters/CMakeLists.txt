@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.16)
 project(flux_std_adapters)
 
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "" FORCE)
+endif()
+
 find_package(ament_cmake REQUIRED)
 find_package(flux_gen REQUIRED)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
