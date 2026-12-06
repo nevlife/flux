@@ -493,10 +493,12 @@ struct WatchedSource {
     watch: PublisherWatch,
     ch: Option<Channel>,
     delivered: Arc<AtomicU32>,
+    asked: Arc<AtomicU32>,
 }
 
 impl Source for WatchedSource {
     fn attach(&mut self) -> Result<bool> {
+        self.asked.fetch_add(1, Ordering::Relaxed);
         match Channel::open_watched(
             &self.watch,
             NO_SCHEMA,
@@ -537,6 +539,7 @@ fn a_publisher_coming_up_wakes_a_source_waiting_for_it() {
             watch: PublisherWatch::open(&topic).unwrap(),
             ch: None,
             delivered: Arc::clone(&delivered),
+            asked: Arc::new(AtomicU32::new(0)),
         },
         0,
     )
@@ -566,6 +569,58 @@ fn a_publisher_coming_up_wakes_a_source_waiting_for_it() {
     handle.stop();
     spin.join().unwrap().unwrap();
     assert!(took < 500, "first frame after {took} ms");
+}
+
+/// Another channel's frames wake the executor 500 times a second. A source whose publisher never
+/// came up is asked to attach at most once a probe period meanwhile, not on every pass; the
+/// publisher coming up still attaches it at once.
+#[test]
+fn a_source_with_no_publisher_yet_is_not_asked_on_every_pass() {
+    let f = Feed::new("busy");
+    let topic = signpost_name(&format!("/x{}_neverup", std::process::id()), NO_SCHEMA).unwrap();
+    let delivered = Arc::new(AtomicU32::new(0));
+    let asked = Arc::new(AtomicU32::new(0));
+    let mut ex = executor();
+    ex.add(f.source(1).0, 0).unwrap();
+    ex.add(
+        WatchedSource {
+            watch: PublisherWatch::open(&topic).unwrap(),
+            ch: None,
+            delivered: Arc::clone(&delivered),
+            asked: Arc::clone(&asked),
+        },
+        0,
+    )
+    .unwrap();
+    let handle = ex.handle();
+    let spin = thread::spawn(move || ex.spin(10_000_000_000));
+    let publish = f.publisher();
+    let t0 = Instant::now();
+    while ms_since(t0) < 1000 {
+        publish(1);
+        thread::sleep(Duration::from_millis(2));
+    }
+    let n = asked.load(Ordering::Relaxed);
+    let mut p = Channel::create(
+        &topic,
+        64,
+        SLOTS,
+        DEFAULT_MAX_SUBSCRIBERS,
+        0,
+        NO_SCHEMA,
+        MemoryPolicy::default(),
+    )
+    .unwrap();
+    let t0 = Instant::now();
+    while delivered.load(Ordering::Relaxed) == 0 && ms_since(t0) < 2000 {
+        assert_eq!(p.publish(&[1]), Published::Ok);
+        thread::sleep(Duration::from_millis(1));
+    }
+    let took = ms_since(t0);
+    handle.stop();
+    spin.join().unwrap().unwrap();
+    assert!(n <= 15, "asked {n} times in 1 s");
+    assert!(took < 50, "first frame after {took} ms");
 }
 
 #[test]
