@@ -552,3 +552,151 @@ def test_a_view_kept_by_a_callback_stays_readable(node):
     for i in range(8):
         assert pub.publish(np.full(4, 100 + i, np.int32))
     assert [int(v.array[0]) for v in kept] == [0, 1, 2]
+
+
+def test_a_commit_inside_a_callback_is_published_once_it_returns(node):
+    feed = flux.Publisher(node, topic("held_in"), **SMALL)
+    out = flux.Publisher(node, topic("held_out"), commit_after_callback=True, **SMALL)
+    seen = flux.Subscription(node, out.topic_name, qos=flux.QoS(depth=8))
+    inside = []
+
+    def stage(_):
+        out.publish(b"a")
+        loan = out.loan(shape=[1])
+        loan.array[0] = ord("b")
+        assert loan.commit()
+        out.publish(b"c")
+        inside.append(seen.take())
+
+    ex = flux.Executor()
+    ex.add(flux.Subscription(node, feed.topic_name, callback=stage))
+    feed.publish(b"x")
+    assert spin_until(ex, lambda: inside)
+    assert inside == [None]
+    assert [bytes(seen.take()) for _ in range(3)] == [b"a", b"b", b"c"]
+
+
+def test_a_callback_that_raises_publishes_nothing_it_held(node):
+    feed = flux.Publisher(node, topic("held_raise_in"), **SMALL)
+    out = flux.Publisher(node, topic("held_raise"), commit_after_callback=True, **SMALL)
+    seen = flux.Subscription(node, out.topic_name, qos=flux.QoS(depth=8))
+
+    def stage(_):
+        out.publish(b"a")
+        raise KeyError("stage")
+
+    ex = flux.Executor()
+    ex.add(flux.Subscription(node, feed.topic_name, callback=stage))
+    feed.publish(b"x")
+    with pytest.raises(KeyError):
+        ex.spin()
+    assert seen.take() is None
+    out.publish(b"b")
+    assert bytes(seen.take()) == b"b"
+
+
+def test_a_join_runs_once_every_input_has_a_frame_and_takes_the_oldest(node):
+    pa = flux.Publisher(node, topic("join_a"), **SMALL)
+    pb = flux.Publisher(node, topic("join_b"), **SMALL)
+    a = flux.Subscription(node, pa.topic_name)
+    b = flux.Subscription(node, pb.topic_name)
+    runs = []
+    ex = flux.Executor()
+    ex.add(flux.Join([a, b], lambda fa, fb: runs.append((bytes(fa), bytes(fb)))))
+    pa.publish(b"a1")
+    pa.publish(b"a2")
+    assert not spin_until(ex, lambda: runs, limit=0.1)
+    pb.publish(b"b1")
+    pb.publish(b"b2")
+    assert spin_until(ex, lambda: len(runs) == 2)
+    assert runs == [(b"a1", b"b1"), (b"a2", b"b2")]
+
+
+def test_a_join_refuses_inputs_it_cannot_serve(node):
+    a = flux.Subscription(node, topic("join_r_a"))
+    b = flux.Subscription(node, topic("join_r_b"))
+    with_cb = flux.Subscription(node, topic("join_r_c"), callback=lambda v: None)
+    with pytest.raises(flux.InvalidArgument):
+        flux.Join([a], print)
+    with pytest.raises(flux.InvalidArgument):
+        flux.Join([a, a], print)
+    with pytest.raises(flux.InvalidArgument):
+        flux.Join([a, with_cb], print)
+    with pytest.raises(TypeError):
+        flux.Join([a, b], None)
+
+
+def test_an_explicit_scope_commits_on_return_and_drops_on_an_exception(node):
+    out = flux.Publisher(node, topic("scope"), commit_after_callback=True, **SMALL)
+    seen = flux.Subscription(node, out.topic_name, qos=flux.QoS(depth=8))
+    with flux.callback_scope():
+        out.publish(b"a")
+        assert seen.take() is None
+    assert bytes(seen.take()) == b"a"
+    with pytest.raises(KeyError), flux.callback_scope():
+        out.publish(b"b")
+        raise KeyError("callback")
+    assert seen.take() is None
+
+    @flux.callback_scope
+    def tick(fail):
+        out.publish(b"c")
+        assert seen.take() is None
+        if fail:
+            raise KeyError("tick")
+
+    tick(False)
+    assert bytes(seen.take()) == b"c"
+    with pytest.raises(KeyError):
+        tick(True)
+    assert seen.take() is None
+
+
+def test_an_explicit_scope_inside_a_flux_callback_joins_its_scope(node):
+    feed = flux.Publisher(node, topic("scope_in"), **SMALL)
+    out = flux.Publisher(node, topic("scope_out"), commit_after_callback=True, **SMALL)
+    seen = flux.Subscription(node, out.topic_name, qos=flux.QoS(depth=8))
+    inside = []
+
+    def stage(_):
+        with flux.callback_scope():
+            out.publish(b"a")
+        inside.append(seen.take())
+
+    ex = flux.Executor()
+    ex.add(flux.Subscription(node, feed.topic_name, callback=stage))
+    feed.publish(b"x")
+    assert spin_until(ex, lambda: inside)
+    assert inside == [None]
+    assert bytes(seen.take()) == b"a"
+
+
+def test_a_join_with_a_latest_input_runs_on_every_frame_of_the_others(node):
+    pa = flux.Publisher(node, topic("joinl_a"), **SMALL)
+    pp = flux.Publisher(node, topic("joinl_p"), **SMALL)
+    a = flux.Subscription(node, pa.topic_name)
+    pose = flux.Subscription(node, pp.topic_name)
+    runs = []
+    ex = flux.Executor()
+    ex.add(flux.Join([a, pose], lambda fa, fp: runs.append((bytes(fa), bytes(fp))), latest=[pose]))
+    pa.publish(b"a0")
+    assert not spin_until(ex, lambda: runs, limit=0.1)
+    pp.publish(b"p1")
+    assert spin_until(ex, lambda: len(runs) == 1)
+    pp.publish(b"p2")
+    pp.publish(b"p3")
+    assert not spin_until(ex, lambda: len(runs) > 1, limit=0.1)
+    pa.publish(b"a1")
+    pa.publish(b"a2")
+    assert spin_until(ex, lambda: len(runs) == 3)
+    assert runs == [(b"a0", b"p1"), (b"a1", b"p3"), (b"a2", b"p3")]
+
+
+def test_a_join_of_latest_inputs_only_is_refused(node):
+    a = flux.Subscription(node, topic("joinl_r_a"))
+    b = flux.Subscription(node, topic("joinl_r_b"))
+    other = flux.Subscription(node, topic("joinl_r_c"))
+    with pytest.raises(flux.InvalidArgument):
+        flux.Join([a, b], print, latest=[a, b])
+    with pytest.raises(flux.InvalidArgument):
+        flux.Join([a, b], print, latest=[other])

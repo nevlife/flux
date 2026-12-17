@@ -889,6 +889,11 @@ public:
       flux_channel_set_release_mode(ch_, static_cast<std::int32_t>(m));
     }
   }
+  // A publish or commit made inside a callback a flux executor runs waits for it to return.
+  void set_commit_after_callback(bool on)
+  {
+    check(flux_channel_set_commit_after_callback(ch_, on));
+  }
   [[nodiscard]] auto device_backed() const noexcept -> bool
   {
     return ch_ && flux_channel_device_backed(ch_);

@@ -1085,6 +1085,20 @@ pub unsafe extern "C" fn flux_channel_set_fence_timeout(ch: *const flux_channel,
     unsafe { chan_ref(ch) }.set_fence_timeout(ns);
 }
 
+/// With `on`, a commit inside a flux executor's callback is published when the callback returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_channel_set_commit_after_callback(
+    ch: *mut flux_channel,
+    on: bool,
+) -> flux_status {
+    // SAFETY: valid handle.
+    let Some(mut ch) = (unsafe { hold(ch) }) else {
+        return in_use();
+    };
+    ch.set_commit_after_callback(on);
+    flux_status::FLUX_OK
+}
+
 pub const FLUX_RELEASE_WAIT: i32 = 0;
 pub const FLUX_RELEASE_DEFERRED: i32 = 1;
 

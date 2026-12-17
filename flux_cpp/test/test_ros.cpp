@@ -1,4 +1,5 @@
 #include "flux/executor.hpp"
+#include "flux/join.hpp"
 #include "flux/publisher.hpp"
 #include "flux/subscription.hpp"
 #include "flux/topics.hpp"
@@ -645,6 +646,302 @@ TEST_F(Ros, ACallbackExceptionLeavesTheSpin)
   ASSERT_EQ(pub.publish("x", 1), flux::Published::Ok);
   EXPECT_THROW(ex_->spin(), std::logic_error);
   EXPECT_FALSE(ex_->is_spinning());
+}
+
+auto held_options() -> flux::PublisherOptions
+{
+  flux::PublisherOptions o = slots(kSlot, kSlots);
+  o.commit_after_callback = true;
+  return o;
+}
+
+auto take_all(flux::Subscription & sub) -> std::vector<std::string>
+{
+  std::vector<std::string> got;
+  while (const flux::Frame f = sub.take()) {
+    got.push_back(text(f));
+  }
+  return got;
+}
+
+TEST_F(Ros, ACommitInsideAFluxCallbackIsPublishedOnceItReturns)
+{
+  flux::Publisher in(*node_, topic("held_in"), slots(kSlot, kSlots));
+  flux::Publisher out(*node_, topic("held_out"), held_options());
+  flux::Subscription seen(*node_, topic("held_out"), 8, nullptr, {});
+  std::atomic<int> ran{0};
+  std::atomic<bool> visible_inside{true};
+  flux::Subscription stage(
+    *node_, topic("held_in"), 4,
+    [&](const flux::Frame &) {
+      ASSERT_EQ(out.publish("a", 1), flux::Published::Ok);
+      flux::Loan l = out.loan();
+      static_cast<char *>(l.data())[0] = 'b';
+      ASSERT_EQ(l.commit(1), flux::Published::Ok);
+      ASSERT_EQ(out.publish("c", 1), flux::Published::Ok);
+      visible_inside = static_cast<bool>(seen.take());
+      ++ran;
+    },
+    {});
+  ex_->add(stage);
+  const Spinning spin{*ex_};
+  ASSERT_EQ(in.publish("x", 1), flux::Published::Ok);
+  ASSERT_TRUE(eventually([&] { return ran == 1; }));
+  EXPECT_FALSE(visible_inside);
+  EXPECT_TRUE(eventually([&] { return seen.attached(); }));
+  EXPECT_EQ(take_all(seen), (std::vector<std::string>{"a", "b", "c"}));
+}
+
+// A ROS callback the flux executor runs is a callback too.
+TEST_F(Ros, ACommitInsideARosCallbackIsPublishedOnceItReturns)
+{
+  flux::Publisher out(*node_, topic("held_ros"), held_options());
+  flux::Subscription seen(*node_, topic("held_ros"), 8, nullptr, {});
+  std::atomic<int> ran{0};
+  std::atomic<bool> visible_inside{true};
+  auto timer = node_->create_wall_timer(1ms, [&] {
+    if (ran > 0) {
+      return;
+    }
+    ASSERT_EQ(out.publish("t", 1), flux::Published::Ok);
+    visible_inside = static_cast<bool>(seen.take());
+    ++ran;
+  });
+  ex_->add_node(node_);
+  const Spinning spin{*ex_};
+  ASSERT_TRUE(eventually([&] { return ran == 1; }));
+  EXPECT_FALSE(visible_inside);
+  EXPECT_TRUE(eventually([&] { return seen.attached() && seen.take(); }));
+}
+
+TEST_F(Ros, ACallbackThatThrowsPublishesNothingItHeld)
+{
+  flux::Publisher in(*node_, topic("held_throw_in"), slots(kSlot, kSlots));
+  flux::Publisher out(*node_, topic("held_throw"), held_options());
+  flux::Subscription seen(*node_, topic("held_throw"), 8, nullptr, {});
+  flux::Subscription stage(
+    *node_, topic("held_throw_in"), 4,
+    [&](const flux::Frame &) {
+      (void)out.publish("a", 1);
+      throw std::logic_error("callback");
+    },
+    {});
+  ex_->add(stage);
+  ASSERT_EQ(in.publish("x", 1), flux::Published::Ok);
+  EXPECT_THROW(ex_->spin(), std::logic_error);
+  EXPECT_TRUE(take_all(seen).empty());
+  ASSERT_EQ(out.publish("b", 1), flux::Published::Ok);
+  EXPECT_EQ(take_all(seen), std::vector<std::string>{"b"});
+}
+
+// A callback flux does not run, such as a thread of one's own, opens its own scope.
+TEST_F(Ros, AnExplicitScopeCommitsOnReturnAndDropsOnAnException)
+{
+  flux::Publisher out(*node_, topic("scope"), held_options());
+  flux::Subscription seen(*node_, topic("scope"), 8, nullptr, {});
+  {
+    const flux::CallbackScope scope;
+    ASSERT_EQ(out.publish("a", 1), flux::Published::Ok);
+    EXPECT_FALSE(seen.take());
+  }
+  EXPECT_EQ(take_all(seen), std::vector<std::string>{"a"});
+  try {
+    const flux::CallbackScope scope;
+    ASSERT_EQ(out.publish("b", 1), flux::Published::Ok);
+    throw std::runtime_error("callback");
+  } catch (const std::runtime_error &) {
+  }
+  EXPECT_TRUE(take_all(seen).empty());
+  ASSERT_EQ(out.publish("c", 1), flux::Published::Ok);
+  EXPECT_EQ(take_all(seen), std::vector<std::string>{"c"});
+}
+
+// The inner scope adds to the callback's: nothing goes out until the callback returns.
+TEST_F(Ros, AnExplicitScopeInsideAFluxCallbackJoinsItsScope)
+{
+  flux::Publisher in(*node_, topic("scope_in"), slots(kSlot, kSlots));
+  flux::Publisher out(*node_, topic("scope_out"), held_options());
+  flux::Subscription seen(*node_, topic("scope_out"), 8, nullptr, {});
+  std::atomic<int> ran{0};
+  std::atomic<bool> visible_inside{true};
+  flux::Subscription stage(
+    *node_, topic("scope_in"), 4,
+    [&](const flux::Frame &) {
+      {
+        const flux::CallbackScope inner;
+        ASSERT_EQ(out.publish("a", 1), flux::Published::Ok);
+      }
+      visible_inside = static_cast<bool>(seen.take());
+      ++ran;
+    },
+    {});
+  ex_->add(stage);
+  const Spinning spin{*ex_};
+  ASSERT_EQ(in.publish("x", 1), flux::Published::Ok);
+  ASSERT_TRUE(eventually([&] { return ran == 1; }));
+  EXPECT_FALSE(visible_inside);
+  EXPECT_EQ(take_all(seen), std::vector<std::string>{"a"});
+}
+
+// Records each run's frames as text, under a lock: the test reads them on its own thread.
+struct Runs
+{
+  std::mutex m;
+  std::vector<std::vector<std::string>> runs;
+
+  auto callback() -> flux::Join::Callback
+  {
+    return [this](std::vector<flux::Frame> & frames) {
+      std::vector<std::string> run;
+      run.reserve(frames.size());
+      for (const flux::Frame & f : frames) {
+        run.push_back(text(f));
+      }
+      const std::lock_guard<std::mutex> l(m);
+      runs.push_back(run);
+    };
+  }
+  auto count() -> std::size_t
+  {
+    const std::lock_guard<std::mutex> l(m);
+    return runs.size();
+  }
+  auto get() -> std::vector<std::vector<std::string>>
+  {
+    const std::lock_guard<std::mutex> l(m);
+    return runs;
+  }
+};
+
+using Pairs = std::vector<std::vector<std::string>>;
+
+TEST_F(Ros, AJoinRunsOnceEveryInputHasAFrameAndTakesTheOldest)
+{
+  flux::Publisher pa(*node_, topic("join_a"), slots(kSlot, kSlots));
+  flux::Publisher pb(*node_, topic("join_b"), slots(kSlot, kSlots));
+  flux::Subscription a(*node_, topic("join_a"), 4, nullptr, {});
+  flux::Subscription b(*node_, topic("join_b"), 4, nullptr, {});
+  Runs runs;
+  flux::Join join({&a, &b}, runs.callback());
+  ex_->add(join);
+  const Spinning spin{*ex_};
+  ASSERT_EQ(pa.publish("a1", 2), flux::Published::Ok);
+  ASSERT_EQ(pa.publish("a2", 2), flux::Published::Ok);
+  std::this_thread::sleep_for(50ms);
+  EXPECT_EQ(runs.count(), 0U);
+  ASSERT_EQ(pb.publish("b1", 2), flux::Published::Ok);
+  ASSERT_TRUE(eventually([&] { return runs.count() == 1; }));
+  ASSERT_EQ(pb.publish("b2", 2), flux::Published::Ok);
+  ASSERT_TRUE(eventually([&] { return runs.count() == 2; }));
+  EXPECT_EQ(runs.get(), (Pairs{{"a1", "b1"}, {"a2", "b2"}}));
+}
+
+// Both sets are there before any wait: the run that completes one set goes on to the next
+// without a new frame to wake it.
+TEST_F(Ros, AJoinRunsForEveryCompleteSetWaitingAtOnce)
+{
+  flux::Publisher pa(*node_, topic("join2_a"), slots(kSlot, kSlots));
+  flux::Publisher pb(*node_, topic("join2_b"), slots(kSlot, kSlots));
+  flux::Subscription a(*node_, topic("join2_a"), 4, nullptr, {});
+  flux::Subscription b(*node_, topic("join2_b"), 4, nullptr, {});
+  Runs runs;
+  flux::Join join({&a, &b}, runs.callback());
+  ex_->add(join);
+  for (const char * f : {"1", "2"}) {
+    ASSERT_EQ(pa.publish(f, 1), flux::Published::Ok);
+    ASSERT_EQ(pb.publish(f, 1), flux::Published::Ok);
+  }
+  const Spinning spin{*ex_};
+  EXPECT_TRUE(eventually([&] { return runs.count() == 2; }));
+  EXPECT_EQ(runs.get(), (Pairs{{"1", "1"}, {"2", "2"}}));
+}
+
+TEST_F(Ros, AJoinInAGroupIsServedWithItsNode)
+{
+  flux::Publisher pa(*node_, topic("join3_a"), slots(kSlot, kSlots));
+  flux::Publisher pb(*node_, topic("join3_b"), slots(kSlot, kSlots));
+  flux::Subscription a(*node_, topic("join3_a"), 4, nullptr, {});
+  flux::Subscription b(*node_, topic("join3_b"), 4, nullptr, {});
+  Runs runs;
+  flux::Join join({&a, &b}, runs.callback());
+  join.add_to_callback_group(*node_);
+  EXPECT_THROW(join.add_to_callback_group(*node_), std::logic_error);
+  ex_->add_node(node_);
+  const Spinning spin{*ex_};
+  ASSERT_EQ(pa.publish("a", 1), flux::Published::Ok);
+  ASSERT_EQ(pb.publish("b", 1), flux::Published::Ok);
+  EXPECT_TRUE(eventually([&] { return runs.count() == 1; }));
+}
+
+// The frames of a run whose callback threw are used: the next run has the next ones.
+TEST_F(Ros, AJoinWhoseCallbackThrowsStartsFromTheNextFrames)
+{
+  flux::Publisher pa(*node_, topic("join4_a"), slots(kSlot, kSlots));
+  flux::Publisher pb(*node_, topic("join4_b"), slots(kSlot, kSlots));
+  flux::Subscription a(*node_, topic("join4_a"), 4, nullptr, {});
+  flux::Subscription b(*node_, topic("join4_b"), 4, nullptr, {});
+  Runs runs;
+  bool thrown = false;
+  const flux::Join::Callback record = runs.callback();
+  flux::Join join({&a, &b}, [&](std::vector<flux::Frame> & frames) {
+    if (!thrown) {
+      thrown = true;
+      throw std::logic_error("callback");
+    }
+    record(frames);
+  });
+  ex_->add(join);
+  ASSERT_EQ(pa.publish("1", 1), flux::Published::Ok);
+  ASSERT_EQ(pb.publish("1", 1), flux::Published::Ok);
+  EXPECT_THROW(ex_->spin(), std::logic_error);
+  ASSERT_EQ(pa.publish("2", 1), flux::Published::Ok);
+  ASSERT_EQ(pb.publish("2", 1), flux::Published::Ok);
+  const Spinning spin{*ex_};
+  EXPECT_TRUE(eventually([&] { return runs.count() == 1; }));
+  EXPECT_EQ(runs.get(), (Pairs{{"2", "2"}}));
+}
+
+// A pose at 100 Hz beside a camera at 30 Hz: each image runs once, with the newest pose, which may
+// come again; nothing runs before the pose has a first frame.
+TEST_F(Ros, AJoinWithALatestInputRunsOnEveryFrameOfTheOthers)
+{
+  flux::Publisher pa(*node_, topic("joinl_a"), slots(kSlot, kSlots));
+  flux::Publisher pp(*node_, topic("joinl_p"), slots(kSlot, kSlots));
+  flux::Subscription a(*node_, topic("joinl_a"), 4, nullptr, {});
+  flux::Subscription pose(*node_, topic("joinl_p"), 4, nullptr, {});
+  Runs runs;
+  flux::Join join({&a, {&pose, flux::JoinMode::Latest}}, runs.callback());
+  ex_->add(join);
+  const Spinning spin{*ex_};
+  ASSERT_EQ(pa.publish("a0", 2), flux::Published::Ok);
+  std::this_thread::sleep_for(50ms);
+  EXPECT_EQ(runs.count(), 0U);
+  ASSERT_EQ(pp.publish("p1", 2), flux::Published::Ok);
+  ASSERT_TRUE(eventually([&] { return runs.count() == 1; }));
+  ASSERT_EQ(pp.publish("p2", 2), flux::Published::Ok);
+  ASSERT_EQ(pp.publish("p3", 2), flux::Published::Ok);
+  std::this_thread::sleep_for(50ms);
+  EXPECT_EQ(runs.count(), 1U);
+  ASSERT_EQ(pa.publish("a1", 2), flux::Published::Ok);
+  ASSERT_TRUE(eventually([&] { return runs.count() == 2; }));
+  ASSERT_EQ(pa.publish("a2", 2), flux::Published::Ok);
+  ASSERT_TRUE(eventually([&] { return runs.count() == 3; }));
+  EXPECT_EQ(runs.get(), (Pairs{{"a0", "p1"}, {"a1", "p3"}, {"a2", "p3"}}));
+}
+
+TEST_F(Ros, AJoinRefusesInputsItCannotServe)
+{
+  flux::Subscription a(*node_, topic("join5_a"), 4, nullptr, {});
+  flux::Subscription b(*node_, topic("join5_b"), 4, nullptr, {});
+  flux::Subscription with_cb(*node_, topic("join5_c"), 4, [](const flux::Frame &) {}, {});
+  const auto none = [](std::vector<flux::Frame> &) {};
+  EXPECT_THROW(flux::Join({&a}, none), flux::Error);
+  EXPECT_THROW(flux::Join({&a, &a}, none), flux::Error);
+  EXPECT_THROW(flux::Join({&a, nullptr}, none), flux::Error);
+  EXPECT_THROW(flux::Join({&a, &with_cb}, none), flux::Error);
+  EXPECT_THROW(
+    flux::Join({{&a, flux::JoinMode::Latest}, {&b, flux::JoinMode::Latest}}, none), flux::Error);
+  EXPECT_NO_THROW(flux::Join({&a, &b}, none));
 }
 
 TEST_F(Ros, FutureCompletionServesFluxAndSpinOnceIsRefused)

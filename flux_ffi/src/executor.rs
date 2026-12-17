@@ -348,6 +348,18 @@ pub unsafe extern "C" fn flux_handle_free(h: *mut flux_handle) {
     }
 }
 
+// Before a callback not run by `deliver_one`; true if it opened a scope for `flux_callback_end`.
+#[unsafe(no_mangle)]
+pub extern "C" fn flux_callback_begin() -> bool {
+    flux_core::hold::open()
+}
+
+// Publishes the commits the callback held, or with `completed` false drops them.
+#[unsafe(no_mangle)]
+pub extern "C" fn flux_callback_end(completed: bool) {
+    flux_core::hold::close(completed);
+}
+
 /// Held if no spin is running yet, so a stop racing the start of a spin is not lost.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_handle_stop(h: *const flux_handle) {

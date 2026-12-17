@@ -61,6 +61,7 @@ __all__ = [
     "FenceWait",
     "Frame",
     "InvalidArgument",
+    "Join",
     "Loan",
     "PartitionedExecutor",
     "Platform",
@@ -76,6 +77,7 @@ __all__ = [
     "WireError",
     "arena_scope",
     "aux",
+    "callback_scope",
     "create_publisher",
     "create_subscription",
     "enumerate_topics",
@@ -194,6 +196,38 @@ def arena_scope():
             _flux._arena_scope_leave()
 
 
+@contextlib.contextmanager
+def _scope():
+    opened = _flux._callback_begin()
+    try:
+        yield
+    except BaseException:
+        if opened:
+            _flux._callback_end(False)
+        raise
+    if opened:
+        _flux._callback_end(True)
+
+
+def callback_scope(func=None):
+    """A callback flux does not run itself: an rclpy callback, or a loop of a thread of one's own.
+
+    Frames that publishers with commit_after_callback make on this thread inside it are published
+    when it ends, in the order made, and dropped when it ends by an exception. `with
+    flux.callback_scope():` opens one; `@flux.callback_scope` opens one around each call. One
+    inside another, such as inside a callback of a flux subscription, adds to the outer one.
+    """
+    if func is None:
+        return _scope()
+
+    @functools.wraps(func)
+    def scoped(*args, **kwargs):
+        with _scope():
+            return func(*args, **kwargs)
+
+    return scoped
+
+
 def _timeout_ns(seconds):
     if seconds is None:
         return 0
@@ -275,6 +309,7 @@ class Publisher(_flux._Publisher):
         image_width=0,
         image_height=0,
         growth="power_of_two",
+        commit_after_callback=False,
     ):
         """alloc="slot" keeps every variable-length field of a frame in its slot, where an
         integrated GPU reads it in place; a frame that does not fit is refused. "arena" puts them
@@ -289,7 +324,12 @@ class Publisher(_flux._Publisher):
         every frame as its ROS 2 message on the same topic while a ROS 2 subscriber wants it, with
         mirror_qos (default depth 1, best effort, volatile; an rclpy QoSProfile or a depth).
         aux_size gives each slot that many bytes of host memory beside its payload: a loan writes
-        them through loan.aux and loan.aux_len, and flux.aux(frame) reads them."""
+        them through
+        loan.aux and loan.aux_len, and flux.aux(frame) reads them. commit_after_callback holds
+        a publish or commit made inside a callback of a flux subscription until that callback
+        returns, then publishes them in the order made; a callback that raises publishes none of
+        them. Meanwhile each keeps its slot, as a loan does. Elsewhere, such as in an rclpy
+        callback or on another thread, it is published at once."""
         bound = _timeout_ns(fence_timeout)
         slot = _slot(alloc)
         self.topic_name = node.resolve_topic_name(topic)
@@ -317,6 +357,8 @@ class Publisher(_flux._Publisher):
             _growth(growth),
         )
         self._set_fence_timeout(bound)
+        if commit_after_callback:
+            self._set_commit_after_callback(True)
         if mirror_to_ros:
             _start_mirror(self, node, mirror_qos)
 
@@ -393,6 +435,42 @@ class Subscription(_flux._Subscription):
         )
 
 
+class Join:
+    """One callback over several subscriptions made without a callback.
+
+    callback(frame_0, frame_1, ...) gets one frame of each, in the order of `subscriptions`: the
+    oldest it has not run with, or for a subscription in `latest`, the newest it has taken. It
+    runs once every other input has such a frame and every `latest` input has had one; the same
+    latest frame may come in several runs. No stamps are compared. An executor serves all inputs
+    on one thread: give the Join to Executor.add() or PartitionedExecutor.add(), and its
+    subscriptions to nothing else.
+    """
+
+    def __init__(self, subscriptions, callback, *, latest=()):
+        subs = tuple(subscriptions)
+        if len(subs) < 2:
+            raise InvalidArgument("flux: a join has at least two inputs")
+        if len({id(s) for s in subs}) != len(subs):
+            raise InvalidArgument("flux: a join's input is given twice")
+        latest_ids = {id(s) for s in latest}
+        if not latest_ids <= {id(s) for s in subs}:
+            raise InvalidArgument("flux: a latest input is not one of the join's subscriptions")
+        if len(latest_ids) == len(subs):
+            raise InvalidArgument("flux: a join needs an input that is not latest")
+        for sub in subs:
+            if not isinstance(sub, Subscription):
+                raise TypeError("flux: a join's inputs are flux.Subscription")
+            if sub.callback is not None:
+                raise InvalidArgument(
+                    "flux: a join's input is made without a callback; the join's callback runs"
+                )
+        if not callable(callback):
+            raise TypeError("flux: callback must be callable")
+        self.subscriptions = subs
+        self._latest = tuple(id(s) in latest_ids for s in subs)
+        self.callback = callback
+
+
 def create_publisher(node, topic, *, fingerprint=NO_SCHEMA, **options):
     """As flux::create_publisher: a Publisher, with the options of its constructor."""
     return Publisher(node, topic, fingerprint=fingerprint, **options)
@@ -426,14 +504,15 @@ class Executor:
         self._ended = threading.Event()
 
     def add(self, source, priority=0):
-        """A Subscription with a callback, or a flux.message_filters.Subscriber."""
+        """A Subscription with a callback, a flux.message_filters.Subscriber, or a Join."""
         # Under the lock spin() takes, so a spin starting meanwhile cannot walk the sources.
         with self._lock:
             if self._spinning:
                 raise UsageError("flux: add() while spinning")
-            sub = _with_callback(source)
-            self._flux.add(sub, sub.callback, priority)
-            _add_context(self._contexts, sub._context)
+            source = _served(source)
+            _add_to(self._flux, source, priority)
+            for sub in _inputs(source):
+                _add_context(self._contexts, sub._context)
 
     def add_node(self, node):
         with self._lock:
@@ -540,16 +619,19 @@ class PartitionedExecutor:
         self._ended = threading.Event()
 
     def add(self, source, group, priority=0):
-        """A Subscription with a callback, or a flux.message_filters.Subscriber."""
+        """A Subscription with a callback, a flux.message_filters.Subscriber, or a Join."""
         self._idle("add")
         if not isinstance(group, CallbackGroup):
             raise TypeError("flux: add() takes an rclpy CallbackGroup")
         if isinstance(group, ReentrantCallbackGroup):
             raise InvalidArgument("flux: a Reentrant group cannot run on one thread")
-        sub = _with_callback(source)
-        if any(s is sub for _, subs in self._groups.values() for s, _ in subs):
+        source = _served(source)
+        assigned = {
+            id(s) for _, entries in self._groups.values() for e, _ in entries for s in _inputs(e)
+        }
+        if any(id(s) in assigned for s in _inputs(source)):
             raise InvalidArgument("flux: subscription assigned twice")
-        self._groups.setdefault(id(group), (group, []))[1].append((sub, priority))
+        self._groups.setdefault(id(group), (group, []))[1].append((source, priority))
 
     def add_node(self, node):
         self._idle("add_node")
@@ -628,14 +710,15 @@ class PartitionedExecutor:
 
     def _contexts_ok(self):
         contexts = [weakref.ref(node.context) for node in self._nodes]
-        for _, subs in self._groups.values():
-            for sub, _ in subs:
-                _add_context(contexts, sub._context)
+        for _, entries in self._groups.values():
+            for source, _ in entries:
+                for sub in _inputs(source):
+                    _add_context(contexts, sub._context)
         return _all_ok(contexts)
 
     def _group_of(self, sub):
-        for key, (_, subs) in self._groups.items():
-            if any(s is sub for s, _ in subs):
+        for key, (_, entries) in self._groups.items():
+            if any(s is sub for e, _ in entries for s in _inputs(e)):
                 return key
         raise InvalidArgument("flux: a synchronizer input was never assigned to a group")
 
@@ -672,8 +755,8 @@ class PartitionedExecutor:
 class _FluxThread:
     def __init__(self, owner, name, subs, init):
         self._ex = _flux._Executor()
-        for sub, priority in subs:
-            self._ex.add(sub, sub.callback, priority)
+        for source, priority in subs:
+            _add_to(self._ex, source, priority)
         self._thread = threading.Thread(
             target=self._run, args=(owner, init), name=name, daemon=True
         )
@@ -754,6 +837,22 @@ def _all_ok(contexts):
 
 def _subscription_of(source):
     return source if isinstance(source, Subscription) else source.subscription
+
+
+def _served(source):
+    """What an executor serves: a Join as it is, else the subscription with its callback."""
+    return source if isinstance(source, Join) else _with_callback(source)
+
+
+def _inputs(source):
+    return source.subscriptions if isinstance(source, Join) else (source,)
+
+
+def _add_to(ex, source, priority):
+    if isinstance(source, Join):
+        ex.add_join(list(source.subscriptions), list(source._latest), source.callback, priority)
+    else:
+        ex.add(source, source.callback, priority)
 
 
 def _with_callback(source):

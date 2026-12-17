@@ -140,6 +140,11 @@ impl Channel {
         if g.want.load(Ordering::Relaxed) == 0 {
             return;
         }
+        // A held commit lands on this segment once its callback ends; subscribers that moved on
+        // by then would never see it.
+        if self.sh.held.load(Ordering::Relaxed) > 0 {
+            return;
+        }
         let Some((sh, epoch)) = g.made.lock().take() else {
             return;
         };
@@ -163,7 +168,7 @@ impl Channel {
 mod tests {
     #![allow(clippy::disallowed_types, reason = "a test")]
 
-    use super::super::{Alloc, Channel, Growth, Published, PublisherConfig, soon};
+    use super::super::{Alloc, Channel, Growth, Published, PublisherConfig, hold, soon};
     use crate::discovery::signpost_name;
     use crate::gpu::Stream;
     use crate::layout::NO_SCHEMA;
@@ -310,6 +315,28 @@ mod tests {
         assert_eq!(p.publish(&[2]), Published::Ok);
         assert!(soon(|| s.take().is_some_and(|v| v.data() == [2])));
         assert_eq!(s.resizes(), 1);
+    }
+
+    /// A commit held for a callback's end lands on the segment it was claimed on, so the publisher
+    /// stays there until it is published; its subscriber takes it before following the resize.
+    #[test]
+    fn a_held_commit_keeps_the_publisher_on_its_segment() {
+        let n = name("held");
+        let mut p = publisher(&n, 0, Growth::PowerOfTwo);
+        p.set_commit_after_callback(true);
+        let mut s = subscriber(&n);
+        assert!(hold::open());
+        assert_eq!(p.publish(&[1]), Published::Ok);
+        let big = vec![1u8; 5 * MIB];
+        assert_eq!(p.publish(&big), Published::TooLarge);
+        assert!(soon(|| p.sh.grow.get().unwrap().made.lock().is_some()));
+        assert_eq!(p.publish(&[2]), Published::Ok);
+        assert_eq!(p.slot_size(), SLOT_ALLOC_SLOT_SIZE);
+        hold::close(true);
+        assert_eq!(s.take().map(|v| v.data()[0]), Some(1));
+        assert_eq!(s.take().map(|v| v.data()[0]), Some(2));
+        assert!(publish_soon(&mut p, &big));
+        assert!(soon(|| s.take().is_some_and(|v| v.data().len() == 5 * MIB)));
     }
 
     /// Segments left under the signpost `name`: its own object and its `.e<epoch>` ones.

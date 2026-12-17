@@ -1,7 +1,9 @@
 #ifndef FLUX_EXECUTOR_HPP
 #define FLUX_EXECUTOR_HPP
 
+#include "flux/callback_scope.hpp"
 #include "flux/detail/executor.hpp"
+#include "flux/join.hpp"
 #include "flux/subscription.hpp"
 
 #include <rclcpp/callback_group.hpp>
@@ -50,6 +52,8 @@ public:
   void add(Subscription & sub, std::int32_t priority = 0);
   // Any other source, such as a flux::message_filters::Subscriber.
   void add(detail::Source & src, std::int32_t priority = 0);
+  // Every input of `join`.
+  void add(Join & join, std::int32_t priority = 0);
 
   void spin() override;
   void spin_some(std::chrono::nanoseconds max_duration = std::chrono::nanoseconds(0)) override;

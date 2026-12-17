@@ -781,6 +781,29 @@ mod tests {
         format!("/dev/shm/flux.gpu.test-{name}-{}", std::process::id())
     }
 
+    /// Whether the endpoint `ino` is at `path`, or comes back there: the sweep of another process
+    /// (a child another test started, opening its first channel) may hold it aside under its
+    /// `SWEEPING` name for microseconds. A name holding neither it nor a sweep's copy lost it.
+    fn comes_back(path: &str, ino: u64) -> bool {
+        let aside = format!("{}{}", &path["/dev/shm/".len()..], super::SWEEPING);
+        let t = std::time::Instant::now();
+        while t.elapsed() < Duration::from_secs(1) {
+            if super::file_ino(path) == Some(ino) {
+                return true;
+            }
+            let held = std::fs::read_dir("/dev/shm").unwrap().flatten().any(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.starts_with(&aside)
+                    && super::file_ino(&format!("/dev/shm/{name}")) == Some(ino)
+            });
+            if !held && super::file_ino(path) != Some(ino) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        false
+    }
+
     /// A sweep that judged the old endpoint dead must not remove the live one a new server
     /// renamed over it in the meantime. Tries the window many times: it is microseconds wide.
     #[test]
@@ -810,7 +833,7 @@ mod tests {
             go.wait();
             let ino = bind_listening(live.as_raw_fd(), &path).unwrap();
             sweeper.join().unwrap();
-            if super::file_ino(&path) != Some(ino) {
+            if !comes_back(&path, ino) {
                 removed += 1;
             }
             unlink(&path);

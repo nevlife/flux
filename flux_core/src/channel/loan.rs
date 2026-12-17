@@ -9,6 +9,7 @@ use crate::layout::{DType, FrameMeta, MAX_DIMS, SegmentLayout};
 use crate::segment::Mapped;
 use crate::trace::{self, event};
 
+use super::hold;
 use super::shared::sweep_orphans;
 use super::{ChannelShared, Owned, Published};
 
@@ -20,6 +21,8 @@ pub struct Loan {
     pub(super) slot: u32,
     pub(super) meta: FrameMeta,
     pub(super) done: bool,
+    /// The publisher's `set_commit_after_callback` when it loaned.
+    pub(super) after_callback: bool,
 }
 
 /// A loan's handle on the process arena: plain data, so a binding copies it with its writer.
@@ -250,7 +253,9 @@ impl Loan {
                 return fence_failed(trace::LOAN_FENCE_FAILED, trace::LOAN_GPU_WEDGED);
             }
         }
-        self.sh.finish_commit(self.slot, &self.meta);
+        if !(self.after_callback && hold::hold(&self.sh, self.slot, &self.meta)) {
+            self.sh.finish_commit(self.slot, &self.meta);
+        }
         (Published::Ok, trace::LOAN_COMMITTED)
     }
 

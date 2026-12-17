@@ -59,6 +59,14 @@ void PartitionedExecutor::add(
   kept_.emplace(group.get(), group);
 }
 
+void PartitionedExecutor::add(
+  Join & join, const rclcpp::CallbackGroup::SharedPtr & group, std::int32_t priority)
+{
+  for (const auto & input : join.inputs_) {
+    add(static_cast<detail::Source &>(*input), group, priority);
+  }
+}
+
 void PartitionedExecutor::add_node(const NodeBase::SharedPtr & node)
 {
   const std::lock_guard<std::mutex> lk(groups_m_);

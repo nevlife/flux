@@ -21,6 +21,7 @@ mod storm;
 mod sys;
 pub mod trace;
 
+pub use channel::hold;
 pub use channel::{
     Alloc, Channel, Frame, GpuBlock, GpuHeap, Growth, Heap, ImageSlots, Loan, Published,
     PublisherConfig, PublisherWatch, Refused, ReleaseMode,

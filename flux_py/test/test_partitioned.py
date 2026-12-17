@@ -89,6 +89,25 @@ def test_a_blocked_group_does_not_stall_another(node):
     assert s.stop() is None
 
 
+def test_a_join_in_a_group_runs_on_its_thread(node):
+    pa = flux.Publisher(node, topic("join_a"), **SMALL)
+    pb = flux.Publisher(node, topic("join_b"), **SMALL)
+    a = flux.Subscription(node, pa.topic_name)
+    b = flux.Subscription(node, pb.topic_name)
+    runs = []
+    ex = flux.PartitionedExecutor()
+    group = MutuallyExclusiveCallbackGroup()
+    ex.add(flux.Join([a, b], lambda fa, fb: runs.append((bytes(fa), bytes(fb)))), group)
+    with pytest.raises(flux.InvalidArgument):
+        ex.add(flux.Join([a, flux.Subscription(node, topic("join_c"))], print), group)
+    s = Spinning(ex)
+    pa.publish(b"a")
+    pb.publish(b"b")
+    assert eventually(lambda: runs)
+    assert s.stop() is None
+    assert runs == [(b"a", b"b")]
+
+
 def test_a_lifecycle_node_carries_frames():
     node = LifecycleNode("flux_part_lifecycle")
     pub = flux.Publisher(node, topic("lifecycle"), **SMALL)

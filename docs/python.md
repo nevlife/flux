@@ -41,7 +41,7 @@ flux.create_publisher(node, topic, *, fingerprint=flux.NO_SCHEMA, slot_size=0, s
                       memory="default", max_subscribers=16, device="cpu", fence_timeout=None,
                       mirror_to_ros=False, aux_size=0, alloc="arena", max_slot_size=0,
                       max_slot_count=0, alloc_on_subscriber=False,
-                      growth="power_of_two")
+                      growth="power_of_two", commit_after_callback=False)
 ```
 
 - 인자 순서는 C++ `flux::create_publisher`와 같다. `topic` 뒤의 인자는 이름으로만 받는다. `flux.Publisher(node, topic, ...)` 생성자도 같은 인자를 받는다.
@@ -50,6 +50,20 @@ flux.create_publisher(node, topic, *, fingerprint=flux.NO_SCHEMA, slot_size=0, s
 - `publish(array)`는 numpy 배열이나 `bytes`를 dtype, shape와 함께 슬롯에 한 번 복사한다.
 - 같은 채널에 실행 중인 발행자가 있으면 생성자가 `flux.Error`(`status`는 `Status.PUBLISHER_EXISTS`)를 던진다.
 - `growth`는 `"power_of_two"`, `"best_fit"`, `"static"` 중 하나이고 뜻은 C++ `flux::Growth`와 같다([concepts.md](concepts.md#발행자와-슬롯)).
+- `commit_after_callback=True`이면 flux 구독과 `Join`의 콜백 안에서 한 발행을 그 콜백이 반환할 때 발행한다. 뜻은 C++와 같다([cpp.md](cpp.md#콜백이-끝난-뒤-발행)). rclpy가 실행하는 콜백(타이머, ROS 구독)은 flux가 범위를 열지 않으므로, `flux.callback_scope`로 연다.
+
+```python
+@flux.callback_scope
+def on_timer():
+    pub.publish(pixels)
+
+
+with flux.callback_scope():
+    pub.publish(pixels)
+```
+
+- 범위가 끝날 때 붙잡아 둔 프레임을 발행하고, 예외로 끝나면 버린다. flux 구독의 콜백 안에서 열면 그 콜백의 범위에 더해진다.
+- 넘칠 때, 실패할 때, 여러 토픽일 때의 동작은 C++와 같다([cpp.md](cpp.md#콜백이-끝난-뒤-발행)).
 - `dropped`, `slot_size`, `topic_name`, `signpost_name`, `subscriber_count`는 속성이다. `subscriber_count`의 뜻은 C++와 같다([cpp.md](cpp.md#발행)).
 
 `publish()`가 받는 배열은 다음과 같다.
@@ -257,7 +271,7 @@ ex.spin()
 
 | 멤버 | 뜻 |
 | --- | --- |
-| `add(source, group, priority=0)` | 구독을 그룹에 추가한다. Reentrant 그룹은 `flux.InvalidArgument`다 |
+| `add(source, group, priority=0)` | 구독이나 [`Join`](#join)을 그룹에 추가한다. Reentrant 그룹은 `flux.InvalidArgument`다 |
 | `add_node(node)` | 노드의 ROS 엔티티를 그 노드의 스레드에서 실행한다 |
 | `on_thread_start(unit, init)` | 그룹이나 노드의 스레드가 실행되기 전에 `init()`을 그 스레드에서 호출한다 |
 | `add_sync_group(*inputs)` | 한 synchronizer의 입력들을 알린다. 입력은 모두 flux 입력이고 한 그룹에 있어야 한다 |
@@ -294,6 +308,19 @@ ex.spin()
 - `Subscriber`는 `max_borrow`를 `queue_size + 1` 이상으로 올리고, 슬롯이 `queue_size`개 이하인 발행자는 거절한다. 거절은 생성자에서 연결하는 경우 `flux.Error`이고, executor 아래에서는 로그를 한 번 남기고, 발행자 재시작 시까지 그 입력을 제외한다.
 - 어댑터에 `std_msgs/Header header`가 없으면 생성자가 `TypeError`를 낸다.
 - header를 읽지 못하거나 stamp가 음수인 프레임은 넘기지 않고 `unreadable`로 센다. `forwarded`는 넘긴 프레임 수다.
+
+## Join
+
+```python
+flux.Join(subscriptions, callback, *, latest=())
+```
+
+`flux.Join`은 콜백 없이 만든 구독 여러 개에 콜백 하나를 붙이고 `callback(frame_0, frame_1, ...)`을 `subscriptions`의 순서로 호출한다. `latest`에 넣은 구독은 C++의 `JoinMode::Latest`이고, 나머지는 `Each`다.
+
+- 실행 조건, stamp를 비교하지 않는 것, 슬롯 점유, 빠른 `Each` 입력의 프레임이 `lost`에 쌓이는 것, 콜백이 예외를 내면 그 프레임들을 사용한 것으로 보는 것은 C++와 같다([cpp.md](cpp.md#join)).
+- `latest` 입력에는 새 프레임이 올 때까지 같은 `Frame` 객체를 넘긴다.
+- 입력이 둘보다 적거나, `latest`가 아닌 입력이 없거나, `latest`에 다른 구독이 있거나, 같은 구독이 두 번 있거나, 콜백이 있는 구독이면 `flux.InvalidArgument`, `flux.Subscription`이 아닌 입력이나 호출할 수 없는 `callback`은 `TypeError`다.
+- `Executor.add(join, priority=0)`나 `PartitionedExecutor.add(join, group, priority=0)`로 넣고, 입력 구독을 따로 넣지 않는다.
 
 ## 오류
 

@@ -144,6 +144,64 @@ static void a_source_is_read_up_to_its_size(void)
   flux_channel_free(s.ch);
 }
 
+typedef struct
+{
+  source_ctx in;
+  flux_channel * out;
+  int seen_inside;
+} stage_ctx;
+
+static int32_t stage_deliver(void * ctx)
+{
+  stage_ctx * s = ctx;
+  flux_frame v = {0};
+  if (flux_channel_take(s->in.ch, &v) != FLUX_OK) {
+    return 0;
+  }
+  flux_frame_release(&v);
+  CHECK(flux_channel_publish(s->out, (const uint8_t *)"x", 1) == FLUX_PUBLISHED_OK);
+  flux_frame w = {0};
+  s->seen_inside = flux_channel_take(s->out, &w) == FLUX_OK;
+  flux_frame_release(&w);
+  return 1;
+}
+
+// A commit made inside the callback is published once it returns, one made outside at once.
+static void a_commit_after_callback_waits_for_its_callback(void)
+{
+  flux_executor * ex = test_executor();
+  stage_ctx s = {{NULL, 0, 0, 0}, NULL, -1};
+  CHECK(flux_channel_new(16, 4, &s.in.ch) == FLUX_OK);
+  CHECK(flux_channel_new(16, 4, &s.out) == FLUX_OK);
+  CHECK(flux_channel_set_commit_after_callback(s.out, true) == FLUX_OK);
+  flux_source src = source(&s.in);
+  src.ctx = &s;
+  src.deliver_one = stage_deliver;
+  src.drop = NULL;
+  CHECK(test_add(ex, src, 0) == FLUX_OK);
+  flux_channel_publish(s.in.ch, (const uint8_t *)"a", 1);
+  size_t n = 0;
+  CHECK(flux_executor_dispatch(ex, &n) == FLUX_OK && n == 1);
+  CHECK(s.seen_inside == 0);
+  flux_frame w = {0};
+  CHECK(flux_channel_take(s.out, &w) == FLUX_OK);
+  flux_frame_release(&w);
+
+  // A binding's own callbacks: the scope it opens, once per thread.
+  CHECK(flux_callback_begin());
+  CHECK(!flux_callback_begin());
+  CHECK(flux_channel_publish(s.out, (const uint8_t *)"b", 1) == FLUX_PUBLISHED_OK);
+  CHECK(flux_channel_take(s.out, &w) != FLUX_OK);
+  flux_callback_end(false);
+  CHECK(flux_channel_take(s.out, &w) != FLUX_OK);
+  CHECK(flux_channel_publish(s.out, (const uint8_t *)"c", 1) == FLUX_PUBLISHED_OK);
+  CHECK(flux_channel_take(s.out, &w) == FLUX_OK);
+  flux_frame_release(&w);
+  flux_executor_free(ex);
+  flux_channel_free(s.in.ch);
+  flux_channel_free(s.out);
+}
+
 int main(void)
 {
   dispatches_and_drops_once();
@@ -151,6 +209,7 @@ int main(void)
   a_failing_attach_ends_the_spin();
   a_failed_add_drops_the_source();
   a_source_is_read_up_to_its_size();
+  a_commit_after_callback_waits_for_its_callback();
   printf("ok\n");
   return 0;
 }

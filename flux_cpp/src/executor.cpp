@@ -112,6 +112,13 @@ void Executor::add(detail::Source & src, std::int32_t priority)
   core_.add(src, priority);
 }
 
+void Executor::add(Join & join, std::int32_t priority)
+{
+  for (const auto & input : join.inputs_) {
+    add(static_cast<detail::Source &>(*input), priority);
+  }
+}
+
 void Executor::spin()
 {
   run(std::chrono::nanoseconds(-1), [] { return false; });
@@ -230,7 +237,10 @@ auto Executor::pump_ros() -> bool
   rclcpp::AnyExecutable any;
   while (n < kRosBudget && rclcpp::ok(context_) &&
          get_next_executable(any, std::chrono::nanoseconds(0))) {
-    execute_any_executable(any);
+    {
+      const CallbackScope scope;
+      execute_any_executable(any);
+    }
     any = rclcpp::AnyExecutable();
     ++n;
     if (since_ns(start) >= kTurnNs && core_.ready()) {

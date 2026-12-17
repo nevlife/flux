@@ -4,6 +4,7 @@
 #include "bind_wire.hpp"
 #include "flux/channel.hpp"
 #include "flux/detail/executor.hpp"
+#include "flux/detail/join.hpp"
 #include "flux/detail/manifest.hpp"
 #include "flux/detail/ros_mirror.hpp"
 #include "flux/detail/subscriber.hpp"
@@ -1330,7 +1331,31 @@ private:
   PyThreadState * ts_;
 };
 
-class Source final : public flux::detail::Source
+// A source of the Python executor, whose references the garbage collector walks.
+class PySource : public flux::detail::Source
+{
+public:
+  virtual auto traverse(visitproc visit, void * arg) const -> int = 0;
+};
+
+auto report_refusal(flux::detail::Subscriber & core, const nb::object & sub) -> void
+{
+  const std::string * why = core.new_refusal();
+  if (why == nullptr) {
+    return;
+  }
+  const Held held;
+  sub.attr("_left_out")(*why);
+}
+
+auto callback_frame(flux::Frame && v, const flux::detail::Subscriber & core) -> nb::object
+{
+  const flux::gpu::Stream & s = core.stream();
+  const bool deferred = core.release_mode() == flux::gpu::ReleaseMode::Deferred;
+  return nb::cast(Frame(std::move(v), s.declared() ? s.device() : -1, true, deferred));
+}
+
+class Source final : public PySource
 {
 public:
   Source(nb::object sub, nb::callable cb)
@@ -1357,12 +1382,9 @@ public:
     const Held held;
     const void * channel = v.trace_channel();
     const std::uint64_t ticket = v.ticket();
-    const flux::gpu::Stream & s = core_->stream();
-    const bool deferred = core_->release_mode() == flux::gpu::ReleaseMode::Deferred;
-    const nb::object frame =
-      nb::cast(Frame(std::move(v), s.declared() ? s.device() : -1, true, deferred));
+    const nb::object frame = callback_frame(std::move(v), *core_);
     flux_trace_py_ready(channel, ticket);
-    if (!s.declared()) {
+    if (!core_->stream().declared()) {
       // A host frame holds its slot while it is referenced, as a numpy array would.
       cb_(frame);
       return true;
@@ -1387,7 +1409,7 @@ public:
   }
   [[nodiscard]] auto endpoint() const -> const void * override { return endpoint_; }
 
-  auto traverse(visitproc visit, void * arg) const -> int
+  auto traverse(visitproc visit, void * arg) const -> int override
   {
     Py_VISIT(sub_.ptr());
     Py_VISIT(cb_.ptr());
@@ -1395,20 +1417,129 @@ public:
   }
 
 private:
-  void report_refusal()
-  {
-    const std::string * why = core_->new_refusal();
-    if (why == nullptr) {
-      return;
-    }
-    const Held held;
-    sub_.attr("_left_out")(*why);
-  }
+  void report_refusal() { ::report_refusal(*core_, sub_); }
 
   nb::object sub_;
   const void * endpoint_;
   flux::detail::Subscriber * core_;
   nb::callable cb_;
+};
+
+// flux.Join's inputs: the callback runs with one frame of each once every input has one
+// (flux::Join). Its inputs are sources of one executor, so of one thread.
+class JoinState
+{
+public:
+  JoinState(std::vector<nb::object> subs, std::vector<bool> latest, nb::callable cb)
+  : subs_(std::move(subs)), frames_(std::move(latest)), kept_(subs_.size()), cb_(std::move(cb))
+  {
+    for (const nb::object & s : subs_) {
+      cores_.push_back(&nb::cast<Subscription &>(s).core());
+    }
+  }
+
+  [[nodiscard]] auto size() const noexcept -> std::size_t { return cores_.size(); }
+  [[nodiscard]] auto core(std::size_t i) const noexcept -> flux::detail::Subscriber &
+  {
+    return *cores_[i];
+  }
+  [[nodiscard]] auto sub(std::size_t i) const noexcept -> const nb::object & { return subs_[i]; }
+
+  auto run() -> bool
+  {
+    const bool all = frames_.fill([this](std::size_t i) {
+      flux::Frame f = cores_[i]->take_for_executor();
+      report_refusal(*cores_[i], subs_[i]);
+      return f;
+    });
+    if (!all) {
+      return false;
+    }
+    const Held held;
+    nb::list args;
+    for (std::size_t i = 0; i < cores_.size(); ++i) {
+      flux::Frame & f = frames_.frames()[i];
+      if (!frames_.latest(i)) {
+        args.append(callback_frame(std::move(f), *cores_[i]));
+        continue;
+      }
+      // A latest input's Frame object is handed to every run until a newer frame comes.
+      if (f) {
+        kept_[i] = callback_frame(std::move(f), *cores_[i]);
+        frames_.kept(i);
+      }
+      args.append(kept_[i]);
+    }
+    frames_.clear();
+    // The callback is a device frame's scope, as for a single subscription; a latest input's
+    // frame stays held for the next runs.
+    const auto release = [&] {
+      for (std::size_t i = 0; i < cores_.size(); ++i) {
+        if (!frames_.latest(i) && cores_[i]->stream().declared()) {
+          nb::cast<Frame &>(args[i]).release();
+        }
+      }
+    };
+    try {
+      cb_(*args);
+    } catch (...) {
+      release();
+      throw;
+    }
+    release();
+    return true;
+  }
+
+  auto traverse(visitproc visit, void * arg) const -> int
+  {
+    for (const nb::object & s : subs_) {
+      Py_VISIT(s.ptr());
+    }
+    Py_VISIT(cb_.ptr());
+    return 0;
+  }
+
+private:
+  std::vector<nb::object> subs_;
+  std::vector<flux::detail::Subscriber *> cores_;
+  flux::detail::JoinFrames frames_;
+  std::vector<nb::object> kept_;
+  nb::callable cb_;
+};
+
+class JoinInput final : public PySource
+{
+public:
+  JoinInput(std::shared_ptr<JoinState> join, std::size_t i) : join_(std::move(join)), i_(i) {}
+
+  auto attach() -> bool override
+  {
+    const bool attached = join_->core(i_).attach_for_executor();
+    report_refusal(join_->core(i_), join_->sub(i_));
+    return attached;
+  }
+  auto deliver_one() -> bool override { return join_->run(); }
+  [[nodiscard]] auto channel() const -> const flux::detail::Channel * override
+  {
+    return join_->core(i_).channel();
+  }
+  [[nodiscard]] auto watch() const -> const flux::detail::Watch * override
+  {
+    return join_->core(i_).watch();
+  }
+  [[nodiscard]] auto endpoint() const -> const void * override
+  {
+    return &nb::cast<Subscription &>(join_->sub(i_));
+  }
+  // The state's references are walked once, by its first input.
+  auto traverse(visitproc visit, void * arg) const -> int override
+  {
+    return i_ == 0 ? join_->traverse(visit, arg) : 0;
+  }
+
+private:
+  std::shared_ptr<JoinState> join_;
+  std::size_t i_;
 };
 
 // Runs alone in serve(), or in ROS mode across three threads. There the bridge thread waits for
@@ -1426,6 +1557,17 @@ public:
     auto src = std::make_unique<Source>(std::move(sub), std::move(cb));
     core_->add(*src, priority);
     sources_.push_back(std::move(src));
+  }
+
+  void add_join(
+    std::vector<nb::object> subs, std::vector<bool> latest, nb::callable cb, std::int32_t priority)
+  {
+    auto join = std::make_shared<JoinState>(std::move(subs), std::move(latest), std::move(cb));
+    for (std::size_t i = 0; i < join->size(); ++i) {
+      auto src = std::make_unique<JoinInput>(join, i);
+      core_->add(*src, priority);
+      sources_.push_back(std::move(src));
+    }
   }
 
   // Held if serve() has not started, so a stop racing its start is not lost.
@@ -1619,7 +1761,7 @@ private:
 
   std::optional<flux::detail::Executor> core_;
   flux::detail::ExecutorHandle handle_;
-  std::vector<std::unique_ptr<Source>> sources_;
+  std::vector<std::unique_ptr<PySource>> sources_;
   std::mutex m_;
   std::condition_variable cv_;
   bool pending_ = false;
@@ -1882,6 +2024,9 @@ NB_MODULE(_flux, m)
     .def_prop_ro("fence_wait", [](Publisher & p) { return p.channel().fence_wait(); })
     .def_prop_ro("device_backed", [](Publisher & p) { return p.channel().device_backed(); })
     .def(
+      "_set_commit_after_callback",
+      [](Publisher & p, bool on) { p.channel().set_commit_after_callback(on); }, "on"_a)
+    .def(
       "_set_fence_timeout",
       [](Publisher & p, std::int64_t ns) {
         p.channel().set_fence_timeout(std::chrono::nanoseconds(ns));
@@ -1931,6 +2076,7 @@ NB_MODULE(_flux, m)
   nb::class_<Executor>(m, "_Executor", nb::type_slots(executor_slots.data()))
     .def(nb::init<>())
     .def("add", &Executor::add, "sub"_a, "callback"_a, "priority"_a = 0)
+    .def("add_join", &Executor::add_join, "subs"_a, "latest"_a, "callback"_a, "priority"_a = 0)
     .def("cancel", &Executor::stop)
     .def("serve", &Executor::serve, "running"_a = nb::none())
     .def("open_bridge", &Executor::open_bridge)
@@ -1984,6 +2130,12 @@ NB_MODULE(_flux, m)
     "fingerprint"_a);
 
   bind_wire(m, error);
+  m.def("_callback_begin", &flux_callback_begin);
+  // Without the GIL: dropping what a failed callback held may wait for its GPU work.
+  m.def("_callback_end", [](bool completed) {
+    const Unlocked unlocked;
+    flux_callback_end(completed);
+  });
   m.def("_arena_scope_enter", &flux_arena_scope_enter);
   m.def("_arena_scope_leave", &flux_arena_scope_leave);
 }

@@ -4,7 +4,7 @@
  * its loan. timeout_ns < 0 waits forever. flux_last_error() is per thread. Callbacks must not
  * unwind. One call at a time per channel: others get *_IN_USE; getters are unchecked, must not
  * overlap; commits may. A struct with a `size` first is read up to that size. flux_watch_*,
- * _open_watched, _stamp_offset*, _layout_register, _arena_scope_* and
+ * _open_watched, _stamp_offset*, _layout_register, _arena_scope_*, flux_callback_* and
  * _frame_trace_channel serve flux's own bindings, not a stable API. */
 
 #ifndef FLUX_H
@@ -563,6 +563,9 @@ struct flux_fence_wait flux_channel_fence_wait(const struct flux_channel *ch);
 // 0 = no bound (default). One that runs out is a failed fence until its work is done.
 void flux_channel_set_fence_timeout(const struct flux_channel *ch, uint64_t ns);
 
+// With `on`, a commit inside a flux executor's callback is published when the callback returns.
+flux_status flux_channel_set_commit_after_callback(struct flux_channel *ch, bool on);
+
 // `FLUX_RELEASE_DEFERRED`: a release returns at once; its slot goes back once the device is done.
 flux_status flux_channel_set_release_mode(const struct flux_channel *ch, int32_t mode);
 
@@ -670,6 +673,10 @@ void flux_executor_clear_interrupt(struct flux_executor *ex);
 struct flux_handle *flux_executor_handle(struct flux_executor *ex);
 
 void flux_handle_free(struct flux_handle *h);
+
+bool flux_callback_begin(void);
+
+void flux_callback_end(bool completed);
 
 // Held if no spin is running yet, so a stop racing the start of a spin is not lost.
 void flux_handle_stop(const struct flux_handle *h);

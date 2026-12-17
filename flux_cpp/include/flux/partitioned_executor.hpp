@@ -49,6 +49,8 @@ public:
   void add(
     detail::Source & src, const rclcpp::CallbackGroup::SharedPtr & group,
     std::int32_t priority = 0);
+  // Every input of `join`, in one group.
+  void add(Join & join, const rclcpp::CallbackGroup::SharedPtr & group, std::int32_t priority = 0);
   // While spinning too: returns with the node's threads started, or throws with none started.
   void add_node(const NodeBase::SharedPtr & node);
   // rclcpp::Node, rclcpp_lifecycle::LifecycleNode, or any node with get_node_base_interface().

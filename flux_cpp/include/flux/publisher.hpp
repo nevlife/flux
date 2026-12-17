@@ -1,6 +1,7 @@
 #ifndef FLUX_PUBLISHER_HPP
 #define FLUX_PUBLISHER_HPP
 
+#include "flux/callback_scope.hpp"
 #include "flux/channel.hpp"
 #include "flux/detail/manifest.hpp"
 #include "flux/node_ref.hpp"
@@ -42,6 +43,7 @@ struct PublisherOptions
   ImageEncoding image_encoding = ImageEncoding::None;
   std::uint32_t image_width = 0;
   std::uint32_t image_height = 0;
+  bool commit_after_callback = false;
 };
 
 // One per topic on the host: Error with Status::PublisherExists while another is live. A publish

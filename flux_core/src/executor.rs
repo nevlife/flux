@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering, fence};
 use std::thread::{self, JoinHandle};
 use std::{mem, ptr};
 
-use crate::channel::{Channel, ChannelShared, PublisherWatch, Waiter};
+use crate::channel::{Channel, ChannelShared, PublisherWatch, Waiter, hold};
 use crate::discovery::{SKEW_PROBE_NS, SignpostMap};
 use crate::error::{Error, Result};
 use crate::sys;
@@ -575,7 +575,13 @@ impl<'a> Executor<'a> {
             let id = Arc::as_ptr(&self.ctl).cast::<c_void>();
             let entry = entry_number(pick);
             event!(flux_trace_callback_start(id, entry, e.src.endpoint()));
-            let delivered = e.src.deliver_one()?;
+            // Commits the callback held are published once it returned, or dropped if it failed.
+            let scope = hold::open();
+            let delivered = e.src.deliver_one();
+            if scope {
+                hold::close(delivered.is_ok());
+            }
+            let delivered = delivered?;
             event!(flux_trace_callback_end(id, entry, i32::from(delivered), ch, seg)
             where (ch, seg) = e.src.channel().map_or((ptr::null(), c"".as_ptr()), |c| {
                 (c.trace_handle(), c.trace_segment())

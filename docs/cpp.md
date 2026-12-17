@@ -53,7 +53,7 @@ auto flux::create_publisher(node, topic, const PublisherOptions & options = {},
 ```
 
 - rclcpp `create_publisher`처럼 `shared_ptr`를 반환한다. `flux::Publisher(node, topic, options, fingerprint)` 생성자도 같은 인자를 받는다. 생성자에서는 `options`를 생략할 수 없다.
-- `PublisherOptions`의 필드는 `alloc`, `slot_size`, `slot_count`, `max_slot_size`, `max_slot_count`, `growth`(`flux::Growth`, 기본 `PowerOfTwo`), `device`, `stream`, `memory`, `max_subscribers`(기본 16), `aux_size`, `alloc_on_subscriber`다. 선언한 `stream`이 `device`보다 우선한다.
+- `PublisherOptions`의 필드는 `alloc`, `slot_size`, `slot_count`, `max_slot_size`, `max_slot_count`, `growth`(`flux::Growth`, 기본 `PowerOfTwo`), `device`, `stream`, `memory`, `max_subscribers`(기본 16), `aux_size`, `alloc_on_subscriber`, `commit_after_callback`([콜백이 끝난 뒤 발행](#콜백이-끝난-뒤-발행))이다. 선언한 `stream`이 `device`보다 우선한다.
 
 - 기본값은 `flux.h`의 `FLUX_DEFAULT_SLOT_SIZE`, `FLUX_DEFAULT_SLOT_COUNT`, `FLUX_DEFAULT_MAX_SUBSCRIBERS`이고, Python과 같다. `slot_size`와 `slot_count` 0의 뜻은 [concepts.md](concepts.md#발행자와-슬롯)에 있다. 타입이 없는 발행자의 크기는 `FLUX_UNTYPED_SLOT_SIZE`(8 MiB, `Alloc::Slot` 발행자와 GPU 메모리 채널은 4 MiB), 문자열 자리는 `FLUX_SLOT_STRING_BYTES`(4096 B)다.
 - `publish(data, dtype, shape)`는 배열을 슬롯에 한 번 복사한다. `publish(data, nbytes)`는 `u8[nbytes]`로 발행한다.
@@ -168,6 +168,32 @@ auto flux::create_subscription(node, topic, const QoS & qos, Callback cb,
 - 한 executor의 flux 구독은 127개까지다. 그보다 많으면 `PartitionedExecutor`로 나눈다.
 - 구독이 연결 시 거절되면(구독 프로세스 자리 부족, 메모리 부족 등) executor는 이유를 로그로 한 번 남기고 그 구독만 제외한다. 제외된 구독은 발행자가 재시작하면 재연결을 시도한다.
 - 콜백의 예외는 `spin()` 밖으로 전달된다.
+
+### 콜백이 끝난 뒤 발행
+
+`PublisherOptions::commit_after_callback`을 켜면, flux executor가 실행하는 콜백 안에서 한 `publish()`와 `commit()`은 그 콜백이 반환할 때 발행된다. 그 전에는 구독자가 프레임을 보지 못하고 깨어나지도 않는다. 한 단계(콜백)의 출력이 그 단계가 끝난 뒤에만 다음 단계에 닿게 하는 설정이다.
+
+- 콜백이 반환하면 붙잡아 둔 프레임을 만든 순서대로 발행한다. 발행자가 여럿이어도 만든 순서를 따른다.
+- 콜백이 예외를 던지면 붙잡아 둔 프레임은 발행하지 않고 슬롯을 돌려준다. 그 프레임의 `publish()`가 `Published::Ok`를 반환했더라도 발행되지 않는다.
+- 붙잡아 둔 프레임은 loan처럼 슬롯을 하나씩 점유한다. 쓸 슬롯이 없으면 이 발행자가 그 콜백에서 붙잡아 둔 가장 오래된 프레임을 버리고(`dropped()`에 센다) 새 프레임을 받는다. 나머지의 순서는 그대로다. 한 번의 실행이 출력마다 가장 새 프레임을 남기는 셈이다. 버릴 것이 없거나 버려도 슬롯이 돌아오지 않으면(구독자가 쥔 슬롯, GPU 작업이 남은 슬롯) `Backpressure`다.
+- 해당하는 콜백은 flux 구독의 콜백, `Join`의 콜백, `flux::Executor`와 `PartitionedExecutor`가 실행하는 ROS 콜백(타이머, 구독, 서비스 등), 그리고 `flux::CallbackScope`로 연 범위다. 그 밖에서 하거나 다른 스레드에서 한 발행은 바로 발행된다.
+- 콜백 안에서 다른 executor를 spin하거나 `CallbackScope`를 열면, 그 안에서 만든 프레임은 바깥 콜백이 반환할 때 발행된다.
+- 발행되는 시점은 콜백이 끝난 순간이고 정해진 시각이 아니다. 지연은 짧지만, 발행 시각이 콜백의 실행 시간만큼 흔들린다.
+- 여러 토픽의 출력은 발행한 순서대로 하나씩 나가고, 한꺼번에 나가지 않는다. 두 토픽을 함께 읽는 쪽은 그 사이에 한쪽만 새것인 순간을 볼 수 있다.
+- 같은 콜백 안에서 응답을 기다리는 요청을 보내는 발행자에는 켜지 않는다. 요청이 콜백이 끝나야 나가므로 응답이 오지 않는다.
+- 슬롯 크기를 flux에 맡긴 발행자는 붙잡아 둔 프레임이 있는 동안 더 큰 슬롯으로 옮기지 않는다. 옮기는 것은 콜백이 반환한 뒤의 발행부터다.
+- ROS 2 mirror(`mirror_to_ros()`)는 발행된 프레임을 읽으므로, ROS 토픽에도 콜백이 반환한 뒤에 나간다.
+- 끈 상태(기본)에서는 발행 경로에 비용이 없다. 켠 발행자가 프로세스에 하나라도 있으면 콜백마다 확인을 한 번 더 한다.
+
+flux가 실행하지 않는 콜백(다른 rclcpp executor의 콜백, 사용자 스레드의 반복)은 `flux::CallbackScope`로 범위를 연다. 범위가 끝날 때 붙잡아 둔 프레임을 발행하고, 예외로 끝나면 버린다.
+
+```cpp
+void tick()
+{
+  const flux::CallbackScope scope;
+  (void)pub->publish(data.data(), data.size());
+}
+```
 
 ## executor 없이 읽기
 
@@ -301,6 +327,7 @@ ex.spin();
 | `remove_node(node)` | 노드의 그룹 스레드를 멈추고 join한 뒤 반환한다. 이후 노드를 소멸시켜도 된다. 그 그룹 스레드 안에서는 호출하지 않는다 |
 | `on_thread_start(group, fn)` | 그룹 스레드가 실행되기 전에 그 스레드에서 `fn`을 호출한다. 스레드 우선순위와 CPU를 정하는 위치다 |
 | `on_thread_start(fn)` | 모든 그룹의 스레드가 실행되기 전에 `fn(node, group)`을 호출한다. 그룹별 훅보다 먼저 실행된다. 하나만 설정 가능하다 |
+| `add(join, group, priority = 0)` | [`Join`](#join)의 입력을 모두 그룹에 넣는다 |
 | `add_sync_group(inputs...)` | 한 message_filters synchronizer의 입력들을 알린다. 입력들이 여러 그룹에 흩어져 있으면 `spin()`이 거절한다 |
 | `spin()` | 어느 스레드에서든 첫 오류가 발생하면 모든 스레드를 멈추고 그 오류를 다시 던진다 |
 | `cancel()` | 어느 스레드에서든, signal handler에서도 호출 가능하다 |
@@ -442,6 +469,30 @@ ex.spin();
 - 큐에 든 프레임은 슬롯을 점유하므로 `Subscriber`는 `max_borrow`를 `queue + 1` 이상으로 올리고, 슬롯이 `queue`개 이하인 발행자를 거절한다. 생성자에서 연결되는 경우 `flux::Error`를 던지고, executor 아래에서는 로그를 한 번 남긴 뒤 발행자 재시작 시까지 그 입력을 제외한다.
 - 어댑터에 `std_msgs/Header header`가 있어야 한다. header를 읽지 못하거나 stamp가 음수인 프레임은 넘기지 않고 `unreadable()`로 센다. `forwarded()`는 넘긴 수다.
 - 한 synchronizer의 입력은 한 스레드에서 실행되어야 하고, `flux::Executor`에서는 늘 충족된다. `PartitionedExecutor`에서는 입력을 같은 그룹에 넣고 `add_sync_group()`으로 알린다.
+
+## Join
+
+`flux::Join`은 콜백 없이 만든 구독 여러 개에 콜백 하나를 붙이고, 입력마다 프레임 하나를 `inputs`의 순서로 넘긴다. 입력은 둘 중 하나로 다룬다.
+
+| `JoinMode` | 넘기는 프레임 | 실행 조건 |
+| --- | --- | --- |
+| `Each`(기본) | 아직 콜백에 넘기지 않은 가장 오래된 프레임. 한 번만 넘긴다 | 그런 프레임이 있다 |
+| `Latest` | 지금까지 받은 가장 새 프레임. 새것이 올 때까지 실행마다 같은 것을 넘긴다 | 첫 프레임을 받았다 |
+
+```cpp
+flux::Join(std::vector<flux::JoinInput> inputs,
+           std::function<void(std::vector<flux::Frame> &)> callback);
+
+flux::Join join({&image, {&pose, flux::JoinMode::Latest}}, on_image_and_pose);
+```
+
+- 모든 입력이 실행 조건을 만족하면 콜백을 실행한다. `Latest` 입력도 첫 프레임을 받기 전에는 실행하지 않고, 기다림에 시간 제한은 없다.
+- stamp를 비교하지 않는다. `Each` 입력끼리는 도착한 순서로 하나씩 짝을 짓는다. stamp로 짝을 지으려면 [message_filters](#message_filters)를 쓴다. message_filters는 프레임을 큐에 받아 두고 stamp가 맞는 조합을 고른다.
+- `Each` 입력은 다른 입력을 기다리는 동안 프레임 하나를 받아 두고(슬롯 하나 점유), 그 뒤의 프레임은 링에서 기다린다. take는 그 구독의 QoS depth만큼 가장 새 프레임만 남기고, 더 오래된 것은 건너뛰어 `lost()`에 더한다. 그래서 빠른 입력(100 Hz 자세)과 느린 입력(30 Hz 영상)을 둘 다 `Each`로 두면, 빠른 입력의 밀린 프레임이 depth에 닿은 뒤로는 실행마다 depth 주기만큼 묵은 프레임이 짝지어지고 나머지는 `lost()`에 쌓인다. 빠른 입력은 `Latest`로 둔다.
+- `Latest` 입력은 슬롯 하나를 계속 점유하고, 새 프레임으로 바꾸는 순간에는 둘을 점유한다. 콜백에서 `Latest` 프레임을 move하면 그 입력은 다음 프레임을 기다린다.
+- 콜백에서 move한 프레임은 계속 슬롯을 점유한다. 나머지는 콜백이 반환하면 반납된다. 콜백이 예외를 던지면 그 프레임들은 사용한 것으로 보고, 다음 실행은 그다음 프레임으로 한다.
+- 입력이 둘보다 적거나, `Each` 입력이 없거나, 같은 구독이 두 번 있거나, 콜백이 있는 구독이면 생성자가 `flux::Error`(`Status::InvalidArgument`)를 던진다.
+- 입력들은 한 스레드에서 처리되어야 한다. `flux::Executor::add(join, priority)`, `PartitionedExecutor::add(join, group, priority)`, `join.add_to_callback_group(node, group, priority)` 중 하나로 한 번에 넣고, 입력 구독을 따로 넣지 않는다. 입력 구독과 `Join`은 그것을 실행하는 executor보다 오래 살아야 한다.
 
 ## 오류
 

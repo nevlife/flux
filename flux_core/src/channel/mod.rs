@@ -337,6 +337,8 @@ pub struct Channel {
     /// Declared at construction and kept across attaches, with the fence statistics.
     stream: Stream,
     fence: Arc<FenceStats>,
+    /// Publisher only: a commit inside an executor callback waits for its end (`hold`).
+    after_callback: bool,
     _not_sync: PhantomData<Cell<()>>,
 }
 
@@ -643,10 +645,31 @@ impl Channel {
             order: ClaimOrder::default(),
             stream: Stream::default(),
             fence: Arc::new(FenceStats::default()),
+            after_callback: false,
             _not_sync: PhantomData,
         };
         ch.position_cursor();
         ch
+    }
+
+    /// A publish or commit made inside a callback a flux executor runs is held until that callback
+    /// returns, then published in the order made; dropped unpublished if the callback fails. A held
+    /// frame keeps its slot as a loan does. Elsewhere a commit is published at once.
+    pub fn set_commit_after_callback(&mut self, on: bool) {
+        if on {
+            hold::want();
+        }
+        self.after_callback = on;
+    }
+
+    /// Publishes the claimed slot `s`, or holds it for the callback's end.
+    fn commit_claimed(&mut self, s: u32, meta: &FrameMeta) {
+        if self.after_callback && hold::hold(&self.sh, s, meta) {
+            self.order.loaned.push(s);
+            return;
+        }
+        self.sh.finish_commit(s, meta);
+        self.order.queue.push_back(s);
     }
 
     fn can_publish(&self) -> bool {
@@ -690,8 +713,7 @@ impl Channel {
         }
         // SAFETY: the claim makes this the only access to the slot, and nbytes <= slot_size.
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.sh.seg.payload(s), data.len()) };
-        self.sh.finish_commit(s, &meta);
-        self.order.queue.push_back(s);
+        self.commit_claimed(s, &meta);
         Published::Ok
     }
 
@@ -711,8 +733,7 @@ impl Channel {
         };
         match fenced {
             Fenced::Done => {
-                self.sh.finish_commit(s, meta);
-                self.order.queue.push_back(s);
+                self.commit_claimed(s, meta);
                 return Published::Ok;
             }
             Fenced::Failed => std::mem::forget(Arc::clone(&self.sh)),
@@ -768,6 +789,7 @@ impl Channel {
             slot,
             meta: meta_from(dt, shape),
             done: false,
+            after_callback: self.after_callback,
         })
     }
 
@@ -775,6 +797,26 @@ impl Channel {
     /// instead while that frame is within a subscriber's depth, or when none is free. `loan` is
     /// for the trace event.
     fn claim(&mut self, loan: i32) -> Option<u32> {
+        let mut slot = self.claim_free(loan);
+        // A callback's own held frames gave none: its oldest goes, as one run keeps its newest
+        // output. Once: a slot with GPU work queued comes back only later.
+        if slot.is_none() && self.after_callback && hold::drop_oldest(&self.sh) {
+            self.sh.dropped.fetch_add(1, Ordering::Relaxed);
+            slot = self.claim_free(loan);
+        }
+        if slot.is_none() {
+            self.sh.dropped.fetch_add(1, Ordering::Relaxed);
+            event!(flux_trace_claim(
+                self.trace_handle(),
+                trace::NONE,
+                trace::CLAIM_BACKPRESSURE,
+                loan
+            ));
+        }
+        slot
+    }
+
+    fn claim_free(&mut self, loan: i32) -> Option<u32> {
         self.sh.reap_late();
         self.order.settle(&self.sh.seg);
         // A fixed-slot channel asks `filler` once per claim, here or below.
@@ -801,13 +843,6 @@ impl Channel {
         if !asked && let Some(slot) = self.add_slot(loan) {
             return Some(slot);
         }
-        self.sh.dropped.fetch_add(1, Ordering::Relaxed);
-        event!(flux_trace_claim(
-            self.trace_handle(),
-            trace::NONE,
-            trace::CLAIM_BACKPRESSURE,
-            loan
-        ));
         None
     }
 
@@ -1463,6 +1498,7 @@ fn attach_subscriber(
 
 mod filler;
 pub(crate) use filler::arena_ahead;
+pub mod hold;
 #[cfg(test)]
 pub(crate) use filler::{loan_soon, soon};
 #[cfg(test)]

@@ -19,6 +19,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace
 {
@@ -319,6 +320,28 @@ TEST_F(Partitioned, ASubscriptionInAGroupIsServedOnThatGroupsThread)
     return cb_thread.load() != std::thread::id{};
   }));
   EXPECT_EQ(hook_thread.load(), cb_thread.load());
+  EXPECT_EQ(spin.stop(), "");
+}
+
+TEST_F(Partitioned, AJoinAddedToAGroupRunsOnItsThread)
+{
+  auto pa = pub("join_a");
+  auto pb = pub("join_b");
+  flux::Subscription a(*node_, topic("join_a"), 4, nullptr, {});
+  flux::Subscription b(*node_, topic("join_b"), 4, nullptr, {});
+  std::atomic<int> runs{0};
+  flux::Join join({&a, &b}, [&](std::vector<flux::Frame> & frames) {
+    if (frames.size() == 2 && frames[0] && frames[1]) {
+      ++runs;
+    }
+  });
+  flux::PartitionedExecutor ex;
+  ex.add_node(node_);
+  ex.add(join, a_);
+  Spinning spin(ex);
+  ASSERT_EQ(pa.publish("a", 1), flux::Published::Ok);
+  ASSERT_EQ(pb.publish("b", 1), flux::Published::Ok);
+  EXPECT_TRUE(eventually([&] { return runs == 1; }));
   EXPECT_EQ(spin.stop(), "");
 }
 

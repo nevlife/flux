@@ -31,6 +31,7 @@ namespace detail
 {
 class GroupMember;
 }
+class Join;
 
 // A frame moved out of the callback holds its slot until released, on any thread (QoS max_borrow
 // at once). One thread at a time: a second thread's call throws std::logic_error. A topic takes as
@@ -117,6 +118,7 @@ private:
 
   template <class Adapter>
   friend class message_filters::Subscriber;
+  friend class Join;
 
   void report_refusal();
 

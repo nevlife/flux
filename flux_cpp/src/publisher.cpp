@@ -122,6 +122,9 @@ Publisher::Publisher(
     options.stream.declared() ? options.stream : gpu::stream_for(options.device))),
   announced_(detail::announce(node, signpost_, topic_, true))
 {
+  if (options.commit_after_callback) {
+    ch_.set_commit_after_callback(true);
+  }
   detail::trace_endpoint(this, node, topic_, signpost_, fingerprint, true);
 }
 

@@ -139,6 +139,8 @@ pub struct ChannelShared {
     pub(super) copies: PiMutex<Vec<SlotCopy>>,
     /// The stream a CPU subscriber's copies run on, made by the first.
     pub(super) copy_stream: OnceLock<Option<Stream>>,
+    /// Publisher only: commits held for a callback's end (`hold`), which keep a resize waiting.
+    pub(super) held: AtomicU32,
 }
 
 /// One slot's copy of a frame's blocks. Rewritten only for another frame in the slot, which
@@ -278,6 +280,7 @@ impl ChannelShared {
             gpu_import: OnceLock::new(),
             copies: PiMutex::new(Vec::new()),
             copy_stream: OnceLock::new(),
+            held: AtomicU32::new(0),
         }
     }
 

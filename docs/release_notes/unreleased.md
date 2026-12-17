@@ -51,6 +51,8 @@
 * 발행자가 가변 길이 필드를 둘 곳을 고른다(C++ `PublisherOptions::alloc`, Python `alloc="arena"|"slot"`, C `flux_publisher_config`와 `flux_channel_create_config`). 기본은 지금처럼 arena다. `Slot`은 모든 필드를 슬롯 안에 두고, 슬롯에 들어가지 않는 프레임은 거절한다. `Slot` 발행자는 크기와 개수를 주지 않으면 4 MiB 슬롯 12개로 시작하고, `max_slot_size`(기본 16 MiB)와 `max_slot_count`(기본 16)를 넘는 설정은 생성에서 거절한다
 * `Alloc::Slot` 발행자와 GPU 메모리 채널이 첫 구독자가 붙을 때 슬롯을 잡도록 고른다(C++·`flux_wrapper` `PublisherOptions::alloc_on_subscriber`, Python `alloc_on_subscriber=True`, C `flux_publisher_config::alloc_on_subscriber`). 구독자 없는 토픽에 메모리를 쓰지 않고, 그 전의 publish는 실패한다
 * `flux_wrapper`의 발행자가 `alloc`을 받는다(C++ `PublisherOptions::alloc`, Python `alloc="slot"`). `flux_wrapper::create_publisher`, `flux_wrapper::create_subscription`을 더했다
+* 콜백이 끝난 뒤 발행: C++ `PublisherOptions::commit_after_callback`, Python `Publisher(commit_after_callback=True)`를 켜면 flux executor가 실행하는 콜백 안의 발행을 그 콜백이 반환할 때 만든 순서대로 발행하고, 콜백이 예외를 던지면 발행하지 않는다. 슬롯이 모자라면 그 콜백이 붙잡은 가장 오래된 프레임을 버린다. flux가 실행하지 않는 콜백은 C++ `flux::CallbackScope`, Python `flux.callback_scope`로 범위를 연다([cpp.md](../cpp.md#콜백이-끝난-뒤-발행))
+* `Join`: 콜백 없이 만든 구독 여러 개에 콜백 하나를 붙여, 모든 입력에 프레임이 있을 때 입력마다 하나씩 넘긴다. `Latest` 입력은 소비하지 않고 가장 새 프레임을 넘긴다. stamp는 비교하지 않는다([cpp.md](../cpp.md#join), [python.md](../python.md#join))
 
 ### 버그 수정
 
@@ -126,6 +128,7 @@
 * 소비자 스트림을 frame의 스트림 뒤에 세우기: C `flux_frame_before`, C++ `Frame::before`
 * `flux_wrapper::message_filters::Subscriber`와 `Stamped`(C++), `flux_wrapper.message_filters`(Python): flux 경로와 ROS 경로에서 같은 코드로 `message_filters`의 synchronizer에 토픽을 넣는다. Python `flux_wrapper.Subscription(max_borrow=...)`
 * Python 생성 `View.copy__()`. C++ `Schemas::Type::inline_arena`가 Frame 대신 프레임 바이트와 arena를 받는 형태
+* 콜백이 끝난 뒤 발행: C++ `PublisherOptions::commit_after_callback`, Python `Publisher(commit_after_callback=...)`, C `flux_channel_set_commit_after_callback`. C++ `flux::CallbackScope`, Python `flux.callback_scope`. Join: C++ `flux::Join`, `flux::JoinInput`, `flux::JoinMode`, `flux::Executor::add(Join &)`, `flux::PartitionedExecutor::add(Join &, group)`, Python `flux.Join(..., latest=...)`
 
 ### 호환이 깨지는 변경
 
