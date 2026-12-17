@@ -799,7 +799,7 @@ impl Channel {
     fn claim(&mut self, loan: i32) -> Option<u32> {
         let mut slot = self.claim_free(loan);
         // A callback's own held frames gave none: its oldest goes, as one run keeps its newest
-        // output. Once: a slot with GPU work queued comes back only later.
+        // output.
         if slot.is_none() && self.after_callback && hold::drop_oldest(&self.sh) {
             self.sh.dropped.fetch_add(1, Ordering::Relaxed);
             slot = self.claim_free(loan);

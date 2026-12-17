@@ -75,13 +75,19 @@ pub fn frame(seq: u64, nonce: u64, dt: DType, shape: &[u64]) -> Vec<u8> {
 
 /// The frame's nonce, if the view holds whole the frame its ticket and header name.
 pub fn check(v: &Frame) -> Result<u64, String> {
+    check_seq(v, v.ticket())
+}
+
+/// As `check`, for a frame written as number `seq`, which a commit held back by a callback may
+/// publish under another ticket.
+pub fn check_seq(v: &Frame, seq: u64) -> Result<u64, String> {
     let (d, m) = (v.data(), v.meta());
     if d.len() < HEAD {
         return Err(format!("ticket {}: {} bytes", v.ticket(), d.len()));
     }
     let w = |i: usize| u64::from_le_bytes(d[i * 8..i * 8 + 8].try_into().unwrap());
     let got: Vec<u64> = (0..6).map(w).collect();
-    let want = words(v.ticket(), w(1), m.nbytes, m.dtype, m.shape());
+    let want = words(seq, w(1), m.nbytes, m.dtype, m.shape());
     if got != want || d.len() as u64 != m.nbytes || w(6) != seal(d) {
         return Err(format!(
             "ticket {}: frame says {got:?}, view {want:?}",

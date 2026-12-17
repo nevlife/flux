@@ -71,6 +71,7 @@ PYTHON=~/venvs/flux-docs/bin/python src/flux/scripts/build_docs.sh
 | --- | --- |
 | `channel_init` | 채널 생성과 재연결 |
 | `claim`, `loan`, `loan_end`, `commit` | 발행 쪽의 슬롯 획득과 발행 |
+| `commit_held`, `held_drop` | `commit_after_callback` 발행자의 commit을 콜백이 끝날 때까지 붙잡은 시점과, 붙잡은 프레임을 버린 시점. 버리지 않은 프레임은 콜백이 끝날 때 `commit`이 나온다 |
 | `take`, `release`, `refused` | 구독 쪽의 수신, 반납, 거절 |
 | `wait`, `wake`, `callback_start`, `callback_end` | executor |
 | `endpoint_init` | C++와 Python의 `Publisher`, `Subscription` 생성 |

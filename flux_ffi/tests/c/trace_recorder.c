@@ -68,6 +68,16 @@ void flux_trace_commit(
     woke, stamp);
 }
 
+void flux_trace_commit_held(const void * channel, uint32_t slot)
+{
+  LOG("commit_held %" PRIu64 " %u", P(channel), slot);
+}
+
+void flux_trace_held_drop(const void * channel, uint32_t slot, int32_t reason)
+{
+  LOG("held_drop %" PRIu64 " %u %d", P(channel), slot, reason);
+}
+
 void flux_trace_take(
   const void * channel, uint64_t ticket, uint32_t slot, uint64_t lost, int64_t stamp)
 {

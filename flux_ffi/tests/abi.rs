@@ -199,12 +199,14 @@ fn every_exported_symbol_is_declared() {
     );
 }
 
-const TRACE_EVENTS: [&str; 18] = [
+const TRACE_EVENTS: [&str; 20] = [
     "channel_init",
     "claim",
     "loan",
     "loan_end",
     "commit",
+    "commit_held",
+    "held_drop",
     "take",
     "release",
     "refused",
@@ -289,6 +291,8 @@ fn trace_constants_match_the_core() {
         ("REFUSED_GPU_WEDGED", t::REFUSED_GPU_WEDGED),
         ("RECORD_WRITE_FAILED", t::RECORD_WRITE_FAILED),
         ("RECORD_OVERRUN", t::RECORD_OVERRUN),
+        ("HELD_DROP_NO_SLOT", t::HELD_DROP_NO_SLOT),
+        ("HELD_DROP_CALLBACK_FAILED", t::HELD_DROP_CALLBACK_FAILED),
         ("ROLE_PUBLISHER", t::ROLE_PUBLISHER),
         ("ROLE_SUBSCRIPTION", t::ROLE_SUBSCRIPTION),
         ("LANG_CPP", t::LANG_CPP),

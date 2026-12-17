@@ -40,6 +40,10 @@ pub const REFUSED_GPU_WEDGED: i32 = 5;
 pub const RECORD_WRITE_FAILED: i32 = 1;
 pub const RECORD_OVERRUN: i32 = 2;
 
+/// A later commit of the callback needed the slot.
+pub const HELD_DROP_NO_SLOT: i32 = 0;
+pub const HELD_DROP_CALLBACK_FAILED: i32 = 1;
+
 pub const ROLE_PUBLISHER: i32 = 0;
 pub const ROLE_SUBSCRIPTION: i32 = 1;
 pub const LANG_CPP: i32 = 0;
@@ -180,7 +184,7 @@ pub extern "C" fn flux_trace_loan(channel: *const c_void, slot: u32) {
     emit!("loan", channel, slot);
 }
 
-/// `result` is a `LOAN_*`. A committed loan's `commit` comes first.
+/// `result` is a `LOAN_*`. A committed loan's `commit` or `commit_held` comes first.
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn flux_trace_loan_end(channel: *const c_void, slot: u32, result: i32) {
@@ -199,6 +203,21 @@ pub extern "C" fn flux_trace_commit(
     stamp: i64,
 ) {
     emit!("commit", channel, ticket, slot, nbytes, woke, stamp);
+}
+
+/// The commit of `slot` waits for the callback it was made in (`commit_after_callback`): the
+/// slot's `commit` or `held_drop` follows, before the executor's `callback_end`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn flux_trace_commit_held(channel: *const c_void, slot: u32) {
+    emit!("commit_held", channel, slot);
+}
+
+/// A held commit is dropped unpublished. `reason` is a `HELD_DROP_*`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn flux_trace_held_drop(channel: *const c_void, slot: u32, reason: i32) {
+    emit!("held_drop", channel, slot, reason);
 }
 
 #[unsafe(no_mangle)]
@@ -349,6 +368,7 @@ mod tests {
     use crate::channel::{Channel, Published};
     use crate::error::Result;
     use crate::executor::{Executor, Source};
+    use crate::hold;
 
     struct Heap(Channel);
 
@@ -428,6 +448,53 @@ mod tests {
         let ev = drain();
         assert_eq!(ev.len(), 3);
         assert_eq!(ev[2].1[2], LOAN_TOO_LARGE.word());
+    }
+
+    #[test]
+    fn a_held_commit_ends_in_a_commit_or_a_drop() {
+        let mut ch = Channel::new(16, 2).unwrap();
+        ch.set_commit_after_callback(true);
+        drain();
+        assert!(hold::open());
+        assert_eq!(ch.publish(b"a"), Published::Ok);
+        assert_eq!(ch.loan().unwrap().commit_len(1), Published::Ok);
+        let ev = drain();
+        let names: Vec<_> = ev.iter().map(|(n, _)| *n).collect();
+        assert_eq!(
+            names,
+            [
+                "claim",
+                "commit_held",
+                "claim",
+                "loan",
+                "commit_held",
+                "loan_end"
+            ]
+        );
+        let (id, first, second) = (ev[0].1[0], ev[0].1[1], ev[2].1[1]);
+        assert_eq!(ev[1].1, [id, first]);
+        assert_eq!(ev[4].1, [id, second]);
+
+        assert_eq!(ch.publish(b"c"), Published::Ok);
+        let ev = drain();
+        assert_eq!(
+            ev[0],
+            ("held_drop", vec![id, first, HELD_DROP_NO_SLOT.word()])
+        );
+        assert_eq!((ev[1].0, ev[1].1[1]), ("claim", first));
+        hold::close(true);
+        let ev = drain();
+        let commits: Vec<_> = ev.iter().map(|(n, a)| (*n, a[2])).collect();
+        assert_eq!(commits, [("commit", second), ("commit", first)]);
+
+        assert!(hold::open());
+        assert_eq!(ch.publish(b"d"), Published::Ok);
+        drain();
+        hold::close(false);
+        let ev = drain();
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].0, "held_drop");
+        assert_eq!(ev[0].1[2], HELD_DROP_CALLBACK_FAILED.word());
     }
 
     #[test]

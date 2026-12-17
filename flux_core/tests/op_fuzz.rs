@@ -1,8 +1,9 @@
 //! Operation sequences over real processes, checked against a model (syzkaller style). A publisher
 //! and two subscriber processes run the ops a coordinator sends one at a time, so a sequential
-//! model of the ring predicts every reply: each publish's ticket or backpressure, the frame a take
-//! returns with its `lost` and refusals, and every subscriber number's borrows in shared memory.
-//! Frames carry their ticket, shape and hash, so a subscriber that reads a torn, rewritten or
+//! model of the ring predicts every reply: each publish's number or backpressure, the ticket and
+//! the number of the frame a take returns with its `lost` and refusals, and every subscriber
+//! number's borrows in shared memory. The publisher holds its commits while a callback scope is
+//! open (`begin` to `end` or `fail`). Frames carry their number, shape and hash, so a subscriber that reads a torn, rewritten or
 //! mislabelled frame (a reused slot that kept the last frame's length or shape) fails on its own.
 //!
 //! A failing sequence is shrunk and saved under `tests/op_fuzz/`, and
@@ -20,10 +21,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use common::{Rng, Worker, check, frame, leftovers, reply, shape_of, violation};
+use common::{Rng, Worker, check, check_seq, frame, leftovers, reply, shape_of, violation};
 use flux_core::{
     Channel, DEFAULT_MAX_SUBSCRIBERS, DType, Frame, Loan, MemoryPolicy, NO_SCHEMA, Published, QoS,
-    fuzz, signpost_name,
+    fuzz, hold, signpost_name,
 };
 
 const SLOT: u32 = 512;
@@ -48,6 +49,9 @@ enum Op {
     CommitBad(usize),
     Abort(usize),
     Restart,
+    Begin,
+    End,
+    Fail,
     Take(usize),
     Release(usize, usize),
     Kill(Who),
@@ -73,6 +77,9 @@ impl fmt::Display for Op {
             Op::CommitBad(k) => write!(f, "p commitbad {k}"),
             Op::Abort(k) => write!(f, "p abort {k}"),
             Op::Restart => write!(f, "p restart"),
+            Op::Begin => write!(f, "p begin"),
+            Op::End => write!(f, "p end"),
+            Op::Fail => write!(f, "p fail"),
             Op::Take(j) => write!(f, "s{j} take"),
             Op::Release(j, k) => write!(f, "s{j} release {k}"),
             Op::Kill(w) => write!(f, "{w} kill"),
@@ -100,6 +107,9 @@ fn parse_op(line: &str) -> Op {
         ("p", "commitbad") => Op::CommitBad(k(2)),
         ("p", "abort") => Op::Abort(k(2)),
         ("p", "restart") => Op::Restart,
+        ("p", "begin") => Op::Begin,
+        ("p", "end") => Op::End,
+        ("p", "fail") => Op::Fail,
         (_, "take") => Op::Take(t[0][1..].parse().unwrap()),
         (_, "release") => Op::Release(t[0][1..].parse().unwrap(), k(2)),
         (w, "kill") => Op::Kill(parse_who(w)),
@@ -157,11 +167,12 @@ struct Publisher {
     next: u64,
     restarts: u64,
     loans: Vec<(Loan, u32)>,
+    in_callback: bool,
 }
 
 impl Publisher {
     fn new(signpost: &str, slots: u32, restarts: u64) -> Publisher {
-        let ch = Channel::create(
+        let mut ch = Channel::create(
             signpost,
             SLOT,
             slots,
@@ -171,13 +182,23 @@ impl Publisher {
             MemoryPolicy::default(),
         )
         .unwrap_or_else(|e| violation(&format!("create: {e}")));
+        ch.set_commit_after_callback(true);
         Publisher {
             ch,
             nonce: u64::from(std::process::id()) << 20 | restarts,
             next: 1,
             restarts,
             loans: Vec::new(),
+            in_callback: false,
         }
+    }
+
+    fn end_callback(&mut self, completed: bool) -> String {
+        if !std::mem::take(&mut self.in_callback) {
+            return "none open".into();
+        }
+        hold::close(completed);
+        "ended".into()
     }
 
     fn outcome(&mut self, r: Published) -> String {
@@ -245,6 +266,15 @@ impl Publisher {
                 Some(_) => "aborted".into(),
                 None => "empty".into(),
             },
+            "begin" if self.in_callback => "open already".into(),
+            "begin" => {
+                self.in_callback = true;
+                if !hold::open() {
+                    violation("no scope opened");
+                }
+                "begun".into()
+            }
+            "end" | "fail" => self.end_callback(cmd == "end"),
             _ => violation(&format!("unknown command {cmd}")),
         }
     }
@@ -260,7 +290,12 @@ fn publisher_role(signpost: &str, slots: u32) {
         let arg = t.next().map_or(0, |a| a.parse().unwrap());
         if cmd == "restart" {
             let restarts = p.restarts + 1;
+            let in_callback = p.in_callback;
             drop(p);
+            // What it held goes out on the segment it left, which the next publisher needs free.
+            if in_callback {
+                hold::close(true);
+            }
             p = Publisher::new(signpost, slots, restarts);
             reply(&format!("ready {}", p.nonce));
             continue;
@@ -279,7 +314,7 @@ fn subscriber_role(signpost: &str, q: &[u32]) {
         .max_borrow(q[1]);
     ch.set_qos(qos.unwrap()).unwrap();
     reply("ready");
-    let mut held: Vec<Frame> = Vec::new();
+    let mut held: Vec<(Frame, u64)> = Vec::new();
     let mut nonces = BTreeMap::new();
     for line in std::io::stdin().lock().lines() {
         let line = line.unwrap();
@@ -292,12 +327,13 @@ fn subscriber_role(signpost: &str, q: &[u32]) {
             let (lost, max) = (ch.lost(), refused.max_borrow);
             match got {
                 Some(v) => {
-                    let nonce = check(&v).unwrap_or_else(|e| violation(&e));
+                    let seq = u64::from_le_bytes(v.data()[..8].try_into().unwrap());
+                    let nonce = check_seq(&v, seq).unwrap_or_else(|e| violation(&e));
                     if *nonces.entry(ch.attach_generation()).or_insert(nonce) != nonce {
                         violation("two publishers' frames in one attach");
                     }
-                    let r = format!("frame {} {nonce} {lost} {max}", v.ticket());
-                    held.push(v);
+                    let r = format!("frame {} {seq} {nonce} {lost} {max}", v.ticket());
+                    held.push((v, seq));
                     r
                 }
                 None => format!("none {lost} {max}"),
@@ -307,8 +343,8 @@ fn subscriber_role(signpost: &str, q: &[u32]) {
             if held.is_empty() {
                 "empty".into()
             } else {
-                let v = held.remove(k % held.len());
-                if let Err(e) = check(&v) {
+                let (v, seq) = held.remove(k % held.len());
+                if let Err(e) = check_seq(&v, seq) {
                     violation(&format!("rewritten while held: {e}"));
                 }
                 format!("released {}", v.ticket())
@@ -351,7 +387,10 @@ enum Slot {
 struct Seg {
     slots: Vec<Slot>,
     latest: u64,
-    next: u64,
+    /// Commits accepted, held ones too.
+    sent: u64,
+    /// The number of each frame published, by its ticket less one.
+    numbers: Vec<u64>,
     /// Borrows per subscriber number and slot.
     counts: Vec<Vec<u32>>,
     nonce: u64,
@@ -381,6 +420,9 @@ struct Model {
     segs: Vec<Seg>,
     subs: Vec<SubModel>,
     loans: Vec<usize>,
+    in_callback: bool,
+    /// Slot and number of each commit held, oldest first.
+    held: Vec<(usize, u64)>,
 }
 
 /// Counted over every run, to show what the fuzzer reached.
@@ -394,6 +436,11 @@ struct Stats {
     reattaches: u64,
     kills: u64,
     stops: u64,
+    held: u64,
+    held_published: u64,
+    held_for_room: u64,
+    held_failed: u64,
+    kills_holding: u64,
     /// Releases by how many frames were committed after the view's: at the slot count or more,
     /// the slot would have been rewritten had the borrow not held it.
     lag: BTreeMap<u64, u64>,
@@ -410,11 +457,14 @@ impl Model {
         self.segs.push(Seg {
             slots: vec![Slot::Empty; slots as usize],
             latest: 0,
-            next: 1,
+            sent: 0,
+            numbers: Vec::new(),
             counts: Vec::new(),
             nonce,
         });
         self.loans.clear();
+        self.held.clear();
+        self.in_callback = false;
     }
 
     /// The lowest number no live subscriber of the current segment holds, cleared of what a dead
@@ -458,7 +508,20 @@ impl Model {
         s.cursor = self.segs[seg].latest.saturating_sub(u64::from(q.replay));
     }
 
+    /// `Channel::claim`: with no slot free, the oldest commit held gives its slot up, once.
     fn claim(&mut self, stats: &mut Stats) -> Option<usize> {
+        let mut slot = self.claim_free(stats);
+        if slot.is_none() && !self.held.is_empty() {
+            let (s, _) = self.held.remove(0);
+            self.segs.last_mut().unwrap().slots[s] = Slot::Empty;
+            stats.held_for_room += 1;
+            slot = self.claim_free(stats);
+        }
+        stats.backpressure += u64::from(slot.is_none());
+        slot
+    }
+
+    fn claim_free(&mut self, stats: &mut Stats) -> Option<usize> {
         let cur = self.cur();
         let live: Vec<usize> = self
             .subs
@@ -489,17 +552,43 @@ impl Model {
             }
             stats.reclaims += 1;
         }
-        stats.backpressure += 1;
         None
     }
 
-    fn commit(&mut self, s: usize) -> String {
+    fn commit(&mut self, s: usize, stats: &mut Stats) -> String {
         let seg = self.segs.last_mut().unwrap();
-        let t = seg.next;
-        seg.next += 1;
-        seg.slots[s] = Slot::Frame(t);
-        seg.latest = t;
-        format!("ok {t}")
+        seg.sent += 1;
+        let number = seg.sent;
+        if self.in_callback {
+            self.held.push((s, number));
+            stats.held += 1;
+        } else {
+            self.publish(s, number);
+        }
+        format!("ok {number}")
+    }
+
+    fn publish(&mut self, s: usize, number: u64) {
+        let seg = self.segs.last_mut().unwrap();
+        seg.numbers.push(number);
+        seg.latest = seg.numbers.len() as u64;
+        seg.slots[s] = Slot::Frame(seg.latest);
+    }
+
+    fn end_callback(&mut self, completed: bool, stats: &mut Stats) -> String {
+        if !std::mem::take(&mut self.in_callback) {
+            return "none open".into();
+        }
+        for (s, number) in std::mem::take(&mut self.held) {
+            if completed {
+                self.publish(s, number);
+                stats.held_published += 1;
+            } else {
+                self.segs.last_mut().unwrap().slots[s] = Slot::Empty;
+                stats.held_failed += 1;
+            }
+        }
+        "ended".into()
     }
 
     fn take_loan(&mut self, k: usize) -> Option<usize> {
@@ -511,7 +600,7 @@ impl Model {
         let cur = self.cur();
         match op {
             Op::Publish(_) => match self.claim(stats) {
-                Some(s) => self.commit(s),
+                Some(s) => self.commit(s, stats),
                 None => "backpressure".into(),
             },
             Op::Loan(_) => match self.claim(stats) {
@@ -523,7 +612,7 @@ impl Model {
             },
             Op::Commit(k) => self
                 .take_loan(k)
-                .map_or_else(|| "empty".into(), |s| self.commit(s)),
+                .map_or_else(|| "empty".into(), |s| self.commit(s, stats)),
             Op::CommitBad(k) | Op::Abort(k) => match self.take_loan(k) {
                 Some(s) => {
                     self.segs[cur].slots[s] = Slot::Empty;
@@ -535,6 +624,12 @@ impl Model {
                 }
                 None => "empty".into(),
             },
+            Op::Begin if self.in_callback => "open already".into(),
+            Op::Begin => {
+                self.in_callback = true;
+                "begun".into()
+            }
+            Op::End | Op::Fail => self.end_callback(op == Op::End, stats),
             Op::Take(j) => self.take(j, stats),
             Op::Release(j, k) => {
                 let held = &mut self.subs[j].held;
@@ -595,7 +690,8 @@ impl Model {
             ticket: t,
         });
         stats.frames += 1;
-        format!("frame {t} {} {} {}", seg.nonce, s.lost, s.refused)
+        let number = seg.numbers[usize::try_from(t).unwrap() - 1];
+        format!("frame {t} {number} {} {} {}", seg.nonce, s.lost, s.refused)
     }
 
     /// Borrows per number on the current segment, without trailing zeros.
@@ -679,6 +775,7 @@ impl Run<'_> {
                     self.model.subs[j].alive = false;
                     return Ok(());
                 }
+                stats.kills_holding += u64::from(!self.model.held.is_empty());
                 return self.spawn(w);
             }
             Op::Stop(w) | Op::Cont(w) => {
@@ -798,7 +895,7 @@ fn generate(seed: u64) -> (Config, Vec<Op>) {
         .map(|_| {
             let who = [Who::Pub, Who::Sub(0), Who::Sub(1)][rng.index(3)];
             let j = rng.index(2);
-            match rng.below(100) {
+            match rng.below(112) {
                 0..24 => Op::Publish(rng.below(1024)),
                 24..30 => Op::Loan(rng.below(1024)),
                 30..36 => Op::Commit(rng.index(3)),
@@ -809,7 +906,10 @@ fn generate(seed: u64) -> (Config, Vec<Op>) {
                 69..88 => Op::Release(j, rng.index(4)),
                 88..92 => Op::Kill(who),
                 92..96 => Op::Stop(who),
-                _ => Op::Cont(who),
+                96..100 => Op::Cont(who),
+                100..106 => Op::Begin,
+                106..110 => Op::End,
+                _ => Op::Fail,
             }
         })
         .collect();

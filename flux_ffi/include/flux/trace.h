@@ -38,6 +38,9 @@
 #define FLUX_TRACE_RECORD_WRITE_FAILED 1
 #define FLUX_TRACE_RECORD_OVERRUN 2
 
+#define FLUX_TRACE_HELD_DROP_NO_SLOT 0
+#define FLUX_TRACE_HELD_DROP_CALLBACK_FAILED 1
+
 #define FLUX_TRACE_NONE UINT32_MAX
 
 #define FLUX_TRACE_ROLE_PUBLISHER 0
@@ -58,6 +61,8 @@ void flux_trace_loan_end(const void * channel, uint32_t slot, int32_t result);
 void flux_trace_commit(
   const void * channel, uint64_t ticket, uint32_t slot, uint64_t nbytes, int32_t woke,
   int64_t stamp);
+void flux_trace_commit_held(const void * channel, uint32_t slot);
+void flux_trace_held_drop(const void * channel, uint32_t slot, int32_t reason);
 void flux_trace_take(
   const void * channel, uint64_t ticket, uint32_t slot, uint64_t lost, int64_t stamp);
 void flux_trace_release(const void * channel, uint64_t ticket, int32_t held);

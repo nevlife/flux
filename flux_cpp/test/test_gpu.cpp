@@ -1,6 +1,9 @@
 // On the host GPU, skipped where there is none. The device writes and reads with the driver's
 // memset and copy, so no kernel has to be compiled.
+#include "flux/callback_scope.hpp"
 #include "flux/channel.hpp"
+#include "flux/executor.hpp"
+#include "flux/join.hpp"
 #include "flux/publisher.hpp"
 #include "flux/subscription.hpp"
 #include "flux_test/flux/blob.hpp"
@@ -19,6 +22,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -887,6 +891,213 @@ TEST_F(Gpu, ADeferredReleaseReturnsTheSlotOnceTheDeviceIsDone)
   EXPECT_TRUE(all(read_back(next.device_ptr(), 64), 0x32));
   EXPECT_EQ(sub.fence_wait().release_waits, 0U);
   EXPECT_EQ(sub.fence_failed(), 0U);
+}
+
+// commit_after_callback over GPU memory: four slots, each frame with a block of the GPU arena or,
+// without `arena`, in a slot that is device memory itself.
+class HeldOnGpu
+{
+public:
+  static constexpr std::size_t kBytes = 1 << 16;
+
+  HeldOnGpu(const std::string & name, bool arena)
+  : arena_(arena),
+    pub_(flux::detail::Channel::create(
+      name, kBytes, 4, type(arena), {}, FLUX_DEFAULT_MAX_SUBSCRIBERS, stream_)),
+    watch_(name),
+    sub_(flux::detail::Channel::open(watch_, type(arena), depth(), {}, flux::gpu::Stream::create()))
+  {
+    pub_.set_commit_after_callback(true);
+  }
+
+  auto publish(unsigned char fill) -> flux::Published
+  {
+    flux::Loan w = pub_.loan();
+    if (!w) {
+      return flux::Published::Backpressure;
+    }
+    if (arena_) {
+      Blob::Builder b(w);
+      const auto d = b.alloc_device__data(kBytes);
+      EXPECT_EQ(d.size(), kBytes);
+      EXPECT_EQ(driver()->memset(addr(d.data()), fill, kBytes, w.stream()), 0);
+      return b.commit__();
+    }
+    EXPECT_EQ(driver()->memset(addr(w.device_ptr()), fill, kBytes, w.stream()), 0);
+    return w.commit(kBytes);
+  }
+
+  // The fill of every frame there is to take, 0 for one whose bytes differ.
+  auto taken() -> std::vector<int>
+  {
+    std::vector<int> out;
+    while (const flux::Frame v = sub_.take()) {
+      const void * p = arena_ ? Blob::View(v).data__device().data() : v.device_ptr();
+      const std::vector<unsigned char> got = read_back(p, kBytes);
+      out.push_back(all(got, got[0]) ? got[0] : 0);
+    }
+    return out;
+  }
+
+  auto channel() -> flux::detail::Channel & { return pub_; }
+  auto stream() -> const flux::gpu::Stream & { return stream_; }
+
+private:
+  using Blob = flux_test::flux_msg::Blob;
+
+  static auto type(bool arena) -> std::uint64_t
+  {
+    return arena ? Blob::kFingerprint : flux::kNoSchema;
+  }
+  static auto depth() -> flux::QoS
+  {
+    flux::QoS q(4);
+    q.transient_local(4);
+    return q;
+  }
+
+  bool arena_;
+  flux::gpu::Stream stream_ = flux::gpu::Stream::create();
+  flux::detail::Channel pub_;
+  flux::detail::Watch watch_;
+  flux::detail::Channel sub_;
+};
+
+TEST_F(Gpu, FramesHeldInACallbackReachADeviceSubscriberOnceItReturns)
+{
+  for (const bool arena : {false, true}) {
+    HeldOnGpu ch(unique_name(arena ? "held_arena" : "held_slot"), arena);
+    {
+      const flux::CallbackScope scope;
+      ASSERT_EQ(ch.publish(1), flux::Published::Ok);
+      ASSERT_EQ(ch.publish(2), flux::Published::Ok);
+      EXPECT_TRUE(ch.taken().empty());
+    }
+    EXPECT_EQ(ch.taken(), (std::vector<int>{1, 2})) << "arena " << arena;
+  }
+}
+
+// Every commit past the slots gets the slot of the oldest held frame at once: that frame's device
+// work ended before its commit returned.
+TEST_F(Gpu, ACallbackPastItsSlotsDropsItsOldestDeviceFrames)
+{
+  for (const bool arena : {false, true}) {
+    HeldOnGpu ch(unique_name(arena ? "past_arena" : "past_slot"), arena);
+    {
+      const flux::CallbackScope scope;
+      for (int i = 1; i <= 10; ++i) {
+        ASSERT_EQ(ch.publish(static_cast<unsigned char>(i)), flux::Published::Ok)
+          << "arena " << arena << " frame " << i;
+      }
+    }
+    EXPECT_EQ(ch.taken(), (std::vector<int>{7, 8, 9, 10})) << "arena " << arena;
+    EXPECT_EQ(ch.channel().dropped(), 6U) << "arena " << arena;
+  }
+}
+
+// Work of the callback's own, queued on the stream after the commits, does not keep a dropped
+// frame's slot.
+TEST_F(Gpu, ADroppedDeviceFramesSlotDoesNotWaitForLaterWorkOnTheStream)
+{
+  HeldOnGpu ch(unique_name("busy"), true);
+  const flux::CallbackScope scope;
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_EQ(ch.publish(0x70), flux::Published::Ok);
+  }
+  const Gate gate(ch.stream());
+  const flux::Loan w = ch.channel().loan();
+  EXPECT_TRUE(w);
+  EXPECT_EQ(ch.channel().dropped(), 1U);
+}
+
+TEST_F(Gpu, AFailedCallbackGivesItsDeviceFramesSlotsBack)
+{
+  for (const bool arena : {false, true}) {
+    HeldOnGpu ch(unique_name(arena ? "failed_arena" : "failed_slot"), arena);
+    for (int round = 0; round < 10; ++round) {
+      try {
+        const flux::CallbackScope scope;
+        for (int i = 0; i < 4; ++i) {
+          ASSERT_EQ(ch.publish(0x70), flux::Published::Ok) << "arena " << arena << " " << round;
+        }
+        throw std::runtime_error("callback");
+      } catch (const std::runtime_error &) {
+      }
+      EXPECT_TRUE(ch.taken().empty());
+    }
+    EXPECT_EQ(ch.channel().dropped(), 0U) << "arena " << arena;
+    ASSERT_EQ(ch.publish(3), flux::Published::Ok);
+    EXPECT_EQ(ch.taken(), (std::vector<int>{3})) << "arena " << arena;
+  }
+}
+
+// publish() of host bytes into device slots goes the same way.
+TEST_F(Gpu, HostBytesPublishedToTheDeviceInACallbackAreHeld)
+{
+  HeldOnGpu ch(unique_name("held_bytes"), false);
+  const auto publish = [&](unsigned char b) {
+    const std::vector<unsigned char> bytes(HeldOnGpu::kBytes, b);
+    return ch.channel().publish(bytes.data(), bytes.size());
+  };
+  try {
+    const flux::CallbackScope scope;
+    ASSERT_EQ(publish(0x70), flux::Published::Ok);
+    throw std::runtime_error("callback");
+  } catch (const std::runtime_error &) {
+  }
+  {
+    const flux::CallbackScope scope;
+    for (unsigned char i = 1; i <= 6; ++i) {
+      ASSERT_EQ(publish(i), flux::Published::Ok) << int{i};
+    }
+    EXPECT_TRUE(ch.taken().empty());
+  }
+  EXPECT_EQ(ch.taken(), (std::vector<int>{3, 4, 5, 6}));
+}
+
+// The latest input's device frame stays readable through the runs, and the publisher goes on
+// meanwhile.
+TEST_F(Gpu, AJoinKeepsItsLatestDeviceFrameThroughTheRuns)
+{
+  if (!rclcpp::ok()) {
+    rclcpp::init(0, nullptr);
+  }
+  auto node = std::make_shared<rclcpp::Node>("flux_gpu_join");
+  const std::string topic = "/gpu" + std::to_string(getpid()) + "_join";
+  flux::Publisher image(*node, topic + "_image", cuda_slots());
+  flux::Publisher map(*node, topic + "_map", cuda_slots());
+  flux::QoS q(4);
+  q.transient_local(4);
+  flux::Subscription images(*node, topic + "_image", q, {}, cuda_subscription());
+  flux::Subscription maps(*node, topic + "_map", q, {}, cuda_subscription());
+  const auto publish = [](flux::Publisher & pub, unsigned char fill) {
+    flux::Loan w = pub.loan();
+    ASSERT_TRUE(w);
+    ASSERT_EQ(driver()->memset(addr(w.device_ptr()), fill, 64, w.stream()), 0);
+    ASSERT_EQ(w.commit(64), flux::Published::Ok);
+  };
+  flux::Executor ex;
+  std::vector<std::array<int, 2>> runs;
+  flux::Join join({&images}, {&maps}, [&](std::vector<flux::Frame> & f) {
+    runs.push_back({read_back(f[0].device_ptr(), 64)[0], read_back(f[1].device_ptr(), 64)[63]});
+    if (runs.size() == 6) {
+      ex.cancel();
+      return;
+    }
+    if (runs.size() == 3) {
+      publish(map, 0x52);
+    }
+    publish(image, static_cast<unsigned char>(runs.size() + 1));
+  });
+  ex.add(join);
+  publish(map, 0x50);
+  publish(map, 0x51);
+  publish(image, 1);
+  ex.spin();
+  EXPECT_EQ(
+    runs, (std::vector<std::array<int, 2>>{
+            {1, 0x51}, {2, 0x51}, {3, 0x51}, {4, 0x52}, {5, 0x52}, {6, 0x52}}));
+  EXPECT_EQ(images.fence_failed() + maps.fence_failed(), 0U);
 }
 
 }  // namespace

@@ -149,6 +149,65 @@ def test_a_callback_is_a_frames_scope(node):
     assert seen[0] == 9 and not seen[1].valid
 
 
+def test_frames_held_in_a_scope_reach_the_device_once_it_ends(node):
+    pub = flux.Publisher(node, topic("held"), device="cuda", commit_after_callback=True, **SMALL)
+    sub = flux.Subscription(node, topic("held"), qos=flux.QoS(depth=4), device="cuda")
+
+    def publish(value):
+        loan = pub.loan((256,), "float32")
+        write_on_device(loan, value)
+        assert loan.commit() == flux.Published.OK
+
+    with pytest.raises(KeyError), flux.callback_scope():
+        publish(9)
+        raise KeyError("callback")
+    with flux.callback_scope():
+        for value in range(1, 7):
+            publish(value)
+        assert sub.take() is None
+    got = []
+    while (frame := sub.take()) is not None:
+        with frame, torch.cuda.stream(torch.cuda.ExternalStream(frame.stream)):
+            got.append(float(torch.from_dlpack(frame).max()))
+    assert got == [3, 4, 5, 6]
+
+
+def test_a_joins_latest_device_frame_is_valid_through_the_runs(node):
+    image = flux.Publisher(node, topic("join_i"), device="cuda", **SMALL)
+    pose = flux.Publisher(node, topic("join_p"), device="cuda", **SMALL)
+    images = flux.Subscription(node, topic("join_i"), qos=flux.QoS(depth=4), device="cuda")
+    poses = flux.Subscription(node, topic("join_p"), qos=flux.QoS(depth=4), device="cuda")
+    ex = flux.Executor()
+    runs, frames = [], []
+
+    def publish(pub, value):
+        loan = pub.loan((64,), "int32")
+        write_on_device(loan, value)
+        assert loan.commit() == flux.Published.OK
+
+    def read(frame):
+        with torch.cuda.stream(torch.cuda.ExternalStream(frame.stream)):
+            return int(torch.from_dlpack(frame).max())
+
+    def cb(i, p):
+        runs.append((read(i), read(p)))
+        frames.append((i, p))
+        if len(runs) == 6:
+            ex.cancel()
+            return
+        if len(runs) == 3:
+            publish(pose, 52)
+        publish(image, len(runs) + 1)
+
+    ex.add(flux.Join(images, cb, latest=poses))
+    publish(pose, 51)
+    publish(image, 1)
+    ex.spin()
+    assert runs == [(1, 51), (2, 51), (3, 51), (4, 52), (5, 52), (6, 52)]
+    assert not any(i.valid for i, _ in frames)
+    assert frames[-1][1].valid and frames[-1][1] is frames[3][1]
+
+
 def test_a_tensor_keeps_its_frame_past_the_scope(node):
     pub = flux.Publisher(node, topic("keep"), device="cuda", slot_size=1 << 16, slot_count=2)
     sub = flux.Subscription(node, topic("keep"), qos=flux.QoS(depth=2), device="cuda")

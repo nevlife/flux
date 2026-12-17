@@ -79,6 +79,11 @@ int main(void)
   uint8_t big[65] = {0};
   CHECK(flux_channel_publish(p, big, sizeof big) == FLUX_PUBLISHED_TOO_LARGE);
 
+  CHECK(flux_channel_set_commit_after_callback(p, true) == FLUX_OK);
+  CHECK(flux_callback_begin());
+  publish(p, 0);
+  flux_callback_end(false);
+
   flux_executor * ex = test_executor();
   const flux_source src = {
     sizeof(flux_source), NULL, attach, deliver_one, channel, NULL, NULL, &endpoint};

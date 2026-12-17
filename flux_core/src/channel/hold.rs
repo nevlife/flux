@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::layout::FrameMeta;
+use crate::trace::{self, event};
 
 use super::ChannelShared;
 
@@ -21,6 +22,20 @@ struct Held {
     sh: Arc<ChannelShared>,
     slot: u32,
     meta: FrameMeta,
+}
+
+impl Held {
+    /// Gives the slot back unpublished. At once, unlike an aborted loan's: the commit waited for
+    /// the frame's device work already, and later work on the stream is not the frame's.
+    fn drop_frame(&self, reason: i32) {
+        event!(flux_trace_held_drop(
+            self.sh.trace_handle(),
+            self.slot,
+            reason
+        ));
+        self.sh.abort(self.slot);
+        self.sh.held.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 thread_local! {
@@ -58,10 +73,10 @@ pub fn close(completed: bool) {
     for h in &held {
         if completed {
             h.sh.finish_commit(h.slot, &h.meta);
-        } else if !h.sh.hold_aborted(h.slot) {
-            h.sh.abort(h.slot);
+            h.sh.held.fetch_sub(1, Ordering::Relaxed);
+        } else {
+            h.drop_frame(trace::HELD_DROP_CALLBACK_FAILED);
         }
-        h.sh.held.fetch_sub(1, Ordering::Relaxed);
     }
     held.clear();
     HELD.set(held);
@@ -81,10 +96,7 @@ pub(super) fn drop_oldest(sh: &Arc<ChannelShared>) -> bool {
         return false;
     };
     COUNT.set(COUNT.get() - 1);
-    if !h.sh.hold_aborted(h.slot) {
-        h.sh.abort(h.slot);
-    }
-    h.sh.held.fetch_sub(1, Ordering::Relaxed);
+    h.drop_frame(trace::HELD_DROP_NO_SLOT);
     true
 }
 
@@ -102,5 +114,6 @@ pub(super) fn hold(sh: &Arc<ChannelShared>, slot: u32, meta: &FrameMeta) -> bool
             meta: *meta,
         });
     });
+    event!(flux_trace_commit_held(sh.trace_handle(), slot));
     true
 }

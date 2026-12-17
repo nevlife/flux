@@ -224,6 +224,37 @@ fn a_publisher_that_did_not_opt_in_publishes_inside_a_callback_at_once() {
     .unwrap();
 }
 
+/// A publisher that goes inside the callback leaves what it held to the callback's end. Until then
+/// its topic is taken, so no frame can land behind a later publisher's.
+#[test]
+fn a_publisher_dropped_in_a_callback_leaves_its_held_frames_to_the_end() {
+    for completed in [true, false] {
+        let name = topic("gone");
+        let mut p = publisher(&name, true);
+        let mut seen = subscriber(&name, 8);
+        let again = || {
+            Channel::create(
+                &name,
+                64,
+                SLOTS,
+                DEFAULT_MAX_SUBSCRIBERS,
+                0,
+                NO_SCHEMA,
+                MemoryPolicy::default(),
+            )
+        };
+        assert!(hold::open());
+        assert_eq!(p.publish(&[1]), Published::Ok);
+        drop(p);
+        assert!(!seen.ready());
+        assert!(matches!(again(), Err(Error::PublisherExists(_))));
+        hold::close(completed);
+        let want: &[u8] = if completed { &[1] } else { &[] };
+        assert_eq!(taken(&mut seen), want);
+        assert!(again().is_ok());
+    }
+}
+
 /// The scope is the thread's: a publish from a thread that is not in a callback goes out at once.
 #[test]
 fn a_commit_from_another_thread_during_a_callback_is_published_at_once() {

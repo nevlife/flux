@@ -1,0 +1,31 @@
+# Every end of a held commit. Each of these fails it: a dropped frame that keeps its slot, a failed
+# callback that publishes, room made by the newest frame held, held frames out in reverse.
+slots=2 s0=8,3,0 s1=1,1,1
+p begin
+p publish 79
+p loan 34
+p commit 0
+p publish 217
+s0 take
+p end
+s0 take
+s0 take
+s0 release 0
+s0 release 0
+p begin
+p publish 402
+p fail
+s0 take
+p publish 8
+p publish 9
+s0 take
+s0 release 0
+p begin
+p publish 8
+p restart
+s0 take
+p begin
+p publish 9
+p kill
+p publish 10
+s0 take

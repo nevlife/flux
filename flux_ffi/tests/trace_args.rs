@@ -101,6 +101,8 @@ fn check(ev: &[(String, Vec<String>)], how: &str) {
         "loan",
         "loan_end",
         "commit",
+        "commit_held",
+        "held_drop",
         "take",
         "release",
         "wait",
@@ -149,6 +151,7 @@ fn check(ev: &[(String, Vec<String>)], how: &str) {
         ("loan_end", 2, trace::LOAN_NOT_PUBLISHER),
         ("wake", 1, trace::WAKE_SIGNAL),
         ("record_drop", 3, trace::RECORD_OVERRUN),
+        ("held_drop", 2, trace::HELD_DROP_CALLBACK_FAILED),
     ];
     for (name, at, max) in ranges {
         for a in of(name) {
@@ -158,6 +161,10 @@ fn check(ev: &[(String, Vec<String>)], how: &str) {
     for c in of("claim") {
         assert_eq!(&c[0], publisher, "{how}");
     }
+    let (held, dropped) = (of("commit_held"), of("held_drop"));
+    assert_eq!((held.len(), dropped.len()), (1, 1), "{how}");
+    assert_eq!(held[0][..], dropped[0][..2], "{how}");
+    assert_eq!(&held[0][0], publisher, "{how}");
     let endpoint = &of("endpoint_init")[0];
     assert_eq!(endpoint[1..3], ["s:/ns/node", "s:/key"], "{how}");
     assert_eq!(&of("callback_start")[0][2], &endpoint[0], "{how}");
