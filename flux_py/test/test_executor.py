@@ -678,7 +678,7 @@ def test_a_join_with_a_latest_input_runs_on_every_frame_of_the_others(node):
     pose = flux.Subscription(node, pp.topic_name)
     runs = []
     ex = flux.Executor()
-    ex.add(flux.Join([a, pose], lambda fa, fp: runs.append((bytes(fa), bytes(fp))), latest=[pose]))
+    ex.add(flux.Join(a, lambda fa, fp: runs.append((bytes(fa), bytes(fp))), latest=pose))
     pa.publish(b"a0")
     assert not spin_until(ex, lambda: runs, limit=0.1)
     pp.publish(b"p1")
@@ -692,11 +692,24 @@ def test_a_join_with_a_latest_input_runs_on_every_frame_of_the_others(node):
     assert runs == [(b"a0", b"p1"), (b"a1", b"p3"), (b"a2", b"p3")]
 
 
-def test_a_join_of_latest_inputs_only_is_refused(node):
+def test_a_join_hands_its_latest_frames_after_the_others(node):
+    pubs = [flux.Publisher(node, topic(f"joino_{k}"), **SMALL) for k in "abpq"]
+    a, b, p, q = (flux.Subscription(node, pub.topic_name) for pub in pubs)
+    runs = []
+    ex = flux.Executor()
+    ex.add(flux.Join([a, b], lambda *f: runs.append([bytes(x) for x in f]), latest=[p, q]))
+    for pub, data in zip(pubs, (b"a", b"b", b"p", b"q"), strict=True):
+        pub.publish(data)
+    assert spin_until(ex, lambda: runs)
+    assert runs == [[b"a", b"b", b"p", b"q"]]
+
+
+def test_a_join_refuses_latest_inputs_alone_and_one_that_is_also_consumed(node):
     a = flux.Subscription(node, topic("joinl_r_a"))
     b = flux.Subscription(node, topic("joinl_r_b"))
-    other = flux.Subscription(node, topic("joinl_r_c"))
     with pytest.raises(flux.InvalidArgument):
-        flux.Join([a, b], print, latest=[a, b])
+        flux.Join([], print, latest=[a, b])
     with pytest.raises(flux.InvalidArgument):
-        flux.Join([a, b], print, latest=[other])
+        flux.Join([a, b], print, latest=[b])
+    with pytest.raises(flux.InvalidArgument):
+        flux.Join(a, print)

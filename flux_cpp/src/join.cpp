@@ -9,19 +9,25 @@
 namespace flux
 {
 
-Join::Join(std::vector<JoinInput> inputs, Callback cb) : frames_(modes(inputs)), cb_(std::move(cb))
+Join::Join(const std::vector<Subscription *> & each, Callback cb) : Join(each, {}, std::move(cb))
 {
-  if (inputs.size() < 2) {
+}
+
+Join::Join(
+  const std::vector<Subscription *> & each, const std::vector<Subscription *> & latest, Callback cb)
+: frames_(each.size(), latest.size()), cb_(std::move(cb))
+{
+  if (each.empty()) {
+    throw Error(
+      Status::InvalidArgument,
+      "flux: a join needs an input that is not latest: those start no run");
+  }
+  const std::size_t n = each.size() + latest.size();
+  if (n < 2) {
     throw Error(Status::InvalidArgument, "flux: a join has at least two inputs");
   }
-  if (std::none_of(inputs.begin(), inputs.end(), [](const JoinInput & in) {
-        return in.mode == JoinMode::Each;
-      })) {
-    throw Error(
-      Status::InvalidArgument, "flux: a join needs an Each input: Latest ones alone never run it");
-  }
-  for (const JoinInput & in : inputs) {
-    Subscription * s = in.sub;
+  for (std::size_t i = 0; i < n; ++i) {
+    Subscription * s = i < each.size() ? each[i] : latest[i - each.size()];
     if (s == nullptr || std::find(subs_.begin(), subs_.end(), s) != subs_.end()) {
       throw Error(Status::InvalidArgument, "flux: a join's input is null or given twice");
     }
@@ -33,16 +39,6 @@ Join::Join(std::vector<JoinInput> inputs, Callback cb) : frames_(modes(inputs)),
     subs_.push_back(s);
     inputs_.push_back(std::make_unique<Input>(*this, *s));
   }
-}
-
-auto Join::modes(const std::vector<JoinInput> & inputs) -> std::vector<bool>
-{
-  std::vector<bool> latest;
-  latest.reserve(inputs.size());
-  for (const JoinInput & in : inputs) {
-    latest.push_back(in.mode == JoinMode::Latest);
-  }
-  return latest;
 }
 
 Join::~Join() = default;

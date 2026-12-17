@@ -312,14 +312,17 @@ ex.spin()
 ## Join
 
 ```python
-flux.Join(subscriptions, callback, *, latest=())
+flux.Join(each, callback, *, latest=())
+
+# 영상마다 한 번, 그때의 가장 새 자세와 함께
+flux.Join(image, on_image_and_pose, latest=pose)
 ```
 
-`flux.Join`은 콜백 없이 만든 구독 여러 개에 콜백 하나를 붙이고 `callback(frame_0, frame_1, ...)`을 `subscriptions`의 순서로 호출한다. `latest`에 넣은 구독은 C++의 `JoinMode::Latest`이고, 나머지는 `Each`다.
+`flux.Join`은 콜백 없이 만든 구독 여러 개에 콜백 하나를 붙인다. `each`의 프레임이 언제 실행할지를 정하고, `latest`는 그때의 최신 값을 더한다. 둘 다 구독 하나나 구독의 목록을 받는다. 콜백은 프레임을 `each`의 순서로, 이어서 `latest`의 순서로 받는다.
 
-- 실행 조건, stamp를 비교하지 않는 것, 슬롯 점유, 빠른 `Each` 입력의 프레임이 `lost`에 쌓이는 것, 콜백이 예외를 내면 그 프레임들을 사용한 것으로 보는 것은 C++와 같다([cpp.md](cpp.md#join)).
+- 실행 조건, stamp를 비교하지 않는 것, 슬롯 점유, 빠른 `each` 입력의 프레임이 `lost`에 쌓이는 것, 콜백이 예외를 내면 그 프레임들을 사용한 것으로 보는 것은 C++와 같다([cpp.md](cpp.md#join)).
 - `latest` 입력에는 새 프레임이 올 때까지 같은 `Frame` 객체를 넘긴다.
-- 입력이 둘보다 적거나, `latest`가 아닌 입력이 없거나, `latest`에 다른 구독이 있거나, 같은 구독이 두 번 있거나, 콜백이 있는 구독이면 `flux.InvalidArgument`, `flux.Subscription`이 아닌 입력이나 호출할 수 없는 `callback`은 `TypeError`다.
+- 입력이 둘보다 적거나, `each`가 비어 있거나, 같은 구독이 두 번 있거나(`each`와 `latest`에 하나씩 있는 경우 포함), 콜백이 있는 구독이면 `flux.InvalidArgument`, `flux.Subscription`이 아닌 입력이나 호출할 수 없는 `callback`은 `TypeError`다.
 - `Executor.add(join, priority=0)`나 `PartitionedExecutor.add(join, group, priority=0)`로 넣고, 입력 구독을 따로 넣지 않는다.
 
 ## 오류

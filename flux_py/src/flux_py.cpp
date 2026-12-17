@@ -1430,8 +1430,12 @@ private:
 class JoinState
 {
 public:
-  JoinState(std::vector<nb::object> subs, std::vector<bool> latest, nb::callable cb)
-  : subs_(std::move(subs)), frames_(std::move(latest)), kept_(subs_.size()), cb_(std::move(cb))
+  // The first `consumed` of `subs` are consumed, the rest are latest inputs.
+  JoinState(std::vector<nb::object> subs, std::size_t consumed, nb::callable cb)
+  : subs_(std::move(subs)),
+    frames_(consumed, subs_.size() - consumed),
+    kept_(subs_.size()),
+    cb_(std::move(cb))
   {
     for (const nb::object & s : subs_) {
       cores_.push_back(&nb::cast<Subscription &>(s).core());
@@ -1560,9 +1564,9 @@ public:
   }
 
   void add_join(
-    std::vector<nb::object> subs, std::vector<bool> latest, nb::callable cb, std::int32_t priority)
+    std::vector<nb::object> subs, std::size_t consumed, nb::callable cb, std::int32_t priority)
   {
-    auto join = std::make_shared<JoinState>(std::move(subs), std::move(latest), std::move(cb));
+    auto join = std::make_shared<JoinState>(std::move(subs), consumed, std::move(cb));
     for (std::size_t i = 0; i < join->size(); ++i) {
       auto src = std::make_unique<JoinInput>(join, i);
       core_->add(*src, priority);
@@ -2076,7 +2080,7 @@ NB_MODULE(_flux, m)
   nb::class_<Executor>(m, "_Executor", nb::type_slots(executor_slots.data()))
     .def(nb::init<>())
     .def("add", &Executor::add, "sub"_a, "callback"_a, "priority"_a = 0)
-    .def("add_join", &Executor::add_join, "subs"_a, "latest"_a, "callback"_a, "priority"_a = 0)
+    .def("add_join", &Executor::add_join, "subs"_a, "consumed"_a, "callback"_a, "priority"_a = 0)
     .def("cancel", &Executor::stop)
     .def("serve", &Executor::serve, "running"_a = nb::none())
     .def("open_bridge", &Executor::open_bridge)

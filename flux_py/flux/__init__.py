@@ -438,25 +438,23 @@ class Subscription(_flux._Subscription):
 class Join:
     """One callback over several subscriptions made without a callback.
 
-    callback(frame_0, frame_1, ...) gets one frame of each, in the order of `subscriptions`: the
-    oldest it has not run with, or for a subscription in `latest`, the newest it has taken. It
-    runs once every other input has such a frame and every `latest` input has had one; the same
-    latest frame may come in several runs. No stamps are compared. An executor serves all inputs
-    on one thread: give the Join to Executor.add() or PartitionedExecutor.add(), and its
-    subscriptions to nothing else.
+    callback(*frames) gets one frame of each: first those of `each`, then those of `latest`, in
+    their order. Both take one subscription or several. The frames of `each` decide when it runs,
+    once per set: of every one the oldest it has not run with. Of a `latest` input it gets the
+    newest, which may come in several runs and starts none; the first run waits for it. No stamps
+    are compared. An executor serves all inputs on one thread: give the Join to Executor.add() or
+    PartitionedExecutor.add(), and its subscriptions to nothing else.
     """
 
-    def __init__(self, subscriptions, callback, *, latest=()):
-        subs = tuple(subscriptions)
+    def __init__(self, each, callback, *, latest=()):
+        each = _as_tuple(each)
+        subs = each + _as_tuple(latest)
+        if not each:
+            raise InvalidArgument("flux: a join needs an input that is not latest")
         if len(subs) < 2:
             raise InvalidArgument("flux: a join has at least two inputs")
         if len({id(s) for s in subs}) != len(subs):
             raise InvalidArgument("flux: a join's input is given twice")
-        latest_ids = {id(s) for s in latest}
-        if not latest_ids <= {id(s) for s in subs}:
-            raise InvalidArgument("flux: a latest input is not one of the join's subscriptions")
-        if len(latest_ids) == len(subs):
-            raise InvalidArgument("flux: a join needs an input that is not latest")
         for sub in subs:
             if not isinstance(sub, Subscription):
                 raise TypeError("flux: a join's inputs are flux.Subscription")
@@ -467,7 +465,7 @@ class Join:
         if not callable(callback):
             raise TypeError("flux: callback must be callable")
         self.subscriptions = subs
-        self._latest = tuple(id(s) in latest_ids for s in subs)
+        self._consumed = len(each)
         self.callback = callback
 
 
@@ -835,6 +833,10 @@ def _all_ok(contexts):
     return all((c := ref()) is not None and c.ok() for ref in contexts)
 
 
+def _as_tuple(subs):
+    return (subs,) if isinstance(subs, Subscription) else tuple(subs)
+
+
 def _subscription_of(source):
     return source if isinstance(source, Subscription) else source.subscription
 
@@ -850,7 +852,7 @@ def _inputs(source):
 
 def _add_to(ex, source, priority):
     if isinstance(source, Join):
-        ex.add_join(list(source.subscriptions), list(source._latest), source.callback, priority)
+        ex.add_join(list(source.subscriptions), source._consumed, source.callback, priority)
     else:
         ex.add(source, source.callback, priority)
 

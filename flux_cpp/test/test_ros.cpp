@@ -910,7 +910,7 @@ TEST_F(Ros, AJoinWithALatestInputRunsOnEveryFrameOfTheOthers)
   flux::Subscription a(*node_, topic("joinl_a"), 4, nullptr, {});
   flux::Subscription pose(*node_, topic("joinl_p"), 4, nullptr, {});
   Runs runs;
-  flux::Join join({&a, {&pose, flux::JoinMode::Latest}}, runs.callback());
+  flux::Join join({&a}, {&pose}, runs.callback());
   ex_->add(join);
   const Spinning spin{*ex_};
   ASSERT_EQ(pa.publish("a0", 2), flux::Published::Ok);
@@ -939,8 +939,9 @@ TEST_F(Ros, AJoinRefusesInputsItCannotServe)
   EXPECT_THROW(flux::Join({&a, &a}, none), flux::Error);
   EXPECT_THROW(flux::Join({&a, nullptr}, none), flux::Error);
   EXPECT_THROW(flux::Join({&a, &with_cb}, none), flux::Error);
-  EXPECT_THROW(
-    flux::Join({{&a, flux::JoinMode::Latest}, {&b, flux::JoinMode::Latest}}, none), flux::Error);
+  EXPECT_THROW(flux::Join({}, {&a, &b}, none), flux::Error);
+  EXPECT_THROW(flux::Join({&a, &b}, {&b}, none), flux::Error);
+  EXPECT_THROW(flux::Join({&a}, {&with_cb}, none), flux::Error);
   EXPECT_NO_THROW(flux::Join({&a, &b}, none));
 }
 
