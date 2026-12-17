@@ -285,8 +285,8 @@ class Publisher(_flux._Publisher):
         to the frame's size in a power of two, "best_fit" in pages, "static" never. That frame is
         refused; the frames after it go to the larger slots. image_slots="on", on
         an integrated GPU with fixed slots, makes each slot a dmabuf of its own that engines such as
-        VIC read in place, its size rounded up to 2 MiB; "auto" does for a format, "off" never does.
-        image_encoding ("bgra8", "nv12", ...) with
+        VIC read in place, its size rounded up to 2 MiB; "auto" and "off" never do.
+        image_encoding ("bgra8", "nv12", ...), which needs image_slots="on", with
         image_width and image_height declares the frames, a slot then holding one by default at a
         row pitch of a multiple of 256 bytes. fence_timeout, in seconds, bounds each commit's
         wait for the stream; None waits as long as it takes. A commit that runs out is FENCE_FAILED, and its slot comes back once the

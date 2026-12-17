@@ -417,6 +417,7 @@ def test_a_cuda_image_whose_step_is_not_the_slots_pitch_is_refused(node):
         "image_step",
         4,
         device="cuda",
+        image_slots="on",
         image_encoding="mono8",
         image_width=200,
         image_height=2,

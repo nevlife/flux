@@ -193,8 +193,8 @@ enum class Growth : std::int32_t {
   Static = FLUX_GROWTH_STATIC,
 };
 
-// Whether a fixed-slot publisher's slots are image slots (docs/gpu.md). Auto makes them for an
-// image format.
+// Whether a fixed-slot publisher's slots are image slots (docs/gpu.md). Only On makes them, and
+// an image format needs it.
 enum class ImageSlots : std::int32_t {
   Auto = FLUX_IMAGE_SLOTS_AUTO,
   Off = FLUX_IMAGE_SLOTS_OFF,

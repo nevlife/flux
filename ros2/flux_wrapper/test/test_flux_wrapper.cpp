@@ -962,6 +962,7 @@ TEST_F(WrapperTest, ACudaImagePublisherWithAFormatReachesASubscriber)
     });
   flux_wrapper::PublisherOptions options;
   options.device = flux_wrapper::Device::Cuda;
+  options.image_slots = flux_wrapper::ImageSlots::On;
   options.image_encoding = "mono8";
   options.image_width = 256;
   options.image_height = 2;
@@ -987,6 +988,10 @@ TEST_F(WrapperTest, ACudaImagePublisherWithAFormatReachesASubscriber)
     flux_wrapper::create_publisher<Image>(*node_, "image_off", rclcpp::QoS(4), options),
     flux::Error);
   options.image_slots = flux_wrapper::ImageSlots::Auto;
+  EXPECT_THROW(
+    flux_wrapper::create_publisher<Image>(*node_, "image_auto", rclcpp::QoS(4), options),
+    flux::Error);
+  options.image_slots = flux_wrapper::ImageSlots::On;
   options.device = flux_wrapper::Device::Cpu;
   options.alloc = flux_wrapper::Alloc::Slot;
   EXPECT_THROW(

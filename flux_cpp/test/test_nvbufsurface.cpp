@@ -95,6 +95,7 @@ TEST_F(NvBuf, VicReadsAnImageSlotThroughItsSurfaceWithoutACopy)
   flux_publisher_config c = flux_publisher_config_default();
   c.alloc = FLUX_ALLOC_SLOT;
   c.slot_count = 4;
+  c.image_slots = FLUX_IMAGE_SLOTS_ON;
   c.image_encoding = FLUX_IMAGE_BGRA8;
   c.image_width = 848;
   c.image_height = 480;
@@ -135,6 +136,7 @@ TEST_F(NvBuf, TwoCachesOfOneSlotBothHandItToVic)
   flux_publisher_config c = flux_publisher_config_default();
   c.alloc = FLUX_ALLOC_SLOT;
   c.slot_count = 4;
+  c.image_slots = FLUX_IMAGE_SLOTS_ON;
   c.image_encoding = FLUX_IMAGE_BGRA8;
   c.image_width = 848;
   c.image_height = 480;
@@ -189,6 +191,7 @@ TEST_F(NvBuf, AReattachedChannelsSlotIsNotTheOldOneOfTheSameFd)
   flux_publisher_config c = flux_publisher_config_default();
   c.alloc = FLUX_ALLOC_SLOT;
   c.slot_count = 2;
+  c.image_slots = FLUX_IMAGE_SLOTS_ON;
   c.image_encoding = FLUX_IMAGE_BGRA8;
   c.image_width = 848;
   c.image_height = 480;
@@ -248,6 +251,7 @@ TEST_F(NvBuf, ClearLetsTheSlotsOfAReplacedChannelGo)
   flux_publisher_config c = flux_publisher_config_default();
   c.alloc = FLUX_ALLOC_SLOT;
   c.slot_count = 2;
+  c.image_slots = FLUX_IMAGE_SLOTS_ON;
   c.image_encoding = FLUX_IMAGE_BGRA8;
   c.image_width = 848;
   c.image_height = 480;

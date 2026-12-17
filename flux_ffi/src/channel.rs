@@ -316,7 +316,7 @@ pub struct flux_publisher_config {
     pub aux_size: u32,
     /// Slots get memory once a subscriber attaches (`FLUX_ALLOC_SLOT` and GPU memory channels).
     pub alloc_on_subscriber: bool,
-    /// `FLUX_IMAGE_SLOTS_*`: integrated-GPU slots, each a dmabuf engines read; AUTO with a format.
+    /// `FLUX_IMAGE_SLOTS_*`: integrated-GPU slots, each a dmabuf engines read; only ON makes them.
     pub image_slots: i32,
     /// `FLUX_IMAGE_*`: image slots in this format, the slot size defaulting to one frame.
     pub image_encoding: u32,

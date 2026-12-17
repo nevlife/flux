@@ -395,7 +395,7 @@ class Publisher:
     alloc_on_subscriber, with alloc="slot" or device="cuda", gives the slots memory once a
     subscriber attaches; publish() is False until then. image_slots, image_encoding ("bgra8",
     "nv12", ...), image_width and image_height go to the flux publisher as they are; a format
-    needs device="cuda".
+    needs device="cuda" and image_slots="on".
     """
 
     def __init__(

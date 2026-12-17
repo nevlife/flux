@@ -160,7 +160,7 @@ fn format_publisher(
     format: crate::ImageFormat,
     slot_size: u32,
 ) -> crate::Result<Channel> {
-    slots_publisher(name, ImageSlots::Auto, format, slot_size)
+    slots_publisher(name, ImageSlots::On, format, slot_size)
 }
 
 fn slots_publisher(
@@ -273,18 +273,19 @@ fn image_slots_without_a_format_have_no_layout() {
     assert_eq!(slot.commit_len(1), Published::Ok);
 }
 
-/// Auto makes image slots for a format only, and Off with a format contradicts itself.
+/// Only On makes image slots, and a format without it is refused.
 #[test]
-fn auto_makes_image_slots_for_a_format_only_and_off_refuses_one() {
+fn only_on_makes_image_slots_and_a_format_without_it_is_refused() {
     if !integrated() {
         return;
     }
     let none = crate::ImageFormat::default();
     let cases = [
         ("img_auto_bytes", ImageSlots::Auto, none, Some(false)),
-        ("img_auto_fmt", ImageSlots::Auto, bgra(64, 64), Some(true)),
+        ("img_auto_fmt", ImageSlots::Auto, bgra(64, 64), None),
         ("img_off", ImageSlots::Off, none, Some(false)),
         ("img_off_fmt", ImageSlots::Off, bgra(64, 64), None),
+        ("img_on_fmt", ImageSlots::On, bgra(64, 64), Some(true)),
     ];
     for (tag, slots, format, image) in cases {
         let name = super::channel::topic(tag);
@@ -312,6 +313,7 @@ fn an_image_format_on_a_typed_channel_is_refused() {
     }
     let config = PublisherConfig {
         alloc: Alloc::Slot,
+        image_slots: ImageSlots::On,
         image_format: bgra(640, 480),
         ..PublisherConfig::default()
     };

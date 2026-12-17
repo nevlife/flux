@@ -271,7 +271,7 @@ typedef struct flux_publisher_config {
   uint32_t aux_size;
   // Slots get memory once a subscriber attaches (`FLUX_ALLOC_SLOT` and GPU memory channels).
   bool alloc_on_subscriber;
-  // `FLUX_IMAGE_SLOTS_*`: integrated-GPU slots, each a dmabuf engines read; AUTO with a format.
+  // `FLUX_IMAGE_SLOTS_*`: integrated-GPU slots, each a dmabuf engines read; only ON makes them.
   int32_t image_slots;
   // `FLUX_IMAGE_*`: image slots in this format, the slot size defaulting to one frame.
   uint32_t image_encoding;

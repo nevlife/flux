@@ -737,6 +737,7 @@ TEST_F(Gpu, AnImageFormatReachesTheSubscriber)
   flux_publisher_config c = flux_publisher_config_default();
   c.alloc = FLUX_ALLOC_SLOT;
   c.slot_count = 4;
+  c.image_slots = FLUX_IMAGE_SLOTS_ON;
   c.image_encoding = FLUX_IMAGE_NV12;
   c.image_width = 1920;
   c.image_height = 1200;

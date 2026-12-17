@@ -87,8 +87,8 @@ enum class Alloc { Arena, Slot };
 // flux only: how a slot left to flux grows past a message, as flux::Growth.
 enum class Growth { PowerOfTwo, BestFit, Static };
 
-// flux only: whether a publisher's slots are image slots, as flux::ImageSlots. Auto makes them for
-// an image format.
+// flux only: whether a publisher's slots are image slots, as flux::ImageSlots. Only On makes them,
+// and an image format needs it.
 enum class ImageSlots { Auto, Off, On };
 
 namespace detail

@@ -94,7 +94,8 @@ pub enum Growth {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(i32)]
 pub enum ImageSlots {
-    /// Image slots when the publisher declares an image format.
+    /// No image slots, as `Off`: handing a slot to an engine as a dmabuf measured no faster
+    /// than copying into the engine's surface, so nothing picks it unasked.
     // shortcut: no rule from the attached consumers yet, add one with the engine subscribers.
     #[default]
     Auto = 0,
@@ -124,7 +125,7 @@ pub struct PublisherConfig {
     /// `On` needs fixed slots on an integrated GPU. An image slot's size is rounded up to 2 MiB.
     pub image_slots: ImageSlots,
     /// Image slots in this format: the slot size defaults to a frame's and must hold one, and
-    /// subscribers read the layout (`Frame::image_layout`). Refused with `ImageSlots::Off`.
+    /// subscribers read the layout (`Frame::image_layout`). Refused without `ImageSlots::On`.
     pub image_format: crate::image_format::ImageFormat,
 }
 
@@ -150,11 +151,10 @@ fn wants_image(config: &PublisherConfig) -> Result<bool> {
     let format = config.image_format.is_some();
     match config.image_slots {
         ImageSlots::On => Ok(true),
-        ImageSlots::Auto => Ok(format),
-        ImageSlots::Off if format => Err(Error::InvalidArgument(
-            "an image format needs image slots, which image_slots Off turns off".into(),
+        ImageSlots::Auto | ImageSlots::Off if format => Err(Error::InvalidArgument(
+            "an image format needs image slots, which only image_slots On makes".into(),
         )),
-        ImageSlots::Off => Ok(false),
+        ImageSlots::Auto | ImageSlots::Off => Ok(false),
     }
 }
 

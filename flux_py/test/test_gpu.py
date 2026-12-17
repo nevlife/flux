@@ -744,6 +744,7 @@ def test_an_image_slot_publisher_reaches_a_subscriber(node):
         alloc="slot",
         slot_size=2 << 20,
         slot_count=4,
+        image_slots="on",
         image_encoding="bgra8",
         image_width=848,
         image_height=480,
@@ -755,22 +756,24 @@ def test_an_image_slot_publisher_reaches_a_subscriber(node):
             topic("image_small"),
             alloc="slot",
             slot_size=1 << 20,
+            image_slots="on",
             image_encoding="bgra8",
             image_width=1920,
             image_height=1200,
         )
     with pytest.raises(ValueError, match="image_encoding"):
         flux.Publisher(node, topic("image_bad"), alloc="slot", image_encoding="rgb8")
-    with pytest.raises(flux.Error):
-        flux.Publisher(
-            node,
-            topic("image_off"),
-            alloc="slot",
-            image_slots="off",
-            image_encoding="bgra8",
-            image_width=848,
-            image_height=480,
-        )
+    for mode in ("auto", "off"):
+        with pytest.raises(flux.Error):
+            flux.Publisher(
+                node,
+                topic("image_" + mode),
+                alloc="slot",
+                image_slots=mode,
+                image_encoding="bgra8",
+                image_width=848,
+                image_height=480,
+            )
     with pytest.raises(ValueError, match="image_slots"):
         flux.Publisher(node, topic("image_yes"), alloc="slot", image_slots=True)
 
