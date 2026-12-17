@@ -50,7 +50,6 @@
 * `flux_wrapper`의 `Device::Cuda` 발행자는 이미지 형식을 주었을 때 `Image`의 `step`이 슬롯의 행 간격과 다르면 발행하지 않는다. `publish()`가 `false`를 반환하고 처음 한 번 오류 로그를 남긴다.
 * 발행자가 가변 길이 필드를 둘 곳을 고른다(C++ `PublisherOptions::alloc`, Python `alloc="arena"|"slot"`, C `flux_publisher_config`와 `flux_channel_create_config`). 기본은 지금처럼 arena다. `Slot`은 모든 필드를 슬롯 안에 두고, 슬롯에 들어가지 않는 프레임은 거절한다. `Slot` 발행자는 크기와 개수를 주지 않으면 4 MiB 슬롯 12개로 시작하고, `max_slot_size`(기본 16 MiB)와 `max_slot_count`(기본 16)를 넘는 설정은 생성에서 거절한다
 * `Alloc::Slot` 발행자와 GPU 메모리 채널이 첫 구독자가 붙을 때 슬롯을 잡도록 고른다(C++·`flux_wrapper` `PublisherOptions::alloc_on_subscriber`, Python `alloc_on_subscriber=True`, C `flux_publisher_config::alloc_on_subscriber`). 구독자 없는 토픽에 메모리를 쓰지 않고, 그 전의 publish는 실패한다
-* 통합 GPU의 고정 슬롯 발행자가 이미지 슬롯을 고른다(C++ `PublisherOptions::image_slots`, Python `image_slots=`, C `flux_publisher_config::image_slots`). 값은 `Auto`(기본), `Off`, `On`이고 `On`만 이미지 슬롯을 만든다. 형식은 `On`과 함께 준다. 슬롯마다 dmabuf 하나이고, 발행자와 구독자가 그것을 매핑해 읽고 쓴다. 세그먼트 layout 버전이 10이 되어 버전 9와는 섞이지 않는다. 형식(`image_encoding`, `image_width`, `image_height`)을 주면 슬롯이 한 프레임을 담고, `image_layout()`과 `dmabuf_fd()`가 평면 배치와 슬롯의 dmabuf를 준다. `flux_wrapper`의 `PublisherOptions`(C++)와 `Publisher`(Python)도 같은 이름으로 넘긴다. C++ `flux/nvbufsurface.hpp`(Jetson에서만 include)의 `flux::NvBufSurfaces`가 이미지 슬롯을 복사 없이 `NvBufSurface`로 주고, 다른 프레임은 한 번 복사해서 준다
 * `flux_wrapper`의 발행자가 `alloc`을 받는다(C++ `PublisherOptions::alloc`, Python `alloc="slot"`). `flux_wrapper::create_publisher`, `flux_wrapper::create_subscription`을 더했다
 
 ### 버그 수정
@@ -134,14 +133,14 @@
     사용자가 고쳐야 하는 것마다 번호를 매기고, 고치기 전과 후를 코드로 보인다.
 -->
 
-1. 공유 메모리 배치 버전이 6에서 12로, C ABI 버전이 3에서 7로 올랐다. 슬롯에 aux 영역이 생겼고, arena를 가리키는 위치의 단위가 16 B가 되었고, 헤더에 메모리가 있는 슬롯 수, 구독자 depth의 최대값, 이미지 슬롯의 형식이 생겼고, 이름에 ROS domain이 들어갔기 때문이다. 버전이 다른 프로세스는 서로의 채널을 찾지 못하므로, 한 호스트의 flux 프로그램을 모두 다시 빌드한다. `libflux_ffi.so.3`에 링크한 바이너리도 다시 빌드한다.
+1. 공유 메모리 배치 버전이 6에서 12로, C ABI 버전이 3에서 7로 올랐다. 슬롯에 aux 영역이 생겼고, arena를 가리키는 위치의 단위가 16 B가 되었고, 헤더에 메모리가 있는 슬롯 수, 구독자 depth의 최대값이 생겼고, 이름에 ROS domain이 들어갔기 때문이다. 버전이 다른 프로세스는 서로의 채널을 찾지 못하므로, 한 호스트의 flux 프로그램을 모두 다시 빌드한다. `libflux_ffi.so.3`에 링크한 바이너리도 다시 빌드한다.
 2. C ABI가 바뀌었다. `flux_frame_meta.reserved0[2]`는 `uint16_t aux_len`이 되었다.
    * `flux_channel_create`는 설정을 `flux_publisher_config`로 받는다. 위치 인자 판과 `_create_config`는 없어졌다. 메모리 정책은 `flux_memory_policy` 대신 `FLUX_MEMORY_*` 정수다. 생성자와 `flux_channel_open`, `_open_watched`의 `stamp_offset` 인자는 없어졌다. 라이브러리가 생성 타입이 등록한 값을 fingerprint로 찾는다.
    * `flux_publisher_config`과 `flux_source`의 첫 필드는 `size`다. `flux_publisher_config_default()`로 채우거나 `size = sizeof(...)`로 둔다. `flux_executor_add`는 `flux_source`를 포인터로 받는다.
    * `flux_channel_loan`과 `_loan_typed`는 `bool` 대신 `flux_published`를, `flux_channel_take`와 `_take_blocking`은 `flux_status`(`FLUX_OK`, `FLUX_NO_FRAME`, `FLUX_IN_USE`)를 돌려준다.
    * `flux_published`의 번호가 바뀌었다. `flux_status`와 같은 뜻의 값(`INVALID_ARGUMENT` 1, `IN_USE` 9)은 그 번호를, 나머지는 16부터다. 이름으로 쓰는 코드는 고칠 것이 없다. `flux_status`에 `FLUX_BUFFER_TOO_SMALL`과 `FLUX_NO_FRAME`이 생겼고, 출력 버퍼가 작을 때 `FLUX_INVALID_ARGUMENT` 대신 `FLUX_BUFFER_TOO_SMALL`이다. `flux_schemas_load`는 읽지 못한 디렉터리에 `FLUX_IO`다.
    * 이름: `flux_view`는 `flux_frame`(`flux_view_*`는 `flux_frame_*`, `flux_view_meta`는 `flux_frame_get_meta`), heap은 arena(`flux_heap`은 `flux_arena`, `flux_loan_heap`은 `flux_loan_arena`, `flux_heap_alloc*`·`_adopt`는 `flux_arena_alloc*`·`_adopt`, `flux_gpu_heap`은 `flux_gpu_arena`, `FLUX_HEAP_BASE`, `FLUX_GPU_HEAP_BASE`, `FLUX_GPU_HEAP_POS`는 `FLUX_ARENA_BASE`, `FLUX_GPU_ARENA_BASE`, `FLUX_GPU_ARENA_POS`)가 되었다.
-   * frame과 loan 저장소가 128 B에서 256 B가 되었다. `flux_image_layout`의 평면 배열은 4칸이다.
+   * frame과 loan 저장소가 128 B에서 256 B가 되었다.
    * 지운 함수: `flux_partitioned_*`, `flux_channel_wait`, `_wake_seq`, `_cursor`, `_misreleased`, `_stream`, `flux_gpu_current_device`.
 
    ```c

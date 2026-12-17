@@ -34,8 +34,6 @@ CUDA 스트림을 선언한 채널은 GPU에서 쓴 데이터를 다른 프로�
 
 Jetson은 CPU와 GPU가 메모리를 공유한다. flux는 공유 메모리 슬롯을 GPU에 등록하므로, GPU가 슬롯을 복사 없이 읽는다. Orin에서 GPU가 등록한 공유 메모리를 읽는 속도는 `cudaMalloc`으로 할당한 메모리와 같았다(9.2 MB 합산 커널이 둘 다 59~60 μs).
 
-이미지 슬롯은 슬롯마다 dmabuf로 할당한다. VIC, NVJPG, NVENC 같은 하드웨어 엔진에 슬롯을 복사 없이 넘긴다. 엔진 API에 넘길 `NvBufSurface`는 `flux::NvBufSurfaces::surface()`로 얻는다([gpu.md](docs/gpu.md#이미지-슬롯통합-gpu)).
-
 ### 그 밖
 
 발행자가 재시작하면 구독은 새 발행자에 재연결된다. 구독 프로세스가 죽으면 발행자는 그 프로세스가 점유하던 슬롯을 회수한다([concepts.md](docs/concepts.md)). rosbag 녹화와 재생, DDS로 재발행하는 bridge, rviz2 디스플레이를 지원한다([ros2_tools.md](docs/ros2_tools.md)).

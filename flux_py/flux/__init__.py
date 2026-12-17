@@ -283,18 +283,13 @@ class Publisher(_flux._Publisher):
         gives them memory once a subscriber attaches, and publish fails until then. A slot_size of
         0 there grows past a frame that does not fit, up to max_slot_size: growth "power_of_two"
         to the frame's size in a power of two, "best_fit" in pages, "static" never. That frame is
-        refused; the frames after it go to the larger slots. image_slots="on", on
-        an integrated GPU with fixed slots, makes each slot a dmabuf of its own that engines such as
-        VIC read in place, its size rounded up to 2 MiB; "auto" and "off" never do.
-        image_encoding ("bgra8", "nv12", ...), which needs image_slots="on", with
-        image_width and image_height declares the frames, a slot then holding one by default at a
-        row pitch of a multiple of 256 bytes. fence_timeout, in seconds, bounds each commit's
-        wait for the stream; None waits as long as it takes. A commit that runs out is FENCE_FAILED, and its slot comes back once the
-        work is done. mirror_to_ros also publishes every frame as its ROS 2 message on the same
-        topic while a ROS 2 subscriber wants it, with mirror_qos (default depth 1, best effort,
-        volatile; an rclpy QoSProfile or a depth). aux_size gives
-        each slot that many bytes of host memory beside its payload: a loan writes them through
-        loan.aux and loan.aux_len, and flux.aux(frame) reads them."""
+        refused; the frames after it go to the larger slots. fence_timeout, in seconds, bounds each
+        commit's wait for the stream; None waits as long as it takes. A commit that runs out is
+        FENCE_FAILED, and its slot comes back once the work is done. mirror_to_ros also publishes
+        every frame as its ROS 2 message on the same topic while a ROS 2 subscriber wants it, with
+        mirror_qos (default depth 1, best effort, volatile; an rclpy QoSProfile or a depth).
+        aux_size gives each slot that many bytes of host memory beside its payload: a loan writes
+        them through loan.aux and loan.aux_len, and flux.aux(frame) reads them."""
         bound = _timeout_ns(fence_timeout)
         slot = _slot(alloc)
         self.topic_name = node.resolve_topic_name(topic)

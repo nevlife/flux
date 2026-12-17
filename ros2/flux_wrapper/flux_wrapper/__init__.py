@@ -393,9 +393,7 @@ class Publisher:
     integrated GPU subscriber reads it in place; a message past the slot is refused, and with
     slot_size 0 the slot grows for the next as `growth` says, as flux.Publisher's.
     alloc_on_subscriber, with alloc="slot" or device="cuda", gives the slots memory once a
-    subscriber attaches; publish() is False until then. image_slots, image_encoding ("bgra8",
-    "nv12", ...), image_width and image_height go to the flux publisher as they are; a format
-    needs device="cuda" and image_slots="on".
+    subscriber attaches; publish() is False until then.
     """
 
     def __init__(
