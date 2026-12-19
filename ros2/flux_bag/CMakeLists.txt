@@ -115,13 +115,6 @@ if(BUILD_TESTING)
   ament_add_pytest_test(test_play_control test/test_play_control.py TIMEOUT 120
     ENV RMW_IMPLEMENTATION=rmw_cyclonedds_cpp)
   ament_add_pytest_test(test_record_live test/test_record_live.py TIMEOUT 120)
-
-  # The verbs are how the programs get their options; by hand they only say so.
-  foreach(program record play)
-    add_test(NAME ${program}_takes_an_options_file COMMAND ${program})
-    set_tests_properties(${program}_takes_an_options_file PROPERTIES
-      PASS_REGULAR_EXPRESSION "expects the options file" TIMEOUT 10)
-  endforeach()
 endif()
 
 install(TARGETS record play convert convert_to_flux DESTINATION lib/${PROJECT_NAME})

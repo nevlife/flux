@@ -81,6 +81,7 @@
 * `record_flux`가 inotify 감시 한도가 다 찬 호스트에서 시작하지 못했다. inotify를 제거하고 채널 목록을 `--poll` 간격(기본 0.1 s)마다 읽는다
 * `PartitionedExecutor`의 `on_thread_start` 훅이 정한 스레드 이름이 기본 이름 `flux-g<N>`으로 덮어써질 가능성이 있었다
 * GPU 메모리 채널에서 loan의 스트림에 작업을 올린 뒤 abort하고 곧 발행자를 지우면, 그 작업이 해제된 GPU 메모리에 써서 프로세스의 CUDA context가 망가졌다(`CUDA_ERROR_ILLEGAL_ADDRESS`). 그 뒤의 CUDA 호출은 모두 실패했다. 이제 채널을 지우기 전에 스트림의 작업이 끝나기를 기다린다
+* `rmw_zenoh_cpp`에서 `flux_bag`의 실행 파일 `record`, `play`가 옵션 파일을 읽지 못하면 exit 2로 끝나지 않고 abort했다
 
 ### 리팩터링
 

@@ -2,11 +2,14 @@
 record / play builds from the same arguments."""
 
 import argparse
+import os
+import subprocess
 from importlib.metadata import entry_points
 
 import pytest
 import rosbag2_py
 import yaml
+from ament_index_python.packages import get_package_prefix, get_packages_with_prefixes
 
 from flux_bag.verb import play_flux, record_flux, rosbag2_options
 
@@ -187,3 +190,16 @@ def test_play_flux_refuses(tmp_path, monkeypatch, argv, why):
     monkeypatch.chdir(tmp_path)
     built = play_flux.program_options(parse(play_flux.PlayFluxVerb(), argv))
     assert isinstance(built, str) and why in built
+
+
+# The verbs are how the programs get their options; by hand they only say so. rmw_zenoh aborts a
+# program that exits with its context still up, so that one runs it where it is installed.
+@pytest.mark.parametrize("name", ["record", "play"])
+def test_a_program_without_its_options_file_exits_2(name):
+    env = dict(os.environ)
+    if "rmw_zenoh_cpp" in get_packages_with_prefixes():
+        env["RMW_IMPLEMENTATION"] = "rmw_zenoh_cpp"
+    program = os.path.join(get_package_prefix("flux_bag"), "lib", "flux_bag", name)
+    run = subprocess.run([program], capture_output=True, text=True, timeout=30, env=env)
+    assert run.returncode == 2, run.stderr
+    assert "expects the options file" in run.stderr

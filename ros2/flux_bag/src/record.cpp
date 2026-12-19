@@ -651,6 +651,7 @@ auto main(int argc, char ** argv) -> int
     opt = parse(rclcpp::remove_ros_arguments(argc, argv));
   } catch (const std::exception & e) {
     std::cerr << e.what() << "\n" << kUsage;
+    rclcpp::shutdown();
     return 2;
   }
 
