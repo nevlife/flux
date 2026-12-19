@@ -178,8 +178,8 @@ using Ptr = std::shared_ptr<const Stamped<Image>>;
 flux_wrapper::message_filters::Subscriber<Image> left(*node, "left", rclcpp::QoS(10), 10);
 flux_wrapper::message_filters::Subscriber<Image> right(*node, "right", rclcpp::QoS(10), 10);
 message_filters::Synchronizer<Policy> sync(Policy(10), left, right);
-sync.registerCallback(std::function<void(const Ptr &, const Ptr &)>(
-  [](const Ptr & l, const Ptr & r) { use(l->view->data(), r->view->data()); }));
+const auto on_pair = [](const Ptr & l, const Ptr & r) { use(l->view->data(), r->view->data()); };
+sync.registerCallback(std::bind(on_pair, std::placeholders::_1, std::placeholders::_2));
 ```
 
 - 여기서 `Image`는 `sensor_msgs::msg::Image`이고, `use()`는 사용자의 처리다.

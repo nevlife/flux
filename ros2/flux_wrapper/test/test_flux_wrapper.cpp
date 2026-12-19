@@ -2245,8 +2245,8 @@ TEST_F(WrapperTest, TheDocumentedSynchronizerPairsTwoTopics)
   flux_wrapper::message_filters::Subscriber<Image> left(*node, "left", rclcpp::QoS(10), 10);
   flux_wrapper::message_filters::Subscriber<Image> right(*node, "right", rclcpp::QoS(10), 10);
   message_filters::Synchronizer<Policy> sync(Policy(10), left, right);
-  sync.registerCallback(std::function<void(const Ptr &, const Ptr &)>(
-    [](const Ptr & l, const Ptr & r) { use(l->view->data(), r->view->data()); }));
+  const auto on_pair = [](const Ptr & l, const Ptr & r) { use(l->view->data(), r->view->data()); };
+  sync.registerCallback(std::bind(on_pair, std::placeholders::_1, std::placeholders::_2));
   // [doc:/wrapper_message_filters]
   flux_wrapper::Publisher<Image> lpub(*node, "left", rclcpp::QoS(10));
   flux_wrapper::Publisher<Image> rpub(*node, "right", rclcpp::QoS(10));
