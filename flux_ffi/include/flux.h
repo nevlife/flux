@@ -628,7 +628,7 @@ flux_status flux_signpost_name(const char *key,
                                size_t cap,
                                size_t *len);
 
-// Waits with a thread per source below Linux 5.16. `FLUX_UNSUPPORTED` where seccomp forbids it.
+// `FLUX_UNSUPPORTED` below Linux 5.16, which has no `futex_waitv`, and where seccomp forbids it.
 flux_status flux_executor_new(struct flux_executor **out);
 
 void flux_executor_free(struct flux_executor *ex);

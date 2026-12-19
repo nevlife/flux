@@ -167,7 +167,7 @@ unsafe fn write<T>(out: *mut T, v: T) {
     unsafe { out.write(v) };
 }
 
-/// Waits with a thread per source below Linux 5.16. `FLUX_UNSUPPORTED` where seccomp forbids it.
+/// `FLUX_UNSUPPORTED` below Linux 5.16, which has no `futex_waitv`, and where seccomp forbids it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_executor_new(out: *mut *mut flux_executor) -> flux_status {
     status(Executor::new().map(|ex| {

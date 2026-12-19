@@ -485,8 +485,9 @@ class Executor:
     """flux subscriptions and rclpy nodes, with every callback on the thread that calls spin().
 
     With an rclpy executor, given or made by add_node(), spin() spins it. Helper threads wait for
-    frames and hand each flux pass to it as a task, so any rclpy executor works, EventsExecutor
-    included; a pass no task has taken yet runs between rclpy callbacks. A pass ends after
+    frames and hand each flux pass to it as a task: SingleThreadedExecutor or EventsExecutor, not
+    MultiThreadedExecutor, which beside a busy subscription runs tasks other threads hand it late
+    or not at all, rclpy alone; a pass no task has taken yet runs between rclpy callbacks. A pass ends after
     _TURN_NS: frames that keep coming would otherwise starve the ROS callbacks.
     """
 
@@ -527,7 +528,7 @@ class Executor:
         return len(self._flux)
 
     def spin(self):
-        """Runs until stop(), a callback raises, or the rclpy context shuts down."""
+        """Runs until cancel(), a callback raises, or the rclpy context shuts down."""
         with self._lock:
             if self._spinning:
                 raise UsageError("flux: spin() while already spinning")
@@ -583,7 +584,7 @@ class Executor:
             for h in helpers:
                 h.join()
 
-    # On the post thread. stop() leaves the waking to it: a signal handler that took the rclpy
+    # On the post thread. cancel() leaves the waking to it: a signal handler that took the rclpy
     # executor's task lock would deadlock if the main thread held it.
     def _post(self, generation):
         if self._ros.context.ok():
