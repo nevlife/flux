@@ -359,6 +359,20 @@ def test_take_blocking_waits_for_a_late_publisher(node):
     assert sub.take_blocking(timeout_sec=0.01) is None
 
 
+def test_a_negative_timeout_waits_without_end(node):
+    # As rclpy's timeouts: a negative one, like None, waits forever.
+    pub = flux.Publisher(node, topic("negative"), **SMALL)
+    sub = flux.Subscription(node, topic("negative"))
+    got = []
+    t = threading.Thread(target=lambda: got.append(sub.take_blocking(-1.0)), daemon=True)
+    t.start()
+    time.sleep(0.3)
+    assert t.is_alive() and not got
+    pub.publish(b"late")
+    t.join(timeout=5.0)
+    assert bytes(got[0]) == b"late"
+
+
 def test_take_blocking_returns_as_soon_as_a_frame_lands(node):
     pub = flux.Publisher(node, topic("wake"), **SMALL)
     sub = flux.Subscription(node, topic("wake"))

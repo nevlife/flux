@@ -421,9 +421,10 @@ class Subscription(_flux._Subscription):
         self._set_release_deferred(release == "deferred")
 
     def take_blocking(self, timeout_sec=None):
-        """With no publisher yet it also waits for one; None waits forever. None at the timeout,
-        once the node's context is shut down, and at once while max_borrow views are held."""
-        ns = -1 if timeout_sec is None else max(0, int(timeout_sec * 1e9))
+        """With no publisher yet it also waits for one; None or a negative timeout waits forever,
+        as rclpy's. None at the timeout, once the node's context is shut down, and at once while
+        max_borrow views are held."""
+        ns = -1 if timeout_sec is None or timeout_sec < 0 else int(timeout_sec * 1e9)
         return super().take_blocking(ns, self._context_ok)
 
     def _context_ok(self):
