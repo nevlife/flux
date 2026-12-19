@@ -192,6 +192,48 @@ def test_play_flux_refuses(tmp_path, monkeypatch, argv, why):
     assert isinstance(built, str) and why in built
 
 
+@pytest.mark.parametrize(
+    "verb, argv, name",
+    [
+        (play_flux.PlayFluxVerb(), ["--no-such-option", "v", "."], "--no-such-option"),
+        (record_flux.RecordFluxVerb(), ["--no-such-option", "v", "-a"], "--no-such-option"),
+        (play_flux.PlayFluxVerb(), [".", "--start-off", "1"], "--start-off"),
+        (record_flux.RecordFluxVerb(), ["-a", "--max-cache=0"], "--max-cache"),
+    ],
+)
+def test_an_unknown_or_abbreviated_option_is_refused_by_its_name(capsys, verb, argv, name):
+    with pytest.raises(SystemExit):
+        parse(verb, argv)
+    err = capsys.readouterr().err
+    assert f"argument {name}: the installed rosbag2 has no such option" in err, err
+
+
+# Options that one supported rosbag2 has and another lacks: taken where the installed rosbag2 has
+# the option, refused by name where it does not, whatever the order.
+@pytest.mark.parametrize(
+    "option, value",
+    [
+        ("--storage", "mcap"),
+        ("--actions", "/a"),
+        ("--exclude-actions", "/a"),
+        ("--message-order", "sent"),
+        ("--progress-bar-update-rate", "2"),
+        ("--progress-bar-separation-lines", "2"),
+    ],
+)
+def test_a_play_option_the_installed_rosbag2_lacks_is_refused_by_its_name(capsys, option, value):
+    parser = argparse.ArgumentParser()
+    play_flux.PlayFluxVerb().add_arguments(parser, "ros2 bag")
+    for argv in ([".", option, value], [option, value, "."]):
+        if option in parser._option_string_actions:
+            parser.parse_args(argv)
+            continue
+        with pytest.raises(SystemExit):
+            parser.parse_args(argv)
+        err = capsys.readouterr().err
+        assert f"argument {option}: the installed rosbag2 has no such option" in err, err
+
+
 # The verbs are how the programs get their options; by hand they only say so. rmw_zenoh aborts a
 # program that exits with its context still up, so that one runs it where it is installed.
 @pytest.mark.parametrize("name", ["record", "play"])

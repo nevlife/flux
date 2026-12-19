@@ -3,7 +3,7 @@ import math
 from ros2bag.verb import VerbExtension
 from ros2bag.verb import play as ros2bag_play
 
-from flux_bag.verb import rosbag2_options, run_with_options
+from flux_bag.verb import only_installed_options, rosbag2_options, run_with_options
 
 
 class PlayFluxVerb(VerbExtension):
@@ -11,6 +11,7 @@ class PlayFluxVerb(VerbExtension):
 
     def add_arguments(self, parser, cli_name):
         ros2bag_play.PlayVerb().add_arguments(parser, cli_name)
+        only_installed_options(parser)
 
     def main(self, *, args):
         built = program_options(args)

@@ -266,7 +266,7 @@ ros2 bag convert_flux rosbag2_2026_10_23-10_00_00 -o converted
 ros2 bag convert_to_flux ros_bag -o flux_bag --topics /velodyne_points   # ROS 토픽을 flux 채널로
 ```
 
-`record_flux`와 `play_flux`는 `ros2 bag record`, `ros2 bag play`의 옵션을 모두 받는다. 인자 정의, 검사, rosbag2 옵션으로의 변환은 설치된 `ros2bag`의 것을 그대로 쓴다. 그래서 ROS 토픽은 `ros2 bag record`, `ros2 bag play`와 똑같이 녹화, 재생되고, flux 채널은 같은 bag에 들어간다. 옵션 목록은 `-h`로 본다. 아래 표는 각 옵션이 flux 채널에 어떻게 적용되는지다.
+`record_flux`와 `play_flux`는 `ros2 bag record`, `ros2 bag play`의 옵션을 모두 받는다. 인자 정의, 검사, rosbag2 옵션으로의 변환은 설치된 `ros2bag`의 것을 그대로 쓴다. 그래서 ROS 토픽은 `ros2 bag record`, `ros2 bag play`와 똑같이 녹화, 재생되고, flux 채널은 같은 bag에 들어간다. 옵션 목록은 `-h`로 본다. 옵션은 이름 전체로만 받고 줄인 이름은 받지 않는다. 설치된 rosbag2에 없는 옵션(다른 배포판의 rosbag2에만 있는 `play`의 `--storage`, `--actions` 등)은 그 이름을 대며 거절한다. 아래 표는 각 옵션이 flux 채널에 어떻게 적용되는지다.
 
 ### 녹화
 

@@ -4,7 +4,7 @@ import math
 from ros2bag.verb import VerbExtension
 from ros2bag.verb import record as ros2bag_record
 
-from flux_bag.verb import rosbag2_options, run_with_options
+from flux_bag.verb import only_installed_options, rosbag2_options, run_with_options
 
 
 def positive_seconds(value):
@@ -32,6 +32,7 @@ class RecordFluxVerb(VerbExtension):
             metavar="SEC",
             help="flux: seconds between looks for new flux channels (default: %(default)s).",
         )
+        only_installed_options(parser)
 
     def main(self, *, args):
         built = program_options(args)

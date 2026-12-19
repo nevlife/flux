@@ -84,6 +84,7 @@
 * `play_flux --clock`이 마지막 ROS 메시지를 재생한 뒤 남은 flux 프레임을 재생하는 동안 `/clock`을 발행하지 않았다. flux 채널만 있는 bag에서는 `/clock`이 아예 나오지 않았다. rosbag2 0.33.4(Lyrical)의 player가 마지막 ROS 메시지 뒤에 `/clock`을 멈추기 때문이다. 이제 `/clock`을 `play_flux`가 재생이 끝날 때까지 직접 발행한다. pause 상태에서 play_next로 flux 프레임을 하나씩 보낼 때도 `/clock`이 그 프레임의 시각으로 옮겨 간다
 * `rmw_zenoh_cpp`에서 `flux_bag`의 실행 파일 `record`, `play`가 옵션 파일을 읽지 못하면 exit 2로 끝나지 않고 abort했다
 * Python `PartitionedExecutor`에서 노드 스레드의 콜백이 쉬지 않고 GIL을 쥐면, flux 구독 스레드가 콜백을 마친 프레임을 반납하려고 GIL을 다시 기다리는 동안 굶어 프레임 대부분을 놓쳤다(10 ms 간격 100개 중 10~37개). 이제 flux 코드가 GIL을 다시 잡는 모든 곳에서 노드 스레드가 비켜 준다
+* `record_flux`와 `play_flux`가 설치된 rosbag2에 없는 옵션을 줄인 이름으로 다른 옵션에 붙이거나(Lyrical `play_flux --storage`가 `--storage-config-file`이 됐다), 그 값을 bag 경로로 읽어 `Bag path ... does not exist`로 거절했다(Jazzy `play_flux --actions /a BAG`). 이제 옵션은 이름 전체로만 받고, 없는 옵션은 그 이름을 대며 거절한다
 
 ### 리팩터링
 
