@@ -97,6 +97,9 @@ protected:
     }
   }
 
+  // rmw_zenoh aborts a process that exits with its context still up.
+  static void TearDownTestSuite() { rclcpp::shutdown(); }
+
   void SetUp() override
   {
     static int n = 0;

@@ -71,6 +71,9 @@ protected:
     }
   }
 
+  // rmw_zenoh aborts a process that exits with its context still up.
+  static void TearDownTestSuite() { rclcpp::shutdown(); }
+
   void SetUp() override
   {
     node_ = std::make_shared<rclcpp::Node>("flux_part_test");

@@ -470,14 +470,20 @@ TEST_F(Ros, ASignalEndsATakeBlockingLoop)
     EXPECT_EXIT(
       {
         alarm(10);
-        flux::Subscription sub(*node_, topic("signal"), flux::QoS{}, {}, {});
-        std::thread([sig] {
-          std::this_thread::sleep_for(200ms);
-          std::raise(sig);
-        }).detach();
-        while (rclcpp::ok()) {
-          (void)sub.take_blocking();
+        {
+          flux::Subscription sub(*node_, topic("signal"), flux::QoS{}, {}, {});
+          std::thread([sig] {
+            std::this_thread::sleep_for(200ms);
+            std::raise(sig);
+          }).detach();
+          while (rclcpp::ok()) {
+            (void)sub.take_blocking();
+          }
         }
+        // exit() unloads the rmw under the threads of a participant still there.
+        ex_.reset();
+        node_.reset();
+        rclcpp::shutdown();
         std::exit(0);
       },
       ::testing::ExitedWithCode(0), "")

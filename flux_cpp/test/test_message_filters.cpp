@@ -96,6 +96,9 @@ protected:
     }
   }
 
+  // rmw_zenoh aborts a process that exits with its context still up.
+  static void TearDownTestSuite() { rclcpp::shutdown(); }
+
   void SetUp() override { node_ = std::make_shared<rclcpp::Node>("flux_mf_test"); }
 
   auto pub(const char * name, std::uint32_t count = 8) -> flux::Publisher

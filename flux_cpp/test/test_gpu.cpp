@@ -161,6 +161,7 @@ protected:
   }
   static void TearDownTestSuite()
   {
+    rclcpp::shutdown();  // rmw_zenoh aborts a process that exits with its context still up
     if (!readable_) {
       std::fputs("the kernel log is not readable without root; not judged by it\n", stderr);
       return;
