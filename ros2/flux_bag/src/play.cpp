@@ -1,6 +1,7 @@
 #include "flux/publisher.hpp"
 #include "flux_bag/flux_frame_cdr.hpp"
 #include "flux_bag/raw_meta.hpp"
+#include "flux_bag/rosbag2_compat.hpp"
 #include "flux_bag/spin_thread.hpp"
 
 #include <keyboard_handler/keyboard_handler.hpp>
@@ -75,21 +76,7 @@ auto parse(const std::vector<std::string> & args) -> Options
   o.storage = n["storage"].as<rosbag2_storage::StorageOptions>();
   const YAML::Node p = n["play"];
   YAML::convert<rosbag2_transport::PlayOptions>::decode(p, o.play);
-  // Jazzy's decoder leaves these out.
-  o.play.loop = p["loop"].as<bool>();
-  o.play.topic_remapping_options = p["topic_remapping_options"].as<std::vector<std::string>>();
-  o.play.publish_service_requests = p["publish_service_requests"].as<bool>();
-  o.play.service_requests_source =
-    static_cast<rosbag2_transport::ServiceRequestsSource>(p["service_requests_source"].as<int>());
-#if FLUX_ROSBAG2_MINOR >= 33
-  // Nor does 0.33's read these.
-  o.play.actions_to_filter = p["actions_to_filter"].as<std::vector<std::string>>();
-  o.play.exclude_actions_to_filter = p["exclude_actions_to_filter"].as<std::vector<std::string>>();
-  o.play.send_actions_as_client = p["send_actions_as_client"].as<bool>();
-  // shortcut: message_order orders the ROS topics only, the flux frames play by their receive
-  // time; fix when a bag needs flux frames played by send time.
-  o.play.message_order = static_cast<rosbag2_transport::MessageOrder>(p["message_order"].as<int>());
-#endif
+  flux_bag::rosbag2::decode_rest(p, o.play);
   return o;
 }
 

@@ -27,10 +27,6 @@ find_package(sensor_msgs REQUIRED)
 find_package(yaml_cpp_vendor REQUIRED)
 find_package(yaml-cpp REQUIRED)
 
-# rosbag2 0.33 (Lyrical) changed the cache and record options the code uses; it reads which by
-# this minor version.
-add_compile_definitions(FLUX_ROSBAG2_MINOR=${rosbag2_transport_VERSION_MINOR})
-
 # FluxFrame as record_flux stores it, for other recorders too.
 add_library(flux_bag_frames SHARED src/frame_encoder.cpp)
 target_include_directories(flux_bag_frames PUBLIC

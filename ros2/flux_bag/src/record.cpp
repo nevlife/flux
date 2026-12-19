@@ -4,6 +4,7 @@
 #include "flux/trace.h"
 #include "flux_bag/flux_frame_cdr.hpp"
 #include "flux_bag/frame_encoder.hpp"
+#include "flux_bag/rosbag2_compat.hpp"
 #include "flux_bag/spin_thread.hpp"
 #include "flux_bridge/tools.hpp"
 
@@ -216,21 +217,12 @@ public:
   }
 
   // With the writer's lock held, as rosbag2 counts.
-#if FLUX_ROSBAG2_MINOR >= 33
-  // rosbag2 0.33 tells whether the message went in.
-  auto push(std::shared_ptr<const rosbag2_storage::SerializedBagMessage> msg) -> bool override
+  auto push(std::shared_ptr<const rosbag2_storage::SerializedBagMessage> msg)
+    -> flux_bag::rosbag2::PushResult override
   {
-    const bool pushed = cache_->push(std::move(msg));
-    report();
-    return pushed;
+    const ReportAfter after{*this};
+    return cache_->push(std::move(msg));
   }
-#else
-  void push(std::shared_ptr<const rosbag2_storage::SerializedBagMessage> msg) override
-  {
-    cache_->push(std::move(msg));
-    report();
-  }
-#endif
 
   auto get_consumer_buffer() -> std::shared_ptr<rosbag2_cpp::cache::CacheBufferInterface> override
   {
@@ -245,6 +237,18 @@ public:
   void notify_data_ready() override { cache_->notify_data_ready(); }
 
 private:
+  // Reports after the push whatever push returns: one form for rosbag2's void and bool.
+  struct ReportAfter
+  {
+    explicit ReportAfter(ReportingCache & c) : cache(c) {}
+    ReportAfter(const ReportAfter &) = delete;
+    auto operator=(const ReportAfter &) -> ReportAfter & = delete;
+    ReportAfter(ReportAfter &&) = delete;
+    auto operator=(ReportAfter &&) -> ReportAfter & = delete;
+    ~ReportAfter() { cache.report(); }
+    ReportingCache & cache;
+  };
+
   void report()
   {
     const LostPerTopic & lost = LostIn::of(*cache_);
@@ -490,16 +494,10 @@ void run(Options & opt)
 {
   // As ros2 bag record (rosbag2_py's Recorder) makes it: the rmw's format unless one was asked
   // for, and a compressing writer for a compression mode.
-#if FLUX_ROSBAG2_MINOR >= 33
-  // rosbag2 0.33 deprecates rmw_serialization_format for output_serialization_format.
-  if (opt.record.output_serialization_format.empty()) {
-    opt.record.output_serialization_format = rmw_get_serialization_format();
+  std::string & format = flux_bag::rosbag2::output_format(opt.record);
+  if (format.empty()) {
+    format = rmw_get_serialization_format();
   }
-#else
-  if (opt.record.rmw_serialization_format.empty()) {
-    opt.record.rmw_serialization_format = rmw_get_serialization_format();
-  }
-#endif
   const auto losses = std::make_shared<CacheLosses>();
   std::shared_ptr<rosbag2_cpp::Writer> writer = make_writer(opt.record, losses);
   auto recorder =
