@@ -65,6 +65,45 @@ auto exiting() -> std::atomic<bool> &
   return on;
 }
 
+// Threads waiting for the GIL in flux code, which a PartitionedExecutor node thread lets in after
+// each rclpy callback. CPython forces a hand-over only after 5 ms without any switch, and a busy
+// rclpy thread drops and retakes the GIL more often than that, so a waiting thread can starve.
+class Turnstile
+{
+public:
+  void arrive()
+  {
+    const std::lock_guard<std::mutex> l(m_);
+    ++waiting_;
+  }
+
+  void enter()
+  {
+    {
+      const std::lock_guard<std::mutex> l(m_);
+      --waiting_;
+      ++entered_;
+    }
+    cv_.notify_all();
+  }
+
+  // With the GIL: gives it up until a waiting thread has taken it.
+  void step_aside();
+
+private:
+  std::mutex m_;
+  std::condition_variable cv_;
+  int waiting_ = 0;
+  std::uint64_t entered_ = 0;
+};
+
+// Never destroyed: a daemon thread may still wait in it as the process exits.
+auto turnstile() -> Turnstile &
+{
+  static auto * t = new Turnstile;  // NOLINT(cppcoreguidelines-owning-memory)
+  return *t;
+}
+
 // Before 3.14, a thread that takes the GIL back while Python finalizes is ended by pthread_exit,
 // which aborts as it unwinds through noexcept frames. 3.14 parks the thread; so does this. A thread
 // already waiting for the GIL when finalization begins would still be ended, so before_exit()
@@ -79,7 +118,9 @@ void take_gil_back(PyThreadState * ts)
       pause();
     }
   }
+  turnstile().arrive();
   PyEval_RestoreThread(ts);
+  turnstile().enter();
   flux_trace_py_gil(1);
   regaining().fetch_sub(1);
 }
@@ -118,6 +159,20 @@ public:
 private:
   PyThreadState * ts_;
 };
+
+// The GIL comes back after the mutex is let go, as the thread that took it needs the mutex to say
+// so.
+void Turnstile::step_aside()
+{
+  std::unique_lock<std::mutex> l(m_);
+  if (waiting_ == 0) {
+    return;
+  }
+  const std::uint64_t seen = entered_;
+  const Unlocked unlocked;
+  cv_.wait(l, [&] { return entered_ != seen; });
+  l.unlock();
+}
 
 // Runs f without the GIL, as a wait on a stream must: work queued on it may need the GIL. Not on
 // the way out, where taking the GIL back would park this thread for good.
@@ -1251,68 +1306,15 @@ private:
   PyThreadState * outer_;
 };
 
-// Threads in serve() waiting for the GIL, which a PartitionedExecutor node thread lets in after
-// each rclpy callback. CPython forces a hand-over only after 5 ms without any switch, and a busy
-// rclpy thread drops and retakes the GIL more often than that, so a waiting thread can starve.
-class Turnstile
-{
-public:
-  void arrive()
-  {
-    const std::lock_guard<std::mutex> l(m_);
-    ++waiting_;
-  }
-
-  void enter()
-  {
-    {
-      const std::lock_guard<std::mutex> l(m_);
-      --waiting_;
-      ++entered_;
-    }
-    cv_.notify_all();
-  }
-
-  // With the GIL: gives it up until a waiting thread has taken it. The GIL comes back after the
-  // mutex is let go, as the thread that took it needs the mutex to say so.
-  void step_aside()
-  {
-    std::unique_lock<std::mutex> l(m_);
-    if (waiting_ == 0) {
-      return;
-    }
-    const std::uint64_t seen = entered_;
-    const Unlocked unlocked;
-    cv_.wait(l, [&] { return entered_ != seen; });
-    l.unlock();
-  }
-
-private:
-  std::mutex m_;
-  std::condition_variable cv_;
-  int waiting_ = 0;
-  std::uint64_t entered_ = 0;
-};
-
-// Never destroyed: a daemon thread may still wait in it as the process exits.
-auto turnstile() -> Turnstile &
-{
-  static auto * t = new Turnstile;  // NOLINT(cppcoreguidelines-owning-memory)
-  return *t;
-}
-
 // The GIL for a callback under serve(). Under dispatch() the caller holds it already.
 class Held
 {
 public:
   Held() noexcept : ts_(std::exchange(released(), nullptr))
   {
-    if (ts_ == nullptr) {
-      return;
+    if (ts_ != nullptr) {
+      take_gil_back(ts_);
     }
-    turnstile().arrive();
-    take_gil_back(ts_);
-    turnstile().enter();
   }
   ~Held()
   {
