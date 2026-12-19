@@ -497,7 +497,13 @@ def test_a_qos_override_sets_the_recorder_subscription_of_a_ros_topic(node, tmp_
     )
     rec = record(bag, "--topics", k, topic, "--qos-profile-overrides-path", str(overrides))
     deadline = time.monotonic() + 10
-    while ros_pub.get_subscription_count() == 0 or pub.subscriber_count == 0:
+
+    def recorder_seen():
+        # rmw gives an endpoint before the name of its node: _NODE_NAME_UNKNOWN_ until then.
+        subs = node.get_subscriptions_info_by_topic(topic)
+        return len(subs) == 1 and subs[0].node_name != "_NODE_NAME_UNKNOWN_"
+
+    while not recorder_seen() or pub.subscriber_count == 0:
         assert time.monotonic() < deadline, "the recorder did not take both topics within 10 s"
         time.sleep(0.05)
     (sub,) = node.get_subscriptions_info_by_topic(topic)
