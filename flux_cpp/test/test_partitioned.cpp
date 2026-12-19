@@ -414,7 +414,30 @@ TEST_F(Partitioned, RemoveNodeEndsItsThreadsBeforeItReturns)
   auto other = std::make_shared<rclcpp::Node>("flux_part_removed");
   auto g = other->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
   std::atomic<int> ticks{0};
-  auto timer = other->create_wall_timer(1ms, [&] { ++ticks; }, g);
+  std::atomic<bool> exited{false};
+  struct OnExit
+  {
+    std::atomic<bool> * flag = nullptr;
+    OnExit() = default;
+    OnExit(const OnExit &) = delete;
+    auto operator=(const OnExit &) -> OnExit & = delete;
+    OnExit(OnExit &&) = delete;
+    auto operator=(OnExit &&) -> OnExit & = delete;
+    ~OnExit()
+    {
+      if (flag != nullptr) {
+        *flag = true;
+      }
+    }
+  };
+  auto timer = other->create_wall_timer(
+    1ms,
+    [&] {
+      thread_local OnExit mark;
+      mark.flag = &exited;
+      ++ticks;
+    },
+    g);
   flux::PartitionedExecutor ex;
   ex.add_node(node_);
   ex.add_node(other);
@@ -422,7 +445,10 @@ TEST_F(Partitioned, RemoveNodeEndsItsThreadsBeforeItReturns)
   ASSERT_TRUE(eventually([&] { return ticks > 0; }));
   const std::size_t before = threads();
   ex.remove_node(other);
-  EXPECT_EQ(threads(), before - 2);
+  EXPECT_TRUE(exited) << "the group's thread was still running when remove_node returned";
+  // The kernel lists a joined thread in /proc/self/task until it has finished exiting, a moment
+  // after the join returns (seen under load, 2026-12-19).
+  EXPECT_TRUE(eventually([&] { return threads() == before - 2; }));
   const int after = ticks;
   std::this_thread::sleep_for(150ms);
   EXPECT_EQ(ticks, after);
