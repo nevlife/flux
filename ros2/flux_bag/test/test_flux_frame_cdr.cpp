@@ -73,7 +73,13 @@ TEST(FluxFrameCdr, MatchesRmwByteForByte)
 
   std::vector<std::uint8_t> ours(flux_bag::FluxFrameCdr::size(f));
   flux_bag::FluxFrameCdr::write(f, ours.data());
-  EXPECT_EQ(ours, rmw_bytes(m));
+  std::vector<std::uint8_t> theirs = rmw_bytes(m);
+  ASSERT_EQ(theirs.size(), ours.size());
+  // Padding, after flux_topic and after meta: ours is 0, Jazzy's Fast CDR leaves it unset.
+  for (const std::size_t i : {34, 35, 58, 59}) {
+    theirs[i] = 0;
+  }
+  EXPECT_EQ(ours, theirs);
 }
 
 TEST(FluxFrameCdr, DeserializesWithEmptyStringsAndSequences)

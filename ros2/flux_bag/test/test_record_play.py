@@ -778,13 +778,14 @@ def compressed_values(bag):
 
 # rosbag2's writer keeps a message after write() returns, in its cache and its compression queue:
 # each frame's bytes must still be its own when it reaches the file. A burst of large frames keeps
-# them there long enough for a reused buffer to show.
+# them there long enough for a reused buffer to show. A slot per frame: with fewer, a recorder thread
+# scheduled after the burst found only the last slots' frames.
 @pytest.mark.parametrize("mode", ["file", "message"])
 def test_a_compressed_bag_holds_every_frame_and_plays_back(node, tmp_path, mode):
     k = key(f"compressed_{mode}")
     bag = str(tmp_path / "bag")
     size = 1 << 18
-    pub = flux.Publisher(node, k, fingerprint=FINGERPRINT, slot_size=size + 4096, slot_count=8)
+    pub = flux.Publisher(node, k, fingerprint=FINGERPRINT, slot_size=size + 4096, slot_count=40)
     rec = record(bag, "--topics", k, "--compression-mode", mode, "--compression-format", "zstd")
     time.sleep(0.5)
     for i in range(40):
