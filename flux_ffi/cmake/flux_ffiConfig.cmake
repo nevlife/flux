@@ -1,6 +1,8 @@
 # flux::ffi links the shared library, so uprobe tools find libflux_ffi.so in the
 # process's maps. flux::ffi_static is the static archive.
 get_filename_component(_flux_prefix "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
+# flux_ffi_PARKER_FALLBACK: whether the library was built with the parker threads reopened.
+include("${CMAKE_CURRENT_LIST_DIR}/flux_ffiOptions.cmake")
 
 if(NOT TARGET flux::ffi)
   file(STRINGS "${_flux_prefix}/include/flux.h" _flux_abi REGEX "^#define FLUX_ABI_VERSION ")

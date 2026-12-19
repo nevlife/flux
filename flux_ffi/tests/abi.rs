@@ -74,7 +74,11 @@ fn channel() {
 
 #[test]
 fn executor() {
-    run_in("executor", &[&[], &[("FLUX_DISABLE_FUTEX_WAITV", "1")]]);
+    if cfg!(feature = "parker-fallback") {
+        run_in("executor", &[&[], &[("FLUX_DISABLE_FUTEX_WAITV", "1")]]);
+    } else {
+        run("executor");
+    }
 }
 
 #[test]

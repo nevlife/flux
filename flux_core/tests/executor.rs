@@ -27,8 +27,11 @@ fn executor<'a>() -> Executor<'a> {
 
 const DISABLE_FUTEX_WAITV_ENV: &str = "FLUX_DISABLE_FUTEX_WAITV";
 
+/// The parker threads are closed unless this feature reopens them (src/executor.rs).
+const PARKER_FALLBACK: bool = cfg!(feature = "parker-fallback");
+
 fn forced_fallback() -> bool {
-    std::env::var_os(DISABLE_FUTEX_WAITV_ENV).is_some()
+    PARKER_FALLBACK && std::env::var_os(DISABLE_FUTEX_WAITV_ENV).is_some()
 }
 
 /// Thread ids, sorted.
@@ -53,7 +56,7 @@ fn alone_on_the_fallback(test: &str) -> bool {
     if std::env::var_os(ALONE_ENV).is_some() {
         return true;
     }
-    if !forced_fallback() {
+    if PARKER_FALLBACK && !forced_fallback() {
         let out = Command::new(std::env::current_exe().unwrap())
             .args([test, "--exact"])
             .env(DISABLE_FUTEX_WAITV_ENV, "1")
@@ -1281,7 +1284,7 @@ fn a_reattach_moves_the_parker_without_a_new_thread() {
 // every test, on parker threads.
 #[test]
 fn every_test_again_on_the_parker_fallback() {
-    if forced_fallback() {
+    if !PARKER_FALLBACK || forced_fallback() {
         return;
     }
     let out = Command::new(std::env::current_exe().unwrap())

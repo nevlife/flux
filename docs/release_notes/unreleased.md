@@ -69,7 +69,7 @@
 
 * flux 컨테이너(`flux_components`의 `component_container`)에 다른 ABI의 flux로 빌드한 컴포넌트를 올리면, ABI 검사가 컨테이너의 값으로 비교되어 통과했다. 이제 컴포넌트가 자기 헤더의 값으로 검사해 `flux::Error`(`Status::Mismatch`)로 거절된다
 
-* `FLUX_ARENA_BYTES`에 숫자가 아닌 값(`16G` 등)을 주면 arena가 아무 말 없이 꺼졌다. 이제 메시지를 남기고 기본값을 쓴다. seccomp가 `futex_waitv`를 막아 executor 생성이 실패할 때, 오류가 `FLUX_DISABLE_FUTEX_WAITV=1`을 알려 준다
+* `FLUX_ARENA_BYTES`에 숫자가 아닌 값(`16G` 등)을 주면 arena가 아무 말 없이 꺼졌다. 이제 메시지를 남기고 기본값을 쓴다. seccomp가 `futex_waitv`를 막아 executor 생성이 실패할 때, 오류가 그 호출을 profile에서 허용하라고 알려 준다
 
 * Python `Builder`가 빈 슬롯이 없을 때(`NullWriter`) `adopt__<name>`에서 `AttributeError`를 냈다. 이제 쓰지 않고 `False`를 돌려준다
 * Python에서 flux가 스스로 배열이 GPU에 있는지 볼 때 `Frame`의 `__cuda_array_interface__`를 읽어, 그 frame의 슬롯을 `Frame` 객체가 사라질 때까지 붙잡았다
@@ -314,10 +314,12 @@
 
 22. QoS `max_borrow`의 기본값이 1에서 4가 되었다(C, C++, Python, flux_wrapper). 기본값은 넉넉하게 두고 튜닝할 때 줄인다. flux_wrapper의 기본값은 flux QoS의 기본값을 따른다. flux_wrapper는 발행자 슬롯을 `max_borrow + 1` 이상으로 요구하므로, `slot_count`를 4 이하로 준 발행자는 기본값의 구독에서 거절된다. 전처럼 하나만 쥐려면 1을 준다.
 
-   ```cpp
-   // 전
-   flux_wrapper::SubscriptionOptions o;  // max_borrow 1
-   // 후
-   flux_wrapper::SubscriptionOptions o;
-   o.max_borrow = 1;
-   ```
+    ```cpp
+    // 전
+    flux_wrapper::SubscriptionOptions o;  // max_borrow 1
+    // 후
+    flux_wrapper::SubscriptionOptions o;
+    o.max_borrow = 1;
+    ```
+
+23. Linux 5.16 이상(`futex_waitv`)을 요구한다. 그보다 오래된 커널에서는 구독마다 대기 스레드를 두는 방식으로 동작했지만, 이제 executor 생성이 `Unsupported`(C `FLUX_UNSUPPORTED`, C++ `flux::Error`, Python `flux.Error`)로 실패하고 메시지가 "Linux 5.16 or later"를 적는다. 환경 변수 `FLUX_DISABLE_FUTEX_WAITV`도 읽지 않는다. 커널 5.15 이하인 JetPack 5와 6의 Jetson Orin은 지원하지 않는다. 커널을 5.16 이상으로 올린다(Jetson은 JetPack 7.2).

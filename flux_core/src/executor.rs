@@ -27,6 +27,10 @@ pub const MAX_DRAIN: u32 = 64;
 pub const DEFAULT_TICK_NS: i64 = 100_000_000;
 /// How long a binding's executor runs one side, ROS or flux, before the other gets its turn.
 pub const DEFAULT_TURN_NS: i64 = 1_000_000;
+/// The parker threads, a thread per source, that served a kernel without `futex_waitv`. Closed
+/// since 2026-12-19 (user decision): flux needs Linux 5.16. The `parker-fallback` feature reopens
+/// them, and with them `DISABLE_FUTEX_WAITV_ENV`.
+pub(crate) const PARKER_FALLBACK: bool = cfg!(feature = "parker-fallback");
 /// Set, it makes `Executor::new` choose the parker threads a kernel below 5.16 runs: the tests'
 /// way onto the fallback on a newer kernel.
 const DISABLE_FUTEX_WAITV_ENV: &str = "FLUX_DISABLE_FUTEX_WAITV";
@@ -358,9 +362,10 @@ pub struct Executor<'a> {
     on_pass: Option<Box<dyn FnMut() -> Result<()> + Send + 'a>>,
 }
 
-/// False below Linux 5.16, or when forced by `DISABLE_FUTEX_WAITV_ENV`.
+/// False below Linux 5.16, or when forced by `DISABLE_FUTEX_WAITV_ENV`; refused there while the
+/// parkers are closed.
 fn merged_wait() -> Result<bool> {
-    if std::env::var_os(DISABLE_FUTEX_WAITV_ENV).is_some() {
+    if PARKER_FALLBACK && std::env::var_os(DISABLE_FUTEX_WAITV_ENV).is_some() {
         return Ok(false);
     }
     // A word that is not its expected value returns at once, so this only asks whether the call
@@ -370,11 +375,12 @@ fn merged_wait() -> Result<bool> {
         return Ok(true);
     };
     match e.raw_os_error() {
-        Some(libc::ENOSYS) => Ok(false),
+        Some(libc::ENOSYS) if PARKER_FALLBACK => Ok(false),
+        Some(libc::ENOSYS) => Err(Error::Unsupported(
+            "flux needs futex_waitv, Linux 5.16 or later; this kernel does not have it".into(),
+        )),
         Some(libc::EPERM) => Err(Error::Unsupported(
-            "futex_waitv is forbidden here (a seccomp profile): allow it, or set \
-             FLUX_DISABLE_FUTEX_WAITV=1 for a thread per source"
-                .into(),
+            "futex_waitv is forbidden here (a seccomp profile): flux needs it, allow it".into(),
         )),
         _ => Err(Error::io("futex_waitv", "executor", e)),
     }
@@ -857,7 +863,7 @@ mod trace_events {
 
 #[cfg(test)]
 mod refused_wait {
-    use super::{merged_wait, thread};
+    use super::{PARKER_FALLBACK, merged_wait, thread};
     use crate::error::Error;
 
     /// Filters only the calling thread, which ends with the test.
@@ -910,8 +916,13 @@ mod refused_wait {
     }
 
     #[test]
-    fn a_missing_futex_waitv_takes_the_parkers() {
-        assert!(!probe_refused_with(libc::ENOSYS).unwrap());
+    fn a_missing_futex_waitv_is_refused_while_the_parkers_are_closed() {
+        let r = probe_refused_with(libc::ENOSYS);
+        if PARKER_FALLBACK {
+            assert!(!r.unwrap());
+        } else {
+            assert!(matches!(r, Err(Error::Unsupported(m)) if m.contains("Linux 5.16")));
+        }
     }
 
     #[test]

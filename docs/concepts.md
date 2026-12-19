@@ -130,4 +130,4 @@ fork한 자식 프로세스에서는 상속받은 채널이 사용 불가능하�
 
 - 메모리 정책은 C++ `flux::MemoryPolicy::Precommit`·`Lock`, Python `memory="precommit"`·`"lock"`, C `FLUX_MEMORY_PRECOMMIT`·`FLUX_MEMORY_LOCK`이다. `Precommit`은 페이지를 만들 때 잡고, `Lock`은 잡은 뒤 RAM에 잠근다. 요청한 대로 되지 않으면 생성이 실패한다.
 - Docker 기본 seccomp와 `--ipc` private, host 설정에서 동작을 확인했다. 컨테이너 사이의 채널 공유는 지원하지 않는다.
-- seccomp profile이 `futex_waitv`(Linux 5.16)를 막으면 executor 생성이 `Unsupported`로 실패한다. profile에서 허용하거나, 환경 변수 `FLUX_DISABLE_FUTEX_WAITV=1`로 구독마다 대기 스레드를 하나 두는 방식을 쓴다. 5.16보다 오래된 커널은 자동으로 그 방식을 쓴다.
+- executor는 `futex_waitv`(Linux 5.16)로 기다린다. 5.16보다 오래된 커널이거나 seccomp profile이 이 호출을 막으면 executor 생성이 `Unsupported`로 실패한다. 막힌 경우에는 profile에서 허용한다.

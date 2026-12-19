@@ -63,17 +63,21 @@ if(BUILD_TESTING)
     target_compile_options(${t} PRIVATE -Wall -Wextra -Werror)
   endforeach()
   target_link_libraries(test_partitioned ${rclcpp_lifecycle_TARGETS})
+  target_compile_definitions(test_executor PRIVATE
+    FLUX_PARKER_FALLBACK=$<BOOL:${flux_ffi_PARKER_FALLBACK}>)
   target_compile_definitions(test_gpu PRIVATE
     FLUX_KERNEL_LOG="${CMAKE_CURRENT_SOURCE_DIR}/../scripts/kernel_log.sh")
-  # Again on the parker threads a kernel below 5.16 waits with.
-  foreach(t test_executor test_ros test_partitioned)
-    set(_result ${AMENT_TEST_RESULTS_DIR}/${PROJECT_NAME}/${t}_parked.gtest.xml)
-    ament_add_test(${t}_parked
-      COMMAND $<TARGET_FILE:${t}> --gtest_output=xml:${_result}
-      RESULT_FILE ${_result}
-      TIMEOUT 120
-      ENV FLUX_DISABLE_FUTEX_WAITV=1)
-  endforeach()
+  # Again on the parker threads a kernel below 5.16 waits with, while flux_ffi has them reopened.
+  if(flux_ffi_PARKER_FALLBACK)
+    foreach(t test_executor test_ros test_partitioned)
+      set(_result ${AMENT_TEST_RESULTS_DIR}/${PROJECT_NAME}/${t}_parked.gtest.xml)
+      ament_add_test(${t}_parked
+        COMMAND $<TARGET_FILE:${t}> --gtest_output=xml:${_result}
+        RESULT_FILE ${_result}
+        TIMEOUT 120
+        ENV FLUX_DISABLE_FUTEX_WAITV=1)
+    endforeach()
+  endif()
   # Deadline arithmetic in the headers must not overflow; this makes an overflow abort the test.
   target_compile_options(test_channel PRIVATE
     -fsanitize=signed-integer-overflow -fno-sanitize-recover=signed-integer-overflow)

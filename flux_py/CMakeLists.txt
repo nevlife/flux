@@ -56,13 +56,17 @@ if(BUILD_TESTING)
       test_arena
       test_doc_examples)
     ament_add_pytest_test(${t} test/${t}.py TIMEOUT 120
-      ENV FLUX_EXIT_DELAY=$<TARGET_FILE:flux_exit_delay>)
+      ENV FLUX_EXIT_DELAY=$<TARGET_FILE:flux_exit_delay>
+      FLUX_TEST_PARKER_FALLBACK=${flux_ffi_PARKER_FALLBACK})
   endforeach()
-  # Again on the parker threads a kernel below 5.16 waits with.
-  foreach(t test_executor test_partitioned)
-    ament_add_pytest_test(${t}_parked test/${t}.py TIMEOUT 120
-      ENV FLUX_EXIT_DELAY=$<TARGET_FILE:flux_exit_delay> FLUX_DISABLE_FUTEX_WAITV=1)
-  endforeach()
+  # Again on the parker threads a kernel below 5.16 waits with, while flux_ffi has them reopened.
+  if(flux_ffi_PARKER_FALLBACK)
+    foreach(t test_executor test_partitioned)
+      ament_add_pytest_test(${t}_parked test/${t}.py TIMEOUT 120
+        ENV FLUX_EXIT_DELAY=$<TARGET_FILE:flux_exit_delay> FLUX_DISABLE_FUTEX_WAITV=1
+        FLUX_TEST_PARKER_FALLBACK=ON)
+    endforeach()
+  endif()
 endif()
 
 ament_package()

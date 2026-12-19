@@ -26,6 +26,9 @@ pub(crate) fn in_storm(test: &str) -> bool {
     }
     // Once on each executor wait: the merged one, then the parker threads.
     for parked in [false, true] {
+        if parked && !crate::executor::PARKER_FALLBACK {
+            continue;
+        }
         let mut child = Command::new(std::env::current_exe().unwrap());
         child
             .args([test, "--exact", "--test-threads=1"])

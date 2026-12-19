@@ -40,7 +40,7 @@ Jetson은 CPU와 GPU가 메모리를 공유한다. flux는 공유 메모리 슬�
 
 ## 지원 환경
 
-- Linux, ROS 2 Jazzy, Lyrical
+- Linux 5.16 이상(`futex_waitv`), ROS 2 Jazzy, Lyrical. 커널 5.15 이하인 JetPack 5와 6의 Jetson Orin은 지원하지 않는다
 - C++17, Python 3(numpy 1.x, 2.x)
 - colcon, CMake 3.16 이상, rustup
 - GPU(선택): Jetson Orin, Thor(JetPack 7.2), VMM과 POSIX fd를 지원하는 외장 GPU

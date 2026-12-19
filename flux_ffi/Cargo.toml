@@ -13,5 +13,9 @@ crate-type = ["rlib", "staticlib", "cdylib"]
 flux_core = { path = "../flux_core" }
 flux_gen = { path = "../flux_gen" }
 
+[features]
+# Reopens the parker threads for a kernel without futex_waitv (closed, flux_core executor.rs).
+parker-fallback = ["flux_core/parker-fallback"]
+
 [lints]
 workspace = true

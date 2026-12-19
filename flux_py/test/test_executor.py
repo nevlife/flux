@@ -76,6 +76,10 @@ def parker_threads():
     return count
 
 
+# Whether flux_ffi was built with the parker threads reopened (FLUX_PARKER_FALLBACK).
+REOPENED = os.environ.get("FLUX_TEST_PARKER_FALLBACK") == "ON"
+
+
 # test_executor_parked runs this file again with FLUX_DISABLE_FUTEX_WAITV set: the fallback a
 # kernel below 5.16 takes.
 def test_the_wait_takes_the_path_the_environment_chose(node):
@@ -85,7 +89,35 @@ def test_the_wait_takes_the_path_the_environment_chose(node):
     ex.add(flux.Subscription(node, topic("path"), callback=lambda v: got.append(bytes(v))))
     pub.publish(b"x")
     assert spin_until(ex, lambda: got == [b"x"])
-    assert (parker_threads() > 0) == ("FLUX_DISABLE_FUTEX_WAITV" in os.environ)
+    assert (parker_threads() > 0) == ("FLUX_DISABLE_FUTEX_WAITV" in os.environ and REOPENED)
+
+
+# Filters the main thread before any other starts: futex_waitv answers ENOSYS as on a kernel below
+# 5.16. 449 is its number on x86_64 and arm64 alike.
+NO_FUTEX_WAITV = """
+import ctypes, errno, struct
+import flux
+code = [(0x20, 0, 0, 0), (0x15, 0, 1, 449), (0x06, 0, 0, 0x00050000 | errno.ENOSYS),
+        (0x06, 0, 0, 0x7FFF0000)]
+filt = ctypes.create_string_buffer(b"".join(struct.pack("HBBI", *c) for c in code))
+prog = struct.pack("HxxxxxxP", len(code), ctypes.addressof(filt))
+libc = ctypes.CDLL(None, use_errno=True)
+assert libc.prctl(38, 1, 0, 0, 0) == 0  # PR_SET_NO_NEW_PRIVS
+assert libc.prctl(22, 2, ctypes.c_char_p(prog), 0, 0) == 0  # PR_SET_SECCOMP, FILTER
+try:
+    flux.Executor()
+except flux.Error as e:
+    print(e.status == flux.Status.UNSUPPORTED, e)
+"""
+
+
+@pytest.mark.skipif(REOPENED, reason="flux_ffi has the parker threads reopened")
+def test_a_kernel_without_futex_waitv_is_refused_by_its_requirement():
+    out = subprocess.run(
+        [sys.executable, "-c", NO_FUTEX_WAITV], capture_output=True, text=True, timeout=30
+    )
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.startswith("True ") and "Linux 5.16" in out.stdout
 
 
 def test_frames_reach_the_callback_without_ros(node):

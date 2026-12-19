@@ -311,7 +311,7 @@ string ros_type          # fingerprint가 가리키는 설치된 타입(sensor_m
 | 압축 큐 | `--compression-mode message`에서 압축이 따라가지 못하면 rosbag2가 압축 큐(`--compression-queue-size`, 기본 1)를 넘는 메시지를 버린다. flux 프레임도 같다 |
 | 시각 | send 시각과 header stamp는 commit 시각, recv 시각은 take 시각이다 |
 | 일시정지 | `~/pause`, `~/resume` 서비스와 키보드(rosbag2와 같다). 노드 이름은 `--node-name`(기본 `rosbag2_recorder`)이다 |
-| 저장 형식 | `-s`가 없으면 rosbag2 기본값이다(Jazzy는 mcap, Humble은 sqlite3) |
+| 저장 형식 | `-s`가 없으면 rosbag2 기본값이다(Jazzy와 Lyrical은 mcap) |
 | 무손실 압축 | `-s mcap --storage-preset-profile zstd_fast`는 mcap chunk를 zstd로 압축한다. `--compression-mode file`은 파일을 닫을 때 zstd 등으로 압축한다. 둘 다 flux 채널과 ROS 토픽에 모두 적용된다. 읽는 쪽(`play_flux`, `convert_flux`, `ros2 bag play`)은 옵션 없이 읽는다 |
 | 이미지 압축 | 녹화기는 프레임을 바꾸지 않고 슬롯의 bytes 그대로 저장한다. 압축한 이미지를 녹화하려면 압축한 결과를 따로 flux 채널로 발행하고 그 채널을 녹화한다 |
 | aux | 채널을 `aux_size`와 함께 생성했으면 프레임마다 meta 끝에 채널의 `aux_size`와 그 프레임의 aux bytes를 담는다. aux를 쓰지 않은 프레임도 `aux_size`는 담는다 |

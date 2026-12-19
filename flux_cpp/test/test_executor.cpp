@@ -2,9 +2,15 @@
 #include "flux/detail/subscriber.hpp"
 
 #include <gtest/gtest.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -100,13 +106,49 @@ TEST_F(ExecutorTest, TheWaitTakesThePathTheEnvironmentChose)
   ex.add(f);
   ex.dispatch();
   ex.wait_for_work(0);
-  const bool parked = std::getenv("FLUX_DISABLE_FUTEX_WAITV") != nullptr;
+  const bool parked = FLUX_PARKER_FALLBACK && std::getenv("FLUX_DISABLE_FUTEX_WAITV") != nullptr;
   // A parker names itself once it runs.
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
   while (parked && parker_threads() == 0 && std::chrono::steady_clock::now() < deadline) {
     std::this_thread::yield();
   }
   EXPECT_EQ(parker_threads() > 0, parked);
+}
+
+// Filters only the calling thread, which ends with the test: futex_waitv answers ENOSYS as on a
+// kernel below 5.16.
+void lose_futex_waitv()
+{
+  std::array<sock_filter, 4> filter{{
+    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 0),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_futex_waitv, 0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+  }};
+  const sock_fprog prog{filter.size(), filter.data()};
+  // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): prctl is the only way in.
+  ASSERT_EQ(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+  ASSERT_EQ(prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog), 0);
+  // NOLINTEND(cppcoreguidelines-pro-type-vararg)
+}
+
+TEST(ExecutorRefusal, AKernelWithoutFutexWaitvIsRefusedByItsRequirement)
+{
+  if (FLUX_PARKER_FALLBACK) {
+    GTEST_SKIP() << "flux_ffi has the parker threads reopened";
+  }
+  std::optional<flux::Error> refused;
+  std::thread([&] {
+    lose_futex_waitv();
+    try {
+      const flux::detail::Executor ex;
+    } catch (const flux::Error & e) {
+      refused = e;
+    }
+  }).join();
+  ASSERT_TRUE(refused.has_value());
+  EXPECT_EQ(refused->status(), flux::Status::Unsupported);
+  EXPECT_NE(std::string(refused->what()).find("Linux 5.16"), std::string::npos) << refused->what();
 }
 
 // The executor sleeps on the subscription's watch, which the publisher coming up wakes: with a

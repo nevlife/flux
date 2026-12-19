@@ -16,12 +16,22 @@ endif()
 set(WORKSPACE ${CMAKE_CURRENT_SOURCE_DIR}/..)
 set(CARGO_DIR ${CMAKE_CURRENT_BINARY_DIR}/cargo)
 
+# Closed since 2026-12-19: flux needs futex_waitv (Linux 5.16). ON reopens the parker threads, and
+# find_package(flux_ffi) passes the answer on as flux_ffi_PARKER_FALLBACK.
+option(FLUX_PARKER_FALLBACK "parker threads for a kernel without futex_waitv" OFF)
+set(cargo_features)
+if(FLUX_PARKER_FALLBACK)
+  set(cargo_features --features flux_ffi/parker-fallback)
+endif()
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/flux_ffiOptions.cmake
+  "set(flux_ffi_PARKER_FALLBACK ${FLUX_PARKER_FALLBACK})\n")
+
 # Always runs; cargo decides what is out of date. MAKEFLAGS and MFLAGS name make's jobserver pipes,
 # which a custom target's command does not inherit.
 add_custom_target(flux_c_cargo ALL
   COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS
     CARGO_TARGET_DIR=${CARGO_DIR} PATH=${cargo_home}/bin:$ENV{PATH}
-    ${CARGO} build --release --locked -p flux_ffi -p flux_heaphook
+    ${CARGO} build --release --locked -p flux_ffi -p flux_heaphook ${cargo_features}
   WORKING_DIRECTORY ${WORKSPACE}
   USES_TERMINAL
   COMMENT "cargo build flux_ffi")
@@ -45,7 +55,7 @@ include(CMakePackageConfigHelpers)
 write_basic_package_version_file(${CMAKE_CURRENT_BINARY_DIR}/flux_ffiConfigVersion.cmake
   COMPATIBILITY SameMinorVersion)
 install(FILES cmake/flux_ffiConfig.cmake ${CMAKE_CURRENT_BINARY_DIR}/flux_ffiConfigVersion.cmake
-  DESTINATION share/flux_ffi/cmake)
+  ${CMAKE_CURRENT_BINARY_DIR}/flux_ffiOptions.cmake DESTINATION share/flux_ffi/cmake)
 
 include(CTest)
 if(BUILD_TESTING)
