@@ -30,8 +30,10 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
+#include <typeinfo>
 #include <utility>
 #include <vector>
 
@@ -1846,6 +1848,14 @@ NB_MODULE(_flux, m)
       PyErr_SetString(usage.ptr(), e.what());
     } catch (const flux_py::ArgumentError & e) {
       PyErr_SetString(invalid.ptr(), e.what());
+    } catch (const std::logic_error & e) {
+      // flux_cpp reports a call the state does not allow (take on a served subscription, two
+      // threads, a fork's child) as a plain std::logic_error; its standard subclasses go on to
+      // nanobind's own mapping.
+      if (typeid(e) != typeid(std::logic_error)) {
+        throw;
+      }
+      PyErr_SetString(usage.ptr(), e.what());
     }
   });
 

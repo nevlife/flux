@@ -169,7 +169,7 @@ def test_a_subscription_an_executor_serves_refuses_take(node):
     ex.add(sub)
     pub.publish(b"x")
     assert spin_until(ex, lambda: got == [b"x"])
-    with pytest.raises(RuntimeError, match="executor serves"):
+    with pytest.raises(flux.UsageError, match="executor serves"):
         sub.take()
 
 
@@ -319,7 +319,7 @@ def test_misuse_is_refused(node):
     t = threading.Thread(target=ex.spin)
     t.start()
     time.sleep(0.05)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(flux.UsageError):
         ex.add(flux.Subscription(node, topic("late"), callback=print))
     ex.cancel()
     t.join()

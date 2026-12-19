@@ -275,8 +275,10 @@ def test_a_subscription_inherited_across_fork_refuses_to_wait(node):
     if pid == 0:
         try:
             sub.take_blocking()
-        except RuntimeError:
+        except flux.UsageError:
             os._exit(0)
+        except BaseException:  # the child must not go on into pytest
+            os._exit(2)
         os._exit(1)
     _, status = os.waitpid(pid, 0)
     assert os.waitstatus_to_exitcode(status) == 0
@@ -498,7 +500,7 @@ def test_a_second_thread_in_one_subscription_is_refused(node):
     t = threading.Thread(target=sub.take_blocking, kwargs={"timeout_sec": 0.3})
     t.start()
     time.sleep(0.05)
-    with pytest.raises(RuntimeError, match="two threads"):
+    with pytest.raises(flux.UsageError, match="two threads"):
         sub.take()
     t.join()
     assert sub.take() is None
