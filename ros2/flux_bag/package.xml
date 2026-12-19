@@ -23,6 +23,7 @@
   <depend>rosbag2_cpp</depend>
   <depend>rosbag2_storage</depend>
   <depend>rosbag2_transport</depend>
+  <depend>rosgraph_msgs</depend>
   <depend>sensor_msgs</depend>
   <depend>yaml_cpp_vendor</depend>
 
@@ -39,7 +40,6 @@
   <test_depend>rosbag2_interfaces</test_depend>
   <test_depend>rosbag2_py</test_depend>
   <test_depend>rosbag2_storage_mcap</test_depend>
-  <test_depend>rosgraph_msgs</test_depend>
   <test_depend>std_msgs</test_depend>
 
   <export>

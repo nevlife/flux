@@ -336,7 +336,7 @@ ros2 bag play_flux [ros2 bag play의 옵션]
 | `--remap` | 채널 이름에도 player 노드의 remap 규칙을 적용한다 |
 | `--start-offset`, `-d`, `--playback-duration`, `--playback-until-sec`, `--playback-until-nsec` | ROS 토픽과 같은 시작 시각과 끝 시각을 쓴다. `-d`는 첫 회차 앞에서만 기다린다 |
 | bag 경로, `-i`, `-s`, `--storage-config-file` | bag 하나만 받는다. `-i`를 두 번 이상 주면 거절한다 |
-| `--clock` | player의 시계를 주어진 주기로 `/clock`에 발행한다. 이 시계는 flux 채널의 시계와 같은 시점에 시작하므로, `/clock`은 flux 프레임이 나가는 시각과 한 주기 안에서 맞는다. flux 채널만 있는 bag에서도 재생하는 동안 발행한다 |
+| `--clock` | 재생 시각을 주어진 주기로 `/clock`에 발행한다. flux 채널의 시계와 같은 시점에 시작하므로, `/clock`은 flux 프레임이 나가는 시각과 한 주기 안에서 맞는다. `ros2 bag play`처럼 pause 동안에도 멈춘 시각을 계속 발행하고, rate, seek, play_next를 따른다. flux 채널만 있거나 ROS 메시지가 먼저 끝나는 bag에서도 재생이 끝날 때까지 발행한다. `-l`의 한 회차가 끝나고 다음 회차가 시작할 때까지는 발행하지 않는다 |
 | `--read-ahead-queue-size`, `--qos-profile-overrides-path`, `--clock-topics`, `--clock-topics-all`, `--wait-for-all-acked`, `--disable-loan-message`, `--services`, `--exclude-services`, `--publish-service-requests`, `--service-requests-source` | ROS 토픽과 서비스에만 적용된다. `--clock-topics`, `--clock-topics-all`은 ROS 메시지를 재생할 때만 `/clock`을 발행하고, 미리 읽기는 아래의 256 MiB다 |
 
 flux 채널은 자기 시계를 따른다. player의 pause, resume, rate(서비스와 키보드)는 이 시계도 함께 조정한다. play_next와 burst는 ROS 토픽을 진행시키고, flux 채널은 그 뒤를 따라간다. ROS 메시지가 모두 소진되면 play_next와 burst는 flux 프레임을 진행시킨다. 서비스는 player 노드(`rosbag2_player`, `ros2 bag play`와 같다) 아래에 있다.
@@ -347,7 +347,7 @@ flux 채널은 자기 시계를 따른다. player의 pause, resume, rate(서비�
 - codec이 `raw`가 아닌 프레임은 건너뛰고, 처음 한 번 로그를 남긴다.
 - aux를 담은 프레임은 녹화된 `aux_size`로 발행자를 생성하고, aux bytes를 프레임과 함께 commit한다. `aux_size`가 바뀌면 발행자를 다시 생성한다.
 - 재생은 GPU 메모리 채널도 호스트 메모리 채널로 발행한다. CPU 구독자는 슬롯을 그대로 읽는다. GPU 구독자(`flux_wrapper`의 `SubscriptionOptions::device = Cuda` 등)는 외장 GPU에서 take마다 GPU로 한 번 복사해 받고, 통합 GPU에서는 복사 없이 받는다. aux는 둘 다 그대로 받는다.
-- seek는 ROS 토픽만 진행시킨다.
+- seek는 ROS 토픽과 `/clock`만 옮긴다. flux 채널은 원래 시각대로 계속 재생되므로, seek한 뒤에는 `/clock`과 맞지 않는다.
 
 ### 변환
 

@@ -5,9 +5,11 @@
 
 #include <keyboard_handler/keyboard_handler.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <rosbag2_compression/sequential_compression_reader.hpp>
 #include <rosbag2_cpp/clocks/time_controller_clock.hpp>
 #include <rosbag2_cpp/info.hpp>
 #include <rosbag2_cpp/reader.hpp>
+#include <rosbag2_cpp/readers/sequential_reader.hpp>
 #include <rosbag2_storage/bag_metadata.hpp>
 #include <rosbag2_storage/serialized_bag_message.hpp>
 #include <rosbag2_storage/storage_filter.hpp>
@@ -15,6 +17,8 @@
 #include <rosbag2_transport/play_options.hpp>
 #include <rosbag2_transport/player.hpp>
 #include <rosbag2_transport/reader_writer_factory.hpp>
+
+#include <rosgraph_msgs/msg/clock.hpp>
 
 #include <yaml-cpp/yaml.h>
 
@@ -28,6 +32,7 @@
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -272,6 +277,7 @@ public:
   {
     control([this, t] { clock_.jump(t); });
   }
+  auto now() const -> rcutils_time_point_value_t { return clock_.now(); }
 
   // While paused, sends the next frame not yet due and moves the clock to it. False when there is
   // none.
@@ -506,35 +512,77 @@ private:
   std::thread sender_;
 };
 
+using SeekTold = std::function<void(rcutils_time_point_value_t)>;
+
+// A rosbag2 reader that tells of each seek. Player::seek is not virtual and the player's clock
+// cannot be read; the player seeks its reader and then moves that clock to the same time.
+template <typename Reader>
+class TellingReader : public Reader
+{
+public:
+  explicit TellingReader(SeekTold told) : told_(std::move(told)) {}
+  void seek(const rcutils_time_point_value_t & t) override
+  {
+    Reader::seek(t);
+    told_(t);
+  }
+
+private:
+  SeekTold told_;
+};
+
+auto telling_reader(bool compressed, SeekTold told) -> std::unique_ptr<rosbag2_cpp::Reader>
+{
+  using Compressed = TellingReader<rosbag2_compression::SequentialCompressionReader>;
+  using Plain = TellingReader<rosbag2_cpp::readers::SequentialReader>;
+  std::unique_ptr<rosbag2_cpp::reader_interfaces::BaseReaderInterface> reader;
+  if (compressed) {
+    reader = std::make_unique<Compressed>(std::move(told));
+  } else {
+    reader = std::make_unique<Plain>(std::move(told));
+  }
+  return std::make_unique<rosbag2_cpp::Reader>(std::move(reader));
+}
+
 // The stock player for the ROS topics, its pause, resume and rate also driving the flux clock:
-// its services and keys call these through the base class. seek is not virtual, so it moves the
-// ROS topics only. play_next and burst step the ROS topics, the flux channels following to the
-// last message played; once no ROS message is left they step the flux frames.
+// its services and keys call these through the base class. A seek moves the ROS topics only.
+// play_next and burst step the ROS topics, the flux channels following to the last message played;
+// once no ROS message is left they step the flux frames.
+// --clock is published here, from a clock that moves as the stock player's does and with the flux
+// frames stepped: the stock player stops publishing it after its last ROS message.
 class BagPlayer : public rosbag2_transport::Player
 {
 public:
   // `o` as the stock player takes it, `asked` as the verb gave it.
   BagPlayer(
-    const Options & o, const rosbag2_transport::PlayOptions & asked,
+    const Options & o, const rosbag2_transport::PlayOptions & asked, bool compressed,
     const std::vector<std::string> & flux_topics)
-  : rosbag2_transport::Player(o.storage, o.play, "rosbag2_player"),
+  : rosbag2_transport::Player(
+      telling_reader(compressed, [this](rcutils_time_point_value_t t) { clock_.jump(t); }),
+      o.storage, o.play, "rosbag2_player"),
     asked_(asked),
+    clock_(
+      get_starting_time(), std::chrono::steady_clock::now, std::chrono::milliseconds{100}, true),
     flux_(
       *this, o.storage, flux_topics, get_starting_time(), play_until(asked, get_starting_time()),
       asked.rate)
   {
     add_on_play_message_post_callback(
       [this](const MessagePtr & m) { played_ = m->recv_timestamp; });
+    clock_.set_rate(asked.rate);
+    if (asked.clock_publish_frequency > 0) {
+      clock_publisher_ = create_publisher<rosgraph_msgs::msg::Clock>("/clock", rclcpp::ClockQoS());
+    }
   }
 
-  // Both clocks set going from the bag's start at once. The keys come last: rosbag2's own would
+  // The clocks set going from the bag's start at once. The keys come last: rosbag2's own would
   // call into this object before it is built.
   void start()
   {
     if (!asked_.start_paused) {
       resume();
     }
-    flux_.start();
+    start_loop();
     if (asked_.disable_keyboard_controls) {
       return;
     }
@@ -549,18 +597,44 @@ public:
       [this](auto, auto) { set_rate(get_rate() - 0.1); }, o.decrease_rate_key);
   }
 
+  // /clock ticks in real time, paused or not, the first time one period from now.
+  void start_loop()
+  {
+    flux_.start();
+    clock_.jump(get_starting_time());
+    if (!clock_publisher_) {
+      return;
+    }
+    const std::chrono::nanoseconds period(
+      static_cast<std::int64_t>(1e9 / asked_.clock_publish_frequency));
+    clock_timer_ = create_wall_timer(period, [this] {
+      rosgraph_msgs::msg::Clock m;
+      m.clock = rclcpp::Time(clock_.now());
+      clock_publisher_->publish(m);
+    });
+  }
+
+  void end_loop()
+  {
+    if (clock_timer_) {
+      clock_timer_->cancel();
+    }
+  }
+
   auto flux() -> FluxPlayer & { return flux_; }
 
   void pause() override
   {
     rosbag2_transport::Player::pause();
     flux_.pause();
+    clock_.pause();
   }
 
   void resume() override
   {
     rosbag2_transport::Player::resume();
     flux_.resume();
+    clock_.resume();
   }
 
   auto set_rate(double rate) -> bool override
@@ -569,15 +643,16 @@ public:
       return false;
     }
     flux_.set_rate(rate);
+    clock_.set_rate(rate);
     return true;
   }
 
   auto play_next() -> bool override
   {
     if (!rosbag2_transport::Player::play_next()) {
-      return flux_.play_next();
+      return step_flux();
     }
-    flux_.jump(played_);
+    follow_ros();
     return true;
   }
 
@@ -585,16 +660,34 @@ public:
   {
     std::size_t played = rosbag2_transport::Player::burst(num_messages);
     if (played > 0) {
-      flux_.jump(played_);
+      follow_ros();
     }
-    while ((num_messages == 0 || played < num_messages) && flux_.play_next()) {
+    while ((num_messages == 0 || played < num_messages) && step_flux()) {
       ++played;
     }
     return played;
   }
 
 private:
+  void follow_ros()
+  {
+    flux_.jump(played_);
+    clock_.jump(played_);
+  }
+
+  auto step_flux() -> bool
+  {
+    if (!flux_.play_next()) {
+      return false;
+    }
+    clock_.jump(flux_.now());
+    return true;
+  }
+
   rosbag2_transport::PlayOptions asked_;
+  rosbag2_cpp::TimeControllerClock clock_;
+  rclcpp::Publisher<rosgraph_msgs::msg::Clock>::SharedPtr clock_publisher_;
+  rclcpp::TimerBase::SharedPtr clock_timer_;
   FluxPlayer flux_;
   std::unique_ptr<KeyboardHandler> keyboard_;
   std::atomic<rcutils_time_point_value_t> played_{0};
@@ -617,13 +710,16 @@ void run(Options & opt)
       opt.play.exclude_topics_to_filter.push_back(t.topic_metadata.name);
     }
   }
-  // Done here for both: the keys and the start by BagPlayer::start, the delay and the loop below.
+  // Done here for both: the keys and the start by BagPlayer::start, --clock by start_loop, the
+  // delay and the loop below. --clock-topics stays with the ROS messages.
   opt.play.disable_keyboard_controls = true;
   opt.play.start_paused = true;
   opt.play.delay = rclcpp::Duration(0, 0);
   opt.play.loop = false;
+  opt.play.clock_publish_frequency = 0;
 
-  auto player = std::make_shared<BagPlayer>(opt, asked, flux_topics);
+  auto player =
+    std::make_shared<BagPlayer>(opt, asked, !metadata.compression_format.empty(), flux_topics);
   rclcpp::executors::SingleThreadedExecutor exec;
   exec.add_node(player);
   const flux_bag::SpinThread spin(exec);
@@ -648,7 +744,7 @@ void run(Options & opt)
     if (first) {
       player->start();
     } else {
-      flux.start();
+      player->start_loop();
     }
     while (!g_stop) {
       if (!flux.finished()) {
@@ -658,6 +754,7 @@ void run(Options & opt)
         break;
       }
     }
+    player->end_loop();
     if (!asked.loop || flux.error()) {
       break;
     }

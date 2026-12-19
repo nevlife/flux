@@ -21,6 +21,7 @@ find_package(rosbag2_compression REQUIRED)
 find_package(rosbag2_cpp REQUIRED)
 find_package(rosbag2_storage REQUIRED)
 find_package(rosbag2_transport REQUIRED)
+find_package(rosgraph_msgs REQUIRED)
 find_package(flux_std_adapters REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(yaml_cpp_vendor REQUIRED)
@@ -57,9 +58,11 @@ target_include_directories(play PRIVATE include)
 target_link_libraries(play
   flux_cpp::flux_cpp
   rclcpp::rclcpp
+  rosbag2_compression::rosbag2_compression
   rosbag2_cpp::rosbag2_cpp
   rosbag2_storage::rosbag2_storage
   rosbag2_transport::rosbag2_transport
+  ${rosgraph_msgs_TARGETS}
   yaml-cpp)
 target_compile_options(play PRIVATE -Wall -Wextra -Wpedantic)
 
