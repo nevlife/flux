@@ -755,6 +755,7 @@ fn child_parks() {
     println!("parking");
     loop {
         s.wait(s.wake_seq(), -1);
+        println!("woke");
     }
 }
 
@@ -770,14 +771,21 @@ fn a_subscriber_killed_while_parked_does_not_keep_the_wake_on() {
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "child_parks", "--nocapture", "--test-threads=1"])
         .env(CHILD_ENV, &t.0)
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .spawn()
         .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     while waiters() != 1 {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(p.publish(b"a"), Published::Ok);
     let swept = Instant::now();
+    // Killed while parked: once it has woken for "a" and parked again, as between the two waits it
+    // holds no count (killed there, it left none, 2026-12-19).
+    while lines.next().unwrap().unwrap() != "woke" {}
+    while waiters() != 1 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
     child.kill().unwrap();
     child.wait().unwrap();
     assert_eq!(waiters(), 1, "the dead subscriber's count is still there");
