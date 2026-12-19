@@ -279,3 +279,35 @@ def test_gpu(node, capsys):
             print(depth.shape, float(depth.mean()))
     # [doc:/py_gpu_read]
     assert "torch.Size([480, 640]) 1.5" in capsys.readouterr().out
+
+
+@pytest.mark.skipif(
+    torch is None or not torch.cuda.is_available() or flux.probe().route == flux.Route.NONE,
+    reason="needs torch and a CUDA device",
+)
+def test_gpu_fields(node, Image):  # noqa: N803
+    pub = flux.create_publisher(node, "gpu_image", fingerprint=Image.FINGERPRINT__, device="cuda")
+    sub = flux.Subscription(
+        node,
+        "gpu_image",
+        fingerprint=Image.FINGERPRINT__,
+        qos=flux.QoS(depth=1, replay=1),
+        device="cuda",
+    )
+    nbytes = 480 * 640 * 3
+    pixels = torch.full((nbytes,), 7, dtype=torch.uint8, device="cuda")
+    # [doc:py_gpu_field_publish]
+    loan = pub.loan(dtype="uint8")
+    b = Image.Builder(loan.array, loan)
+    b.encoding = "rgb8"
+    with torch.cuda.stream(torch.cuda.ExternalStream(loan.stream)):
+        torch.from_dlpack(b.alloc_device__data(nbytes)).copy_(pixels)
+    b.commit__()
+    # [doc:/py_gpu_field_publish]
+    # [doc:py_gpu_field_read]
+    frame = sub.take_blocking(1.0)  # None when nothing came
+    if frame is not None:
+        with frame, torch.cuda.stream(torch.cuda.ExternalStream(frame.stream)):
+            data = torch.from_dlpack(Image.View(frame).data__device)
+    # [doc:/py_gpu_field_read]
+    assert data.numel() == nbytes and int(data.sum()) == 7 * nbytes

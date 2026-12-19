@@ -3,8 +3,9 @@
 
 A fence written ```cpp doc:<id> or ```python doc:<id> in README.md or under docs/ must equal the
 region between [doc:<id>] and [doc:/<id>] in an example source, comments and blank lines aside.
-The sources are tests (test_doc_examples in flux_cpp and flux_py), so a fence that drifts from
-them is a fence nothing runs. Every fence needs a region, and every region at least one fence.
+The sources are tests (test_doc_examples in flux_cpp and flux_py, and flux_wrapper's test), so a
+fence that drifts from them is a fence nothing runs. Every fence needs a region, and every region
+at least one fence.
 """
 
 import re
@@ -17,6 +18,7 @@ DOCS = [ROOT / "README.md", *sorted((ROOT / "docs").rglob("*.md"))]
 SOURCES = (
     ROOT / "flux_cpp" / "test" / "test_doc_examples.cpp",
     ROOT / "flux_py" / "test" / "test_doc_examples.py",
+    ROOT / "ros2" / "flux_wrapper" / "test" / "test_flux_wrapper.cpp",
 )
 FENCE = re.compile(r"^```(cpp|python) doc:([\w-]+)\n(.*?)^```$", re.M | re.S)
 REGION = re.compile(

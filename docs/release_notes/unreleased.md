@@ -15,11 +15,11 @@
 * 컴포넌트 컨테이너 `flux_components`(`component_container`). 로드한 노드의 콜백 그룹마다 스레드 하나를 생성하고, 컴포넌트의 flux 구독도 처리한다
 * C++ flux 구독을 콜백 그룹에 넣으면, 그 그룹을 실행하는 flux executor가 구독도 처리한다. 노드 코드에서 executor를 알 필요가 없다
 * C++ `PartitionedExecutor`에 spin 중에도 노드를 추가, 제거 가능하고, 모든 그룹 스레드에서 실행되는 훅을 지정 가능하다. 다른 executor가 이미 실행하는 그룹은 건드리지 않는다
-* `flux` 명령의 bash Tab 자동완성. 하위 명령, `--window`, 이 호스트에 보이는 채널 이름을 채운다
+* `flux` 명령의 bash Tab 자동완성. 하위 명령과 이 호스트에 보이는 채널 이름을 채운다
 * 외장 GPU에서 CPU와 GPU의 네 조합을 모두 받는다. GPU 메모리 채널의 CPU 구독과 호스트 메모리 채널의 GPU 구독은 구독자가 take마다 한 번 복사한다. GPU 메모리 채널의 `publish(호스트 배열)`은 슬롯으로 복사해 발행한다. 전에는 각각 `MISMATCH`, `INVALID_ARGUMENT`, `WrongDevice`였다
 * C ABI가 기본값 상수 `FLUX_DEFAULT_SLOT_SIZE`, `FLUX_DEFAULT_SLOT_COUNT`, `FLUX_DEFAULT_TURN_NS`를 내보낸다
 * C ABI가 arena trailer의 크기와 GPU arena의 최대 크기를 `FLUX_ARENA_TRAILER_BYTES`, `FLUX_GPU_ARENA_TRAILER_BYTES`, `FLUX_MAX_GPU_ARENA_BYTES`로 내보낸다. C++ `flux/wire.hpp`의 같은 상수가 이 값과 다르면 컴파일되지 않는다
-* `record_flux`와 `play_flux`가 `ros2 bag record`, `ros2 bag play`의 옵션을 모두 받는다. 인자의 정의, 검사, 변환은 설치된 `ros2bag`의 것이다. bag 나누기(`-b`, `-d`), rosbag2 압축(`--compression-mode`, `--storage-preset-profile zstd_fast`), snapshot, QoS override, 반복(`-l`), remap, `--start-offset`, `--playback-duration` 등이 flux 채널에도 적용된다. 옵션마다 flux 채널에 적용되는 방식은 [ros2_tools.md](../ros2_tools.md#flux_bag)에 있다
+* `record_flux`와 `play_flux`가 `ros2 bag record`, `ros2 bag play`의 옵션을 모두 받는다. 인자의 정의, 검사, 변환은 설치된 `ros2bag`의 것이다. bag 나누기(`-b`, `-d`), rosbag2 압축(`--compression-mode`, `--storage-preset-profile zstd_fast`), snapshot, 반복(`-l`), remap, `--start-offset`, `--playback-duration` 등이 flux 채널에도 적용된다. 옵션마다 flux 채널에 적용되는 방식은 [ros2_tools.md](../ros2_tools.md#flux_bag)에 있다
 * `ros2 bag convert_to_flux BAG -o OUT --topics ...`가 DDS로 녹화한 bag의 PointCloud2, Image, CompressedImage 토픽을 flux 채널로 바꾼다. `play_flux`로 재생하면 flux 구독자가 받는다([ros2_tools.md](../ros2_tools.md#ros-토픽을-flux-채널로-변환))
 * `flux_bag`이 `record_flux`의 `FluxFrame` 만들기를 라이브러리 `flux_bag::flux_bag_frames`(`flux_bag::FrameEncoder`)로 내보낸다. 다른 녹화기도 같은 형식의 bag을 쓴다
 * 발행자가 같은 이름의 ROS 2 토픽도 발행 가능하다(C++ `mirror_to_ros()`, Python `mirror_to_ros=True`). ROS 2 구독자가 있는 동안만 변환한다. `flux_bridge`는 다른 ROS 2 발행자가 있는 토픽을 중계하지 않고, `echo_flux`·`hz_flux`는 mirror만 있어도 동작한다
@@ -27,7 +27,7 @@
 * `ros2/flux_wrapper`: flux가 있든 없든 빌드되는 발행·구독 API. 빌드 시와 실행 시 `ENABLE_FLUX=1`이면 flux로, 아니면 ROS 2로 보낸다. flux 어댑터가 있는 모든 메시지 타입(직접 만든 메시지 포함)을 다룬다. `sensor_msgs/Image`와 `PointCloud2`는 필드마다 setter와 접근자가 있고, 다른 타입은 `Loan::set_from(msg)`로 쓰고 `View::without_data()`로 읽는다. 최상위 `uint8[]`·`byte[]` `data`는 두 경로 모두 그 자리에서 쓰고 읽는다
 * 슬롯마다 프레임과 함께 commit되는 호스트 메모리(aux)를 사용 가능하다. GPU 메모리 채널에서도 aux는 호스트 메모리라서 GPU 프레임과 stamp 같은 헤더를 한 채널로 보낸다
 * `flux_wrapper`가 최상위 `uint8[]`·`byte[]` `data`가 있는 타입을 GPU 메모리째 보내고 받는다(C++ `Device::Cuda`, Python `device="cuda"`). flux가 없으면 호스트로 복사해 ROS 메시지로 보낸다. `Cuda` 구독(Python `device="cuda"`)은 CPU 발행자의 메시지도 GPU 메모리로 받는다. ROS 경로의 메시지는 C++ 구독만 GPU 메모리로 받는다
-* `flux_wrapper`의 `sensor_msgs/Image` 발행자가 `<토픽>/compressed`에 JPEG 압축본(`sensor_msgs/CompressedImage`, image_transport compressed 형식)을 함께 발행한다(`PublisherOptions::compressed`, `jpeg_quality`, `jpeg_backend`). 발행 스레드 밖의 스레드가 영상마다 한 번 인코딩하고, CPU(libjpeg-turbo)와 GPU(nvJPEG)를 고른다. 발행자를 고칠 수 없으면 `image_compressor` 노드를 쓴다([ros2_tools.md](../ros2_tools.md#jpeg-압축본)). 받는 쪽은 `Image` 구독의 `SubscriptionOptions::transport = Transport::Compressed`(Python `transport="compressed"`)로 디코딩한 영상을 받는다. Python `flux_wrapper`도 `compressed`, `jpeg_quality`, `jpeg_backend`와 `ImageCompressor`를 갖는다. `flux_tools/Image` 디스플레이는 `CompressedImage` 채널도 보여 준다
+* `flux_wrapper`의 `sensor_msgs/Image` 발행자가 `<토픽>/compressed`에 JPEG 압축본(`sensor_msgs/CompressedImage`, image_transport compressed 형식)을 함께 발행한다(`PublisherOptions::compressed`, `jpeg_quality`, `jpeg_backend`). 발행 스레드 밖의 스레드가 영상마다 한 번 인코딩하고, CPU(libjpeg-turbo)와 GPU(nvJPEG)를 고른다. 발행자를 고칠 수 없으면 `image_compressor` 노드를 쓴다([ros2_tools.md](../ros2_tools.md#jpeg-압축본)). 받는 쪽은 `Image` 구독의 `SubscriptionOptions::transport = Transport::Compressed`(Python `transport="compressed"`)로 디코딩한 영상을 받는다. 디코더는 `SubscriptionOptions::jpeg_backend`(Python `jpeg_backend=`)로 CPU(libjpeg-turbo)와 GPU(nvJPEG)를 고른다. Python `flux_wrapper`도 `compressed`, `jpeg_quality`, `jpeg_backend`와 `ImageCompressor`를 갖는다. `flux_tools/Image` 디스플레이는 `CompressedImage` 채널도 보여 주고, nvJPEG를 쓸 수 있으면 nvJPEG로 디코딩한다
 * `flux_wrapper`의 `sensor_msgs/PointCloud2` 발행자가 `<토픽>/decimated`에 점을 줄인 사본을 함께 발행한다(`PublisherOptions::decimated`, `decimation`, `voxel_size`, `decimation_stride`, Python도 같다). voxel마다 첫 점, 또는 n번째 점마다 하나를 남긴다. 발행자를 고칠 수 없으면 `cloud_decimator` 노드를 쓴다([ros2_tools.md](../ros2_tools.md#pointcloud2-솎기본))
 * `flux_wrapper`의 loan이 `false`면 C++ `alloc_data(n)`은 빈 span을, `alloc_buffer(n)`은 `false`인 `Buffer`를 반환한다. Python은 둘 다 `None`이다. 빈 슬롯이 없거나 앞서 쓴 필드나 `data`가 슬롯이나 aux에 들어가지 않은 loan이 그렇다. publish가 보내지 않을 `data`를 쓰지 않게 하기 위해서다
 * `record_flux`가 프레임의 aux와 채널의 `aux_size`를 `FluxFrame.meta` 끝에 담고, `play_flux`가 같은 `aux_size`로 발행자를 만들어 aux와 함께 발행한다. `flux_wrapper`의 GPU 이미지 채널도 헤더와 함께 녹화하고 재생한다. aux를 담은 bag은 이전 `flux_bag`이 읽지 못한다
@@ -47,13 +47,13 @@
 * C++ `PublisherOptions`, `SubscriptionOptions`와 `flux::create_publisher`, `flux::create_subscription`. 옵션은 rclcpp처럼 구조체 필드로 채운다. 인자 순서는 rclcpp를 따르고 flux에만 있는 `fingerprint`는 맨 뒤에 둔다.
 * Python `flux.create_publisher`, `flux.create_subscription`. 인자 순서는 C++ `flux::create_publisher`, `flux::create_subscription`과 같다.
 * Python `flux_wrapper.create_publisher(node, msg_type, topic, qos, **options)`, `flux_wrapper.create_subscription(node, msg_type, topic, qos, callback, **options)`. 인자 순서는 C++ `flux_wrapper::create_publisher`, `flux_wrapper::create_subscription`과 같다.
-* `flux_wrapper`의 `Device::Cuda` 발행자는 이미지 형식을 주었을 때 `Image`의 `step`이 슬롯의 행 간격과 다르면 발행하지 않는다. `publish()`가 `false`를 반환하고 처음 한 번 오류 로그를 남긴다.
 * 발행자가 가변 길이 필드를 둘 곳을 고른다(C++ `PublisherOptions::alloc`, Python `alloc="arena"|"slot"`, C `flux_publisher_config`와 `flux_channel_create_config`). 기본은 지금처럼 arena다. `Slot`은 모든 필드를 슬롯 안에 두고, 슬롯에 들어가지 않는 프레임은 거절한다. `Slot` 발행자는 크기와 개수를 주지 않으면 4 MiB 슬롯 12개로 시작하고, `max_slot_size`(기본 16 MiB)와 `max_slot_count`(기본 16)를 넘는 설정은 생성에서 거절한다
 * `Alloc::Slot` 발행자와 GPU 메모리 채널이 첫 구독자가 붙을 때 슬롯을 잡도록 고른다(C++·`flux_wrapper` `PublisherOptions::alloc_on_subscriber`, Python `alloc_on_subscriber=True`, C `flux_publisher_config::alloc_on_subscriber`). 구독자 없는 토픽에 메모리를 쓰지 않고, 그 전의 publish는 실패한다
 * `flux_wrapper`의 발행자가 `alloc`을 받는다(C++ `PublisherOptions::alloc`, Python `alloc="slot"`). `flux_wrapper::create_publisher`, `flux_wrapper::create_subscription`을 더했다
 * 콜백이 끝난 뒤 발행: C++ `PublisherOptions::commit_after_callback`, Python `Publisher(commit_after_callback=True)`를 켜면 flux executor가 실행하는 콜백 안의 발행을 그 콜백이 반환할 때 만든 순서대로 발행하고, 콜백이 예외를 던지면 발행하지 않는다. 슬롯이 모자라면 그 콜백이 붙잡은 가장 오래된 프레임을 버린다. flux가 실행하지 않는 콜백은 C++ `flux::CallbackScope`, Python `flux.callback_scope`로 범위를 연다([cpp.md](../cpp.md#콜백이-끝난-뒤-발행))
 * trace 이벤트 `commit_held`, `held_drop`을 더했다. 콜백이 끝날 때까지 붙잡은 commit과, 콜백이 실패했거나 슬롯이 모자라 버린 프레임을 알린다. 계약 번호는 3 그대로다([api.md](../api.md#trace))
 * `Join`: 콜백 없이 만든 구독 여러 개에 콜백 하나를 붙여, 모든 입력에 프레임이 있을 때 입력마다 하나씩 넘긴다. `latest`로 따로 준 입력은 소비하지 않고 가장 새 프레임을 넘긴다. stamp는 비교하지 않는다([cpp.md](../cpp.md#join), [python.md](../python.md#join))
+* 한 브랜치가 ROS 2 Jazzy와 Lyrical을 같은 기능으로 지원한다. Lyrical의 C++ 메시지에서 `uint8[]`은 `rosidl::Buffer`이고, `flux_wrapper`는 이것을 CPU 바이트 배열로만 다룬다([ros2_tools.md](../ros2_tools.md#메시지-타입)). `record_flux`, `play_flux`의 옵션은 설치된 rosbag2의 것이라 배포판마다 다르다([ros2_tools.md](../ros2_tools.md#flux_bag))
 
 ### 버그 수정
 
@@ -83,8 +83,10 @@
 * GPU 메모리 채널에서 loan의 스트림에 작업을 올린 뒤 abort하고 곧 발행자를 지우면, 그 작업이 해제된 GPU 메모리에 써서 프로세스의 CUDA context가 망가졌다(`CUDA_ERROR_ILLEGAL_ADDRESS`). 그 뒤의 CUDA 호출은 모두 실패했다. 이제 채널을 지우기 전에 스트림의 작업이 끝나기를 기다린다
 * `play_flux --clock`이 마지막 ROS 메시지를 재생한 뒤 남은 flux 프레임을 재생하는 동안 `/clock`을 발행하지 않았다. flux 채널만 있는 bag에서는 `/clock`이 아예 나오지 않았다. rosbag2 0.33.4(Lyrical)의 player가 마지막 ROS 메시지 뒤에 `/clock`을 멈추기 때문이다. 이제 `/clock`을 `play_flux`가 재생이 끝날 때까지 직접 발행한다. pause 상태에서 play_next로 flux 프레임을 하나씩 보낼 때도 `/clock`이 그 프레임의 시각으로 옮겨 간다
 * `rmw_zenoh_cpp`에서 `flux_bag`의 실행 파일 `record`, `play`가 옵션 파일을 읽지 못하면 exit 2로 끝나지 않고 abort했다
-* Python `PartitionedExecutor`에서 노드 스레드의 콜백이 쉬지 않고 GIL을 쥐면, flux 구독 스레드가 콜백을 마친 프레임을 반납하려고 GIL을 다시 기다리는 동안 굶어 프레임 대부분을 놓쳤다(10 ms 간격 100개 중 10~37개). 이제 flux 코드가 GIL을 다시 잡는 모든 곳에서 노드 스레드가 비켜 준다
+* Python `PartitionedExecutor`에서 노드 스레드의 콜백이 쉬지 않고 GIL을 쥐면, flux 구독 스레드가 콜백을 마친 프레임을 반납하려고 GIL을 다시 기다리는 동안 굶어 프레임 대부분을 놓쳤다(10 ms 간격 100개 중 10~37개). flux 구독 스레드가 GIL을 다시 얻지 못했기 때문이다. 이제 flux 코드에서 GIL을 기다리는 스레드가 있으면, 노드 스레드가 rclpy 콜백을 하나 실행할 때마다 그 스레드에 GIL을 넘긴다
 * `record_flux`와 `play_flux`가 설치된 rosbag2에 없는 옵션을 줄인 이름으로 다른 옵션에 붙이거나(Lyrical `play_flux --storage`가 `--storage-config-file`이 됐다), 그 값을 bag 경로로 읽어 `Bag path ... does not exist`로 거절했다(Jazzy `play_flux --actions /a BAG`). 이제 옵션은 이름 전체로만 받고, 없는 옵션은 그 이름을 대며 거절한다
+* Python `take_blocking`에 음수 timeout을 주면 기다리지 않고 바로 `None`을 반환했다. 이제 rclpy와 문서대로 `None`처럼 끝없이 기다린다
+* Python에서 executor가 처리하는 구독의 take, 두 스레드가 한 구독을 동시에 쓰는 경우, fork한 자식의 take, spin 중의 C++ executor 호출이 `flux.Error`가 아닌 `RuntimeError`를 던졌다. 이제 `flux.UsageError`(`flux.Error`이자 `RuntimeError`)다
 
 ### 리팩터링
 
@@ -106,7 +108,8 @@
 * 사용자 문서(`README.md`, `docs/`)를 새로 썼다
 * 지원 환경을 테스트한 범위(ROS 2 Jazzy와 Lyrical, JetPack 7.2)로 좁혀 적었다
 * `scripts/build_docs.sh`가 rustdoc, Doxygen, pdoc 레퍼런스를 만든다
-* 문서의 코드 예제를 테스트(`test_doc_examples`)로 실행한다. pre-commit은 문서의 예제가 테스트의 예제와 같은지 확인한다(`scripts/check_doc_examples.py`)
+* 문서의 코드 예제를 테스트(`test_doc_examples`, `flux_wrapper`의 테스트)로 실행한다. pre-commit은 문서의 예제가 테스트의 예제와 같은지 확인한다(`scripts/check_doc_examples.py`)
+* CMake로 컴파일하는 flux 패키지는 `CMAKE_BUILD_TYPE`이 없으면 `RelWithDebInfo`로 빌드한다. cargo로 빌드하는 패키지는 전부터 release 빌드다. 그래서 옵션 없는 `colcon build`도 최적화된다
 
 ### 새 API
 
@@ -202,7 +205,7 @@
 
 9. 발행자의 `slot_count` 기본값이 16에서 0이 되었다(`FLUX_DEFAULT_SLOT_COUNT`, `flux.DEFAULT_SLOT_COUNT`). 0이면 슬롯 크기로 상한을 정한다. 호스트 메모리 슬롯은 256 MiB 안에서 최대 256개다. 발행자는 9개 슬롯에만 메모리를 잡고 시작해, 구독자의 depth가 그보다 크거나 모든 슬롯이 점유되면 상한까지 하나씩 늘린다. 그래서 타입이 없는 8 MiB 발행자는 `/dev/shm`을 72 MiB로 시작해 최대 256 MiB까지 쓴다. GPU 메모리 채널과 `Alloc::Slot` 발행자는 이 규칙 대신 13번의 고정 슬롯 기본값을 쓴다. 늘리는 프레임의 loan은 그 슬롯의 메모리를 잡는 만큼 길어진다(호스트 8 MiB 슬롯에서 약 1.4 ms). `slot_count`를 지정하면 전처럼 그 개수를 처음부터 모두 잡고 늘리지 않는다. `play_flux`는 bag에 개수나 크기가 0으로 기록된 채널을 기본값으로 만들지 않고 건너뛴다.
 10. 발행 결과 `WrongDevice`(C `FLUX_PUBLISHED_WRONG_DEVICE`, Python `Published.WRONG_DEVICE`)와 trace 값 `FLUX_TRACE_CLAIM_WRONG_DEVICE`를 지웠다. GPU 메모리 채널의 `publish()`가 호스트 배열을 복사해 발행하게 된 뒤로 돌려주는 경로가 없었다. 다른 값의 번호는 그대로다. 이 값을 다루던 `switch`와 비교는 지운다
-11. `record_flux`, `play_flux`의 옵션이 `ros2 bag record`, `ros2 bag play`의 것이 되었다. flux 프레임을 쓰기 전에 모아 두던 녹화기의 큐(`--max-cache-size`, 기본 1 GiB)가 없어졌다. flux 프레임은 ROS 메시지처럼 rosbag2 writer로 바로 가고, `--max-cache-size`는 rosbag2 writer cache의 크기(버퍼 하나당, 기본 100 MiB)다. cache가 차서 버려진 메시지는 rosbag2가 세고, 녹화기는 녹화하는 동안 그 수를 토픽별로 로그에 남긴다. 채널별 종료 로그는 큐에 넣은 수와 큐가 차서 버린 수 대신 rosbag2에 넘긴 수를 남긴다. 녹화기와 재생기의 노드 이름은 `flux_bag_record`, `flux_bag_play`에서 rosbag2와 같은 `rosbag2_recorder`, `rosbag2_player`가 되었다. `-a`는 서비스도 녹화한다. 위치 인자로 준 토픽은 `ros2 bag record`처럼 Jazzy에서는 deprecated 경고를 내고, 위치 인자가 없어진 Lyrical에서는 오류다.
+11. `record_flux`, `play_flux`의 옵션이 `ros2 bag record`, `ros2 bag play`의 것이 되었다. flux 프레임을 쓰기 전에 모아 두던 녹화기의 큐(`--max-cache-size`, 기본 1 GiB)가 없어졌다. flux 프레임은 ROS 메시지처럼 rosbag2 writer로 바로 가고, `--max-cache-size`는 rosbag2 writer cache의 크기(버퍼 하나당, 기본 100 MiB)다. cache가 차서 버려진 메시지는 rosbag2가 세고, 녹화기는 녹화하는 동안 그 수를 토픽별로 로그에 남긴다. 채널별 종료 로그는 큐에 넣은 수와 큐가 차서 버린 수 대신 rosbag2에 넘긴 수를 남긴다. 녹화기와 재생기의 노드 이름은 `flux_bag_record`, `flux_bag_play`에서 rosbag2와 같은 `rosbag2_recorder`, `rosbag2_player`가 되었다. `-a`는 서비스도 녹화하고, Lyrical에서는 action도 녹화한다. 위치 인자로 준 토픽은 `ros2 bag record`처럼 Jazzy에서는 deprecated 경고를 내고, 위치 인자가 없어진 Lyrical에서는 오류다.
 
     ```bash
     # 전

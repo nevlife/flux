@@ -17,7 +17,7 @@ C++ 래퍼            nanobind 모듈 flux
 | `flux_cpp` | rclcpp 노드 | Doxygen(`cpp/html`). 사용법은 [cpp.md](cpp.md) |
 | `flux_py` | rclpy 노드 | pdoc(`python/flux.html`). 사용법은 [python.md](python.md) |
 | `flux_ffi` | 다른 언어 바인딩, C 프로그램 | Doxygen(`cpp/html`의 `flux.h`), rustdoc(`rust/doc/flux_ffi`) |
-| `flux_core` | Rust 프로그램, flux 내부 | rustdoc(`rust/doc/flux_core`) |
+| `flux_core` | flux 내부. 공개 Rust API가 아니다 | rustdoc(`rust/doc/flux_core`) |
 
 ROS 노드는 `flux_cpp`나 `flux_py`를 사용한다. 두 층이 노드의 이름 해석, context 종료, executor 통합을 담당한다.
 
@@ -30,7 +30,7 @@ src/flux/scripts/build_docs.sh     # 출력: src/flux/target/docs (git이 무시
 
 | 출력 | 도구 | 내용 |
 | --- | --- | --- |
-| `rust/doc/flux_core/index.html` | `cargo doc` | Rust core |
+| `rust/doc/flux_core/index.html` | `cargo doc` | Rust core. flux 내부용이고 안정된 API로 약속하지 않는다 |
 | `rust/doc/flux_ffi/index.html` | `cargo doc` | C ABI의 Rust 쪽 |
 | `cpp/html/index.html` | Doxygen | `flux_cpp/include`의 공개 헤더와 `flux.h`. `flux::detail`은 제외한다 |
 | `python/flux.html` | pdoc | `flux`. `flux.wire`와 `flux.message_filters`는 `python/flux/` 아래에 있다 |
@@ -53,14 +53,15 @@ PYTHON=~/venvs/flux-docs/bin/python src/flux/scripts/build_docs.sh
 - frame과 loan은 호출자가 마련한 256 B 저장소(`flux_frame`, `flux_loan`)에 담긴다. 0으로 채운 저장소는 빈 상태이고, 값으로 복사하지 않는다. loan 저장소는 commit한 뒤에도 `flux_loan_abort`로 끝낸다. commit한 메모리의 매핑을 그때까지 쥐고 있기 때문이다.
 - `size`가 첫 필드인 구조체(`flux_publisher_config`, `flux_source`)는 그 크기까지만 읽는다. `flux_publisher_config_default()`가 채운 값을 고쳐 쓰거나 `size = sizeof(...)`로 둔다. 나중 버전이 필드를 더해도 예전 호출자의 구조체를 읽고, 라이브러리가 모르는 필드가 0이 아니면 `FLUX_UNSUPPORTED`다.
 - loan은 `flux_published`로 이유를 돌려준다(빈 슬롯 없음 `BACKPRESSURE`, 구독자 채널 `NOT_PUBLISHER`, 사용 중 `IN_USE`, GPU 고장 `GPU_WEDGED`). take는 `flux_status`로 `FLUX_OK`, `FLUX_NO_FRAME`, `FLUX_IN_USE`를 돌려준다. 두 enum에서 같은 뜻의 값은 같은 번호다.
-- `flux_watch_*`, `flux_channel_open_watched`, `flux_stamp_offset*`, `flux_layout_register`, `flux_arena_scope_*`, `flux_frame_trace_channel`은 flux의 바인딩과 생성 코드가 쓰는 함수다. 안정된 API로 약속하지 않는다.
+- `flux_watch_*`, `flux_channel_open_watched`, `flux_stamp_offset*`, `flux_layout_register`, `flux_arena_scope_*`, `flux_frame_trace_channel`, `flux_callback_*`은 flux의 바인딩과 생성 코드가 쓰는 함수다. 안정된 API로 약속하지 않는다.
+- `flux_executor_new`는 `futex_waitv`가 없는 Linux 5.16 미만 커널과, seccomp가 그 호출을 막은 곳에서 `FLUX_UNSUPPORTED`를 반환한다([concepts.md](concepts.md#메모리와-컨테이너)).
 - 오류는 `flux_status` 반환값과 스레드별 `flux_last_error()`로 알린다. 예외와 panic은 C ABI 경계를 넘지 않는다.
 - 채널 하나에서 발행, loan, take, QoS 설정은 한 번에 한 호출만 실행된다. 겹친 호출은 `*_IN_USE`를 받는다. commit은 겹쳐도 된다.
 - 접근자는 이 검사를 하지 않으므로, 같은 채널의 다른 호출과 겹치지 않게 호출한다.
 
 ## trace
 
-`libflux_ffi.so`는 수집기(uprobe, `LD_PRELOAD`, LTTng)가 이름으로 연결하는 빈 함수 `flux_trace_*`를 export한다. 연결된 수집기가 없으면 비용은 이벤트당 0.7~2.6 ns다(Jetson AGX Orin). 이벤트 이름, 인자, 상수는 설치 헤더 `flux/trace.h`에 선언되어 있고, 계약 버전은 `flux_trace_contract_3`이다. 수집기는 이 심볼을 export하는 라이브러리에만 연결한다. 인자의 이름이나 뜻이 바뀌면 번호가 오른다. 상수에는 값이 더해질 수 있으므로 모르는 값을 오류로 다루지 않는다. 지운 값의 번호는 다시 쓰지 않는다.
+`libflux_ffi.so`는 수집기(uprobe, `LD_PRELOAD`, LTTng)가 이름으로 연결하는 빈 함수 `flux_trace_*`를 export한다. 연결된 수집기가 없으면 비용은 이벤트당 0.7~2.6 ns였다(Jetson AGX Orin, JetPack 7.2(L4T R39.2.1), 2026-10-08 측정). 이벤트 이름, 인자, 상수는 설치 헤더 `flux/trace.h`에 선언되어 있고, 계약 버전은 `flux_trace_contract_3`이다. 수집기는 이 심볼을 export하는 라이브러리에만 연결한다. 인자의 이름이나 뜻이 바뀌면 번호가 오른다. 상수에는 값이 더해질 수 있으므로 모르는 값을 오류로 다루지 않는다. 지운 값의 번호는 다시 쓰지 않는다.
 
 - `commit`, `take`의 `stamp`는 메시지 최상위 `std_msgs/Header`의 `header.stamp`를 나노초로 바꾼 값(`sec * 10^9 + nanosec`)이다. Header가 없는 타입과 타입 없는 채널은 0이다. ROS 2 trace의 `rmw_publish`처럼 `int64`다.
 - `channel`, `endpoint`, executor 인자는 객체의 주소로, 같은 객체의 이벤트를 잇는 데만 쓴다. 객체가 사라지면 같은 주소가 다른 객체에 다시 쓰일 수 있다.

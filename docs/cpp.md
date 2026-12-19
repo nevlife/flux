@@ -26,6 +26,8 @@ target_include_directories(camera_node PRIVATE ${flux_std_adapters_INCLUDE_DIRS}
 | `flux/subscription.hpp` | `flux::Subscription`, `Frame`, `QoS` |
 | `flux/executor.hpp` | `flux::Executor` |
 | `flux/partitioned_executor.hpp` | `flux::PartitionedExecutor` |
+| `flux/callback_scope.hpp` | `flux::CallbackScope`([콜백이 끝난 뒤 발행](#콜백이-끝난-뒤-발행)) |
+| `flux/join.hpp` | `flux::Join`([Join](#join)) |
 | `flux/component_manager.hpp` | `flux::ComponentManager`, `flux::run_component_container`(패키지 `flux_components`) |
 | `flux/message_filters/subscriber.hpp` | `flux::message_filters::Subscriber` |
 | `flux/topics.hpp` | `enumerate_topics`, `read_channel_stats` |
@@ -54,7 +56,6 @@ auto flux::create_publisher(node, topic, const PublisherOptions & options = {},
 
 - rclcpp `create_publisher`처럼 `shared_ptr`를 반환한다. `flux::Publisher(node, topic, options, fingerprint)` 생성자도 같은 인자를 받는다. 생성자에서는 `options`를 생략할 수 없다.
 - `PublisherOptions`의 필드는 `alloc`, `slot_size`, `slot_count`, `max_slot_size`, `max_slot_count`, `growth`(`flux::Growth`, 기본 `PowerOfTwo`), `device`, `stream`, `memory`, `max_subscribers`(기본 16), `aux_size`, `alloc_on_subscriber`, `commit_after_callback`([콜백이 끝난 뒤 발행](#콜백이-끝난-뒤-발행))이다. 선언한 `stream`이 `device`보다 우선한다.
-
 - 기본값은 `flux.h`의 `FLUX_DEFAULT_SLOT_SIZE`, `FLUX_DEFAULT_SLOT_COUNT`, `FLUX_DEFAULT_MAX_SUBSCRIBERS`이고, Python과 같다. `slot_size`와 `slot_count` 0의 뜻은 [concepts.md](concepts.md#발행자와-슬롯)에 있다. 타입이 없는 발행자의 크기는 `FLUX_UNTYPED_SLOT_SIZE`(8 MiB, `Alloc::Slot` 발행자와 GPU 메모리 채널은 4 MiB), 문자열 자리는 `FLUX_SLOT_STRING_BYTES`(4096 B)다.
 - `publish(data, dtype, shape)`는 배열을 슬롯에 한 번 복사한다. `publish(data, nbytes)`는 `u8[nbytes]`로 발행한다.
 - 같은 채널에 살아 있는 발행자가 있으면 생성자가 `flux::Error`(`Status::PublisherExists`)를 던진다.
@@ -65,7 +66,7 @@ auto flux::create_publisher(node, topic, const PublisherOptions & options = {},
 | `dropped()` | 링이 가득 차서 버린 프레임 수 |
 | `slot_size()` | 슬롯 크기 |
 | `topic_name()` | 해석된 토픽 이름 |
-| `subscriber_count()` | 구독 중인 프로세스 수. 구독자가 없는 경우 프레임 생성을 건너뛰는 데 사용한다. 지금까지 사용된 구독자 번호마다 시스템 호출을 한 번 한다. 발행자와 같은 프로세스의 구독은 첫 대기나 take 시점부터 센다 |
+| `subscriber_count()` | 구독 중인 프로세스 수. 구독자가 없는 경우 프레임 생성을 건너뛰는 데 사용한다. 지금까지 사용된 구독자 번호마다 시스템 호출을 한 번 한다. 구독은 발행자에 연결된 뒤부터 센다. 발행자보다 먼저 만든 구독은 첫 대기나 take에서 연결된다([concepts.md](concepts.md#시작-순서와-재시작)) |
 
 `publish()`와 `commit()`은 `flux::Published`를 반환한다. `flux::faulted(p)`는 `Ok`나 `Backpressure`가 아니면 참이다. `Backpressure`는 그 프레임 하나만 버렸다는 뜻이고, 나머지는 고칠 것이 있다는 뜻이다. 다만 `InUse`와, 완료 신호 상한이 설정된 채널의 `FenceFailed`는 다른 호출이나 GPU 작업이 끝나면 자동으로 해소된다.
 
@@ -100,7 +101,7 @@ if (slot) {
 - `loan()`은 shape 없이 슬롯 전체를 `u8`로 loan한다. `commit(nbytes)`는 1차원 loan을 `nbytes`로 줄여 발행한다.
 - commit하지 않은 `Loan`이 소멸하거나 `abort()`를 호출하면 프레임은 발행되지 않는다. 그 슬롯의 이전 프레임은 이미 덮어쓰인 뒤다.
 - loan 중인 슬롯은 링에서 제외된다. loan을 오래 유지하면 `Backpressure`가 늘어난다.
-- `Loan`과 `Frame`는 이동만 가능하고 복사는 불가능하다. 두 타입은 `[[nodiscard]]`라, 받은 값을 버리면 컴파일러가 경고한다. `take()`가 돌려준 프레임을 버리면 그 프레임은 다시 받을 수 없다.
+- `Loan`과 `Frame`은 이동만 가능하고 복사는 불가능하다. 두 타입은 `[[nodiscard]]`라, 받은 값을 버리면 컴파일러가 경고한다. `take()`가 돌려준 프레임을 버리면 그 프레임은 다시 받을 수 없다.
 - 타입이 있는 loan은 `pub->loan({h, w, 3}, flux::DType::U8)`처럼 shape가 먼저다. Python과 numpy의 순서다.
 - 발행자를 `aux_size`와 함께 생성하면 `slot.aux()`가 슬롯의 aux 영역(`aux_size` bytes)이고, `slot.set_aux_len(n)`으로 쓴 길이를 정한다. 구독자는 `Frame::aux()`로 그 길이만큼 읽는다. `aux_size`를 넘는 길이는 commit이 `TooLarge`로 거절한다.
 
@@ -126,17 +127,16 @@ auto flux::create_subscription(node, topic, const QoS & qos, Callback cb,
 ```
 
 - `flux::Subscription(node, topic, qos, cb, options, fingerprint)` 생성자도 같은 인자를 받는다. 생성자에서는 `options`를 생략할 수 없다. `SubscriptionOptions`의 필드는 `device`, `stream`, `memory`이고, 선언한 `stream`이 `device`보다 우선한다.
-
-- 콜백(`Callback`)은 `std::function<void(Frame &&)>`다. `const flux::Frame &`로 받으면 슬롯은 호출 종료 시 반납된다. 프레임을 move해서 보유하면 그 `Frame`의 해제 시 반납되고, 해제는 어느 스레드에서든 가능하다.
+- 콜백(`Callback`)은 `std::function<void(Frame &&)>`다. `const flux::Frame &`로 받으면 슬롯은 콜백이 반환할 때 반납된다. 프레임을 move해서 보유하면 그 `Frame`을 해제할 때 반납되고, 해제는 어느 스레드에서든 가능하다.
 - 한 구독이 동시에 보유 가능한 프레임은 QoS `max_borrow`개다. 그만큼 보유하는 동안 executor는 그 구독의 콜백을 호출하지 않고, 다음 프레임은 링에서 대기한다. depth보다 뒤처진 프레임은 `lost()`에 더해진다.
-- QoS에 거절되는 값이 있으면 생성자가 예외를 던진다([qos.md](qos.md)).
+- QoS에 거절되는 값이 있으면 생성자가 예외를 던진다([qos.md](qos.md)). 발행자가 이미 있고 그 발행자가 구독을 거절해도(구독 프로세스 자리 부족 `Status::SubscribersFull` 등) 생성자가 `flux::Error`를 던진다.
 
 `require_publisher_slots(n)`은 슬롯이 `n`개보다 적은 발행자를 거절한다. executor에 넣기 전에 호출한다.
 
 | 경우 | 동작 |
 | --- | --- |
 | 호출 시점에 이미 연결되어 있다 | `flux::Error`(`Status::InvalidArgument`)를 던진다 |
-| executor 아래에서 연결되는 시점 | 로그를 한 번 남기고, 발행자 재시작 시까지 그 구독을 제외한다 |
+| executor 아래에서 나중에 연결된다 | 로그를 한 번 남기고, 발행자가 재시작할 때까지 그 구독을 제외한다 |
 
 - 발행자가 쓸 슬롯까지 남기려면 `n = max_borrow + 1`로 한다.
 - 같은 토픽의 다른 구독이 점유한 슬롯은 이 검사에 포함되지 않는다.
@@ -159,15 +159,16 @@ auto flux::create_subscription(node, topic, const QoS & qos, Callback cb,
 | --- | --- |
 | `add(sub, priority = 0)` | 콜백이 있는 구독을 넣는다. 콜백이 없으면 `flux::Error`(`Status::InvalidArgument`). 구독은 executor보다 오래 살아야 하고, 다른 executor에 넣지 않는다 |
 | `add_node(node)` | rclcpp와 같다. 노드에 나중에 생긴 엔티티와, 콜백 그룹에 넣은 flux 구독([컴포넌트 컨테이너](#컴포넌트-컨테이너))도 찾는다 |
-| `spin()`, `spin_until_future_complete()` | `cancel()`, context 종료(Ctrl-C), 콜백 예외 중 하나가 발생 시까지 실행한다 |
+| `spin()`, `spin_until_future_complete()` | `cancel()`, context 종료(Ctrl-C), 콜백 예외 중 하나가 일어날 때까지 실행한다 |
 | `cancel()` | 어느 스레드에서든 spin을 끝낸다. spin 전에 호출하면 다음 spin이 바로 끝난다 |
 | `spin_once()`, `spin_some()`, `spin_all()` | `flux::Error`(`Status::Unsupported`)를 던진다. rclcpp wait set 기준으로 처리량을 정해 flux 구독을 건너뛰기 때문이다. `rclcpp::Executor &`로 받는 코드에 넘길 때도 같으므로, 그 코드가 이 셋을 부르지 않는지 확인한다 |
 
 - 우선순위가 큰 구독이 먼저 실행되고, 같은 우선순위는 한 프레임씩 번갈아 실행된다. pass마다 flux 콜백을 64개까지 실행한다.
 - ROS 작업이 준비되면 executor는 flux 콜백 사이에서 ROS 작업을 실행하고, ROS 작업을 1 ms 실행한 뒤에는 대기 중인 flux 작업에 차례를 넘긴다. 그래서 한쪽이 계속 바빠도 다른 쪽이 밀리지 않는다.
 - 한 executor의 flux 구독은 127개까지다. 그보다 많으면 `PartitionedExecutor`로 나눈다.
-- 구독이 연결 시 거절되면(구독 프로세스 자리 부족, 메모리 부족 등) executor는 이유를 로그로 한 번 남기고 그 구독만 제외한다. 제외된 구독은 발행자가 재시작하면 재연결을 시도한다.
+- 구독이 연결할 때 거절되면(구독 프로세스 자리 부족, 메모리 부족 등) executor는 이유를 로그로 한 번 남기고 그 구독만 제외한다. 제외된 구독은 발행자가 재시작하면 재연결을 시도한다.
 - 콜백의 예외는 `spin()` 밖으로 전달된다.
+- 커널이 Linux 5.16 미만이거나 seccomp가 `futex_waitv`를 막으면 `flux::Executor`와 `PartitionedExecutor`의 생성자가 `flux::Error`(`Status::Unsupported`)를 던진다([concepts.md](concepts.md#메모리와-컨테이너)).
 
 ### 콜백이 끝난 뒤 발행
 
@@ -175,7 +176,7 @@ auto flux::create_subscription(node, topic, const QoS & qos, Callback cb,
 
 - 콜백이 반환하면 붙잡아 둔 프레임을 만든 순서대로 발행한다. 발행자가 여럿이어도 만든 순서를 따른다.
 - 콜백이 예외를 던지면 붙잡아 둔 프레임은 발행하지 않고 슬롯을 돌려준다. 그 프레임의 `publish()`가 `Published::Ok`를 반환했더라도 발행되지 않는다.
-- 붙잡아 둔 프레임은 loan처럼 슬롯을 하나씩 점유한다. 쓸 슬롯이 없으면 이 발행자가 그 콜백에서 붙잡아 둔 가장 오래된 프레임을 버리고(`dropped()`에 센다) 새 프레임을 받는다. 나머지의 순서는 그대로다. 한 번의 실행이 출력마다 가장 새 프레임을 남기는 셈이다. 버릴 것이 없거나 버려도 슬롯이 돌아오지 않으면(구독자가 쥔 슬롯, GPU 작업이 남은 슬롯) `Backpressure`다.
+- 붙잡아 둔 프레임은 loan처럼 슬롯을 하나씩 점유한다. 쓸 슬롯이 없으면 이 발행자가 그 콜백에서 붙잡아 둔 가장 오래된 프레임을 버리고(`dropped()`에 센다) 새 프레임을 받는다. 나머지의 순서는 그대로다. 버릴 것이 없거나 버려도 슬롯이 돌아오지 않으면(구독자가 쥔 슬롯, GPU 작업이 남은 슬롯) `Backpressure`다.
 - 해당하는 콜백은 flux 구독의 콜백, `Join`의 콜백, `flux::Executor`와 `PartitionedExecutor`가 실행하는 ROS 콜백(타이머, 구독, 서비스 등), 그리고 `flux::CallbackScope`로 연 범위다. 그 밖에서 하거나 다른 스레드에서 한 발행은 바로 발행된다.
 - 콜백 안에서 다른 executor를 spin하거나 `CallbackScope`를 열면, 그 안에서 만든 프레임은 바깥 콜백이 반환할 때 발행된다.
 - 발행되는 시점은 콜백이 끝난 순간이고 정해진 시각이 아니다. 지연은 짧지만, 발행 시각이 콜백의 실행 시간만큼 흔들린다.
@@ -213,10 +214,10 @@ if (flux::Frame frame = sub->take_blocking(std::chrono::milliseconds(100))) {
 }
 ```
 
-- `take()`는 아직 받지 않은 가장 오래된 프레임을 반환한다. 없으면 빈 `Frame`다.
-- `take_blocking(timeout)`(`std::chrono::nanoseconds`, 기본은 무한)은 프레임 도착 시까지 기다리고, 음수면 무한히 기다린다. 발행자가 없으면 발행자도 기다린다. 노드의 context가 종료되면 100 ms 안에, view를 `max_borrow`개 보유 중이면 즉시 빈 결과를 반환한다.
-- executor가 한 번이라도 처리한 구독에서 `take()`와 `take_blocking()`을 호출하면 `std::logic_error`를 던진다. executor와 사용자가 프레임을 나눠 받게 되기 때문이다. 두 스레드가 한 구독을 동시에 써도 같다. take가 던지는 예외는 이 둘뿐이다.
-- 발행자가 구독을 거절하면(구독자 자리 부족, 슬롯 수 부족, 다른 layout 등) take는 빈 결과를 돌려주고 `refusal()`이 이유를 담는다. 발행자가 재시작할 때까지 다시 붙지 않는다. executor 아래에서와 같다.
+- `take()`는 아직 받지 않은 가장 오래된 프레임을 반환한다. 없으면 빈 `Frame`이다.
+- `take_blocking(timeout)`(`std::chrono::nanoseconds`, 기본은 무한)은 프레임이 도착할 때까지 기다리고, 음수면 무한히 기다린다. 발행자가 없으면 발행자도 기다린다. 노드의 context가 종료되면 100 ms 안에, view를 `max_borrow`개 보유 중이면 즉시 빈 결과를 반환한다.
+- executor가 한 번이라도 처리한 구독에서 `take()`와 `take_blocking()`을 호출하면 `std::logic_error`를 던진다. executor와 사용자가 프레임을 나눠 받게 되기 때문이다. 두 스레드가 한 구독을 동시에 써도, fork한 자식이 부모에게서 받은 구독에서 take해도 같다([concepts.md](concepts.md#fork)). take가 던지는 예외는 이 셋뿐이다.
+- 생성한 뒤에 연결되는 발행자가 구독을 거절하면(구독자 자리 부족, 슬롯 수 부족, 다른 layout 등) take는 빈 결과를 돌려주고 `refusal()`이 이유를 담는다. 발행자가 재시작할 때까지 다시 붙지 않는다. executor 아래에서와 같다.
 - `slot_size()`, `slot_count()`, `aux_size()`는 연결된 발행자의 슬롯 크기, 개수, aux 크기다. 연결 전에는 0이다.
 
 구독의 상태 값은 어느 스레드에서든 읽기 가능하다.
@@ -227,6 +228,7 @@ if (flux::Frame frame = sub->take_blocking(std::chrono::milliseconds(100))) {
 | `lost()` | 받지 못한 프레임 수. 재시작과 관계없이 누적한다 |
 | `refused()` | 빈 결과의 이유별 수([qos.md](qos.md)) |
 | `attach_generation()` | 재연결마다 바뀐다 |
+| `resizes()` | 발행자가 슬롯을 키워 새 공유 메모리로 옮겨 간 횟수([concepts.md](concepts.md#발행자와-슬롯)) |
 | `qos()`, `topic_name()`, `has_callback()` | 생성 시 정한 값 |
 
 ## QoS
@@ -283,7 +285,7 @@ if (img.ok__()) {
 }
 ```
 
-- `View` 접근자의 반환값은 슬롯을 가리키므로 `Frame`가 살아 있는 동안만 유효하다.
+- `View` 접근자의 반환값은 슬롯을 가리키므로 `Frame`이 살아 있는 동안만 유효하다.
 - 프레임이 스키마와 맞지 않으면 `ok__()`가 `false`가 되고 이후 접근자는 빈 값을 반환한다. 읽은 뒤에 `ok__()`를 확인한다.
 
 ROS 메시지 객체는 `<pkg>/flux/<name>_ros.hpp`의 함수로 변환한다. 필드 전체를 복사한다.
@@ -341,7 +343,7 @@ ex.spin();
 
 ## 컴포넌트 컨테이너
 
-컴포넌트 노드의 코드는 어떤 executor가 자신을 실행할지 알지 못하므로, flux 구독을 executor에 `add()`하지 않고 콜백 그룹에 넣는다. 그 그룹을 실행하는 flux executor(`flux::Executor`, `PartitionedExecutor`, 아래 컨테이너)가 구독을 찾아 그 그룹의 스레드에서 실행한다.
+컴포넌트 노드는 자기를 실행할 executor를 정하지 않으므로, flux 구독을 executor에 `add()`하지 않고 콜백 그룹에 넣는다. 그 그룹을 실행하는 flux executor(`flux::Executor`, `PartitionedExecutor`, 아래 컨테이너)가 구독을 찾아 그 그룹의 스레드에서 실행한다.
 
 ```cpp doc:cpp_component
 class Camera : public rclcpp::Node
@@ -372,12 +374,12 @@ void Subscription::add_to_callback_group(node, group = nullptr, priority = 0);
 void message_filters::Subscriber<Adapter>::add_to_callback_group(node, group = nullptr, priority = 0);
 ```
 
-- `group`을 비우면 노드의 기본 그룹에 넣는다. 한 번만 호출하고, 같은 구독을 executor의 `add()`에 다시 넣지 않는다.
+- `group`을 비우면 노드의 기본 그룹에 넣는다. 한 번만 호출하고, 같은 구독을 executor의 `add()`에 다시 넣지 않는다. 두 번째 호출은 `std::logic_error`이고, 콜백이 없는 구독은 `flux::Error`(`Status::InvalidArgument`)다.
 - 구독은 그 그룹을 실행하는 executor보다 오래 살아야 한다. 노드의 멤버로 선언하면 충족된다. 컨테이너가 노드를 소멸시키기 전에 그 노드의 스레드를 멈추기 때문이다.
 
 > **주의:** spin 중에 구독만 소멸시키면(rclcpp 구독을 `reset()`하는 것처럼) executor가 해제된 메모리를 읽는다.
 
-- `flux::Executor`에서는 `remove_node()` 뒤에도 그 노드에서 찾은 flux 구독이 executor 소멸 시까지 실행된다.
+- `flux::Executor`에서는 `remove_node()` 뒤에도 그 노드에서 찾은 flux 구독이 executor가 소멸할 때까지 실행된다.
 - rclcpp executor(rclcpp_components의 `component_container` 등)가 그 그룹을 실행하면 구독에 프레임이 전달되지 않고, flux가 error 로그를 한 번 남긴다.
 - 한 message_filters synchronizer의 입력은 같은 그룹에 넣는다.
 
@@ -467,7 +469,7 @@ ex.spin();
 
 - `Subscriber<Adapter>(node, topic, queue, qos = {})`의 `queue`는 synchronizer나 Cache의 큐 크기다.
 - 큐에 들어가는 `StampedFrame`은 슬롯을 점유한 프레임과 header(stamp, `frame_id`)를 담고, `view()`로 어댑터의 `View`를 반환한다. 프레임 데이터는 복사하지 않고 header만 복사한다.
-- 큐에 든 프레임은 슬롯을 점유하므로 `Subscriber`는 `max_borrow`를 `queue + 1` 이상으로 올리고, 슬롯이 `queue`개 이하인 발행자를 거절한다. 생성자에서 연결되는 경우 `flux::Error`를 던지고, executor 아래에서는 로그를 한 번 남긴 뒤 발행자 재시작 시까지 그 입력을 제외한다.
+- 큐에 든 프레임은 슬롯을 점유하므로 `Subscriber`는 `max_borrow`를 `queue + 1` 이상으로 올리고, 슬롯이 `queue`개 이하인 발행자를 거절한다. 생성자에서 연결되는 경우 `flux::Error`를 던지고, executor 아래에서는 로그를 한 번 남긴 뒤 발행자가 재시작할 때까지 그 입력을 제외한다.
 - 어댑터에 `std_msgs/Header header`가 있어야 한다. header를 읽지 못하거나 stamp가 음수인 프레임은 넘기지 않고 `unreadable()`로 센다. `forwarded()`는 넘긴 수다.
 - 한 synchronizer의 입력은 한 스레드에서 실행되어야 하고, `flux::Executor`에서는 늘 충족된다. `PartitionedExecutor`에서는 입력을 같은 그룹에 넣고 `add_sync_group()`으로 알린다.
 
@@ -501,7 +503,7 @@ flux::Join join({&image}, {&pose}, on_image_and_pose);
 
 ## 오류
 
-생성자와 설정 함수의 실패는 `flux::Error`(`std::runtime_error`)를 던진다. `status()`가 이유(`flux::Status`)를 반환한다. 잘못된 사용(실행 중인 executor에 `add`, 두 스레드가 한 구독을 동시에 사용 등)은 `std::logic_error`다. publish, loan, commit, take는 결과를 반환값으로 알린다.
+생성자와 설정 함수의 실패는 `flux::Error`(`std::runtime_error`)를 던진다. `status()`가 이유(`flux::Status`)를 반환한다. 잘못된 사용(실행 중인 executor에 `add`, 두 스레드가 한 구독을 동시에 사용, executor가 처리하는 구독의 take, fork한 자식의 take 등)은 `std::logic_error`다. publish, loan, commit, take는 결과를 반환값으로 알린다.
 
 | `status()` | 뜻 |
 | --- | --- |
@@ -510,7 +512,7 @@ flux::Join join({&image}, {&pose}, on_image_and_pose);
 | `Status::NotReady` | 아직 발행자가 없다 |
 | `Status::PublisherExists` | 같은 채널의 발행자가 이미 있다 |
 | `Status::SubscribersFull` | 구독 프로세스 자리가 모두 찼다 |
-| `Status::Unsupported` | 이 호스트에서 지원하지 않는다(GPU 경로 없음, `spin_some()` 등) |
+| `Status::Unsupported` | 이 호스트에서 지원하지 않는다(GPU 경로 없음, Linux 5.16 미만이거나 seccomp가 막은 `futex_waitv`, `spin_some()` 등) |
 | `Status::Callback` | 콜백이 실패했다 |
 | `Status::Io` | 시스템 호출이 실패했다 |
 | `Status::InUse` | 다른 스레드가 같은 객체를 사용 중이다 |

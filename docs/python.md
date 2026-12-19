@@ -39,16 +39,17 @@ if flux.faulted(p):
 ```python
 flux.create_publisher(node, topic, *, fingerprint=flux.NO_SCHEMA, slot_size=0, slot_count=0,
                       memory="default", max_subscribers=16, device="cpu", fence_timeout=None,
-                      mirror_to_ros=False, aux_size=0, alloc="arena", max_slot_size=0,
+                      mirror_to_ros=False, mirror_qos=None, aux_size=0, alloc="arena",
+                      max_slot_size=0,
                       max_slot_count=0, alloc_on_subscriber=False,
                       growth="power_of_two", commit_after_callback=False)
 ```
 
 - 인자 순서는 C++ `flux::create_publisher`와 같다. `topic` 뒤의 인자는 이름으로만 받는다. `flux.Publisher(node, topic, ...)` 생성자도 같은 인자를 받는다.
-
 - 기본값은 C++와 같고, 모듈 상수 `flux.DEFAULT_SLOT_SIZE`, `flux.DEFAULT_SLOT_COUNT`, `flux.DEFAULT_MAX_SUBSCRIBERS`, `flux.UNTYPED_SLOT_SIZE`, `flux.SLOT_STRING_BYTES`로도 읽기 가능하다.
 - `publish(array)`는 numpy 배열이나 `bytes`를 dtype, shape와 함께 슬롯에 한 번 복사한다.
 - 같은 채널에 실행 중인 발행자가 있으면 생성자가 `flux.Error`(`status`는 `Status.PUBLISHER_EXISTS`)를 던진다.
+- `mirror_qos`는 `mirror_to_ros=True`일 때 ROS 2 토픽의 QoS다. rclpy `QoSProfile`이나 depth를 받고, `None`이면 depth 1, best effort, volatile이다([ros2_tools.md](ros2_tools.md#발행자의-ros-2-mirror)).
 - `growth`는 `"power_of_two"`, `"best_fit"`, `"static"` 중 하나이고 뜻은 C++ `flux::Growth`와 같다([concepts.md](concepts.md#발행자와-슬롯)).
 - `commit_after_callback=True`이면 flux 구독과 `Join`의 콜백 안에서 한 발행을 그 콜백이 반환할 때 발행한다. 뜻은 C++와 같다([cpp.md](cpp.md#콜백이-끝난-뒤-발행)). rclpy가 실행하는 콜백(타이머, ROS 구독)은 flux가 범위를 열지 않으므로, `flux.callback_scope`로 연다.
 
@@ -119,7 +120,6 @@ flux.create_subscription(node, topic, qos, callback, *, fingerprint=flux.NO_SCHE
 ```
 
 - 인자 순서는 C++ `flux::create_subscription`과 같다. `qos`가 `None`이면 `flux.QoS()`이고, `callback`이 `None`이면 `take()`로 받는다. `callback` 뒤의 인자는 이름으로만 받는다. `flux.Subscription(node, topic, callback=None, *, qos=None, ...)` 생성자도 같은 인자를 받는다.
-
 - 콜백과 `take()`는 `flux.Frame`을 준다. `frame.array`는 슬롯을 가리키는 읽기 전용 numpy 배열이다. `np.asarray(frame)`도 같은 배열이고, `bytes(frame)`은 복사본이다. `shape`, `dtype`, `nbytes`, `aux`(aux 바이트)도 읽는다. `bfloat16` 프레임은 bit가 같은 `uint16` 배열로 읽힌다.
 - Frame이나 그 배열(과 slice, view)이 남아 있는 동안 구독은 그 슬롯을 점유한다. `frame.release()`나 `with frame:` 블록의 끝에서 Frame은 슬롯을 놓지만, 이미 내준 배열은 자기가 사라질 때까지 슬롯을 점유한다. 콜백 밖에서 쓸 값은 `frame.array.copy()`처럼 복사한다. 동시에 보유 가능한 프레임 수는 QoS `max_borrow`(기본 4)다. 장치 메모리 프레임의 `__cuda_array_interface__`를 한 번이라도 읽으면(`hasattr`로 확인만 해도) `release()`와 `with` 블록의 끝은 슬롯을 놓지 않고, Frame 객체가 사라질 때 놓는다. 받는 쪽이 그 메모리를 언제까지 읽을지 알 수 없기 때문이다([gpu.md](gpu.md)). torch는 `torch.from_dlpack()`으로 받는다.
 - CPU 구독의 Frame은 `np.array(frame, copy=..., dtype=...)`의 `copy`와 `dtype`을 numpy의 규칙대로 따른다. `__dlpack__`은 `frame.array`의 것과 같다. 읽기 전용 배열이라서 numpy 2는 DLPack 1.0을 요청한 소비자(`max_version`)에게만 읽기 전용 표시와 함께 내주고, numpy 1.x는 항상 거절한다. GPU 구독의 Frame은 [gpu.md](gpu.md)에 있다.
@@ -132,16 +132,17 @@ flux.create_subscription(node, topic, qos, callback, *, fingerprint=flux.NO_SCHE
 | 멤버 | 뜻 |
 | --- | --- |
 | `Executor(rclpy_executor=None)` | 노드를 실행할 rclpy executor를 지정한다. 생략하면 첫 `add_node()`가 `SingleThreadedExecutor`를 생성한다 |
-| `add(source, priority=0)` | 콜백이 있는 `Subscription`이나 `flux.message_filters.Subscriber`를 추가한다. 콜백이 없으면 `flux.InvalidArgument` |
+| `add(source, priority=0)` | 콜백이 있는 `Subscription`, `flux.message_filters.Subscriber`, [`Join`](#join)을 추가한다. 콜백이 없는 구독이면 `flux.InvalidArgument` |
 | `add_node(node)` | rclpy 노드를 추가한다 |
-| `spin()` | `cancel()`, 콜백 예외, rclpy context 종료 중 하나가 발생할 시점까지 실행한다 |
+| `spin()` | `cancel()`, 콜백 예외, rclpy context 종료 중 하나가 일어날 때까지 실행한다 |
 | `cancel()` | 어느 스레드, 콜백, signal handler에서든 spin을 끝낸다. spin 전에 호출하면 다음 `spin()`이 바로 끝난다. C++와 rclcpp의 `cancel()`과 같은 이름이다 |
 
-- flux 구독만 있으면 executor는 rclpy executor 없이 실행된다. 대기 중에는 GIL을 해제하고, 콜백 호출 시와 100 ms 주기마다 GIL을 획득한다.
+- flux 구독만 있으면 executor는 rclpy executor 없이 실행된다. 대기 중에는 GIL을 해제하고, 콜백을 호출할 때와 100 ms마다 GIL을 획득한다.
 - 노드가 있으면 helper 스레드가 GIL 없이 프레임을 기다렸다가 rclpy executor에 task를 넣는다.
 - rclpy executor로는 `SingleThreadedExecutor`와 `EventsExecutor`가 사용 가능하다. `MultiThreadedExecutor`는 사용하지 않는다. 바쁜 구독이 있으면 다른 스레드가 넣은 task를 늦게 실행하거나 놓치기 때문이다(flux 없이도 재현된다).
 - flux 처리가 한 번에 1 ms를 넘으면 ROS 콜백에 차례를 넘긴다. 우선순위 규칙은 C++와 같다(값이 큰 구독이 먼저, 같으면 한 프레임씩 번갈아).
-- 연결 시 거절된 구독은 로그를 한 번 남기고, 발행자 재시작 시까지 executor에서 제외된다. 나머지 구독은 계속 실행된다.
+- 연결할 때 거절된 구독은 로그를 한 번 남기고, 발행자가 재시작할 때까지 executor에서 제외된다. 나머지 구독은 계속 실행된다.
+- 커널이 Linux 5.16 미만이거나 seccomp가 `futex_waitv`를 막으면 `flux.Executor()`와 `flux.PartitionedExecutor()` 생성이 `flux.Error`(`Status.UNSUPPORTED`)를 던진다([concepts.md](concepts.md#메모리와-컨테이너)).
 
 ## executor 없이 읽기
 
@@ -158,9 +159,9 @@ frame = sub.take_blocking(0.1)
 
 - `take()`는 아직 받지 않은 가장 오래된 프레임을 반환하고, 없으면 `None`이다.
 - 루프의 `del frame`(또는 `frame.release()`)은 필수다. 변수가 앞 프레임을 점유한 채로 `take()`를 계속 호출하면 점유한 프레임이 쌓이고, `max_borrow`(기본 4)개가 되면 `None`이 나온다.
-- executor가 처리하는 구독의 `take()`는 `flux.UsageError`(`RuntimeError`)를 던진다.
+- executor가 처리하는 구독의 `take()`와 `take_blocking()`은 `flux.UsageError`를 던진다. executor가 그 구독을 처음 처리한 뒤부터다.
 
-`take_blocking(timeout_sec=None)`은 프레임 도착 시까지 GIL을 해제하고 기다린다. 초 단위이고 `None`이면 무한히 기다린다(rclpy의 `timeout_sec`과 같다). 발행자가 아직 없으면 발행자도 기다린다.
+`take_blocking(timeout_sec=None)`은 프레임이 도착할 때까지 GIL을 해제하고 기다린다. 초 단위이고 `None`이나 음수이면 무한히 기다린다(rclpy의 `timeout_sec`과 같다). 발행자가 아직 없으면 발행자도 기다린다.
 
 | 경우 | 결과 |
 | --- | --- |
@@ -271,7 +272,7 @@ ex.spin()
 
 | 멤버 | 뜻 |
 | --- | --- |
-| `add(source, group, priority=0)` | 구독이나 [`Join`](#join)을 그룹에 추가한다. Reentrant 그룹은 `flux.InvalidArgument`다 |
+| `add(source, group, priority=0)` | 구독, `flux.message_filters.Subscriber`, [`Join`](#join)을 그룹에 추가한다. Reentrant 그룹은 `flux.InvalidArgument`다 |
 | `add_node(node)` | 노드의 ROS 엔티티를 그 노드의 스레드에서 실행한다 |
 | `on_thread_start(unit, init)` | 그룹이나 노드의 스레드가 실행되기 전에 `init()`을 그 스레드에서 호출한다 |
 | `add_sync_group(*inputs)` | 한 synchronizer의 입력들을 알린다. 입력은 모두 flux 입력이고 한 그룹에 있어야 한다 |
@@ -280,6 +281,7 @@ ex.spin()
 
 - flux 구독을 넣은 그룹에 ROS 엔티티(구독, 타이머, 서비스 등)가 있으면 `spin()`이 거절한다. rclpy executor에는 엔티티를 그룹 단위로 넣는 것이 불가능해서, 그 엔티티가 노드의 스레드에서 실행되어 그룹의 상호 배제가 깨지기 때문이다.
 - flux 입력과 ROS 입력이 섞인 synchronizer는 `flux.Executor`로 실행한다.
+- 모든 스레드가 GIL 하나를 나눠 쓰므로 Python 콜백은 동시에 실행되지 않는다. 노드 스레드는 rclpy 콜백을 하나 실행할 때마다, GIL을 기다리는 그룹 스레드가 있으면 그 스레드에 GIL을 넘긴다. 그래서 쉬지 않고 콜백을 실행하는 노드 옆에서도 그룹 스레드가 프레임을 받고 반납한다.
 
 ## message_filters
 
@@ -303,9 +305,9 @@ ex.add(right)
 ex.spin()
 ```
 
-- `Subscriber(node, adapter, topic, queue_size, qos=None)`의 `queue_size`는 synchronizer나 Cache의 큐 크기다.
+- `Subscriber(node, adapter, topic, queue_size, *, qos=None)`의 `queue_size`는 synchronizer나 Cache의 큐 크기다.
 - 큐에는 `StampedFrame`이 들어간다. `StampedFrame`은 `frame`(슬롯을 점유한 배열), `header`(stamp, `frame_id`), `view()`(어댑터의 `View`)를 가진다.
-- `Subscriber`는 `max_borrow`를 `queue_size + 1` 이상으로 올리고, 슬롯이 `queue_size`개 이하인 발행자는 거절한다. 거절은 생성자에서 연결하는 경우 `flux.Error`이고, executor 아래에서는 로그를 한 번 남기고, 발행자 재시작 시까지 그 입력을 제외한다.
+- `Subscriber`는 `max_borrow`를 `queue_size + 1` 이상으로 올리고, 슬롯이 `queue_size`개 이하인 발행자는 거절한다. 거절은 생성자에서 연결하는 경우 `flux.Error`이고, executor 아래에서는 로그를 한 번 남기고, 발행자가 재시작할 때까지 그 입력을 제외한다.
 - 어댑터에 `std_msgs/Header header`가 없으면 생성자가 `TypeError`를 낸다.
 - header를 읽지 못하거나 stamp가 음수인 프레임은 넘기지 않고 `unreadable`로 센다. `forwarded`는 넘긴 프레임 수다.
 
@@ -333,7 +335,7 @@ flux가 던지는 예외는 모두 `flux.Error`의 하위 클래스이고 `statu
 | --- | --- |
 | `flux.Error`(`Exception`) | 채널이 거절했다. `status` 값의 뜻은 C++와 같다([cpp.md](cpp.md#오류)) |
 | `flux.InvalidArgument`(`flux.Error`, `ValueError`) | 잘못된 인자(슬롯보다 큰 loan, `device`, `memory`, `fence_timeout`, `release` 값 등). `status`는 `INVALID_ARGUMENT` |
-| `flux.UsageError`(`flux.Error`, `RuntimeError`) | 상태가 허락하지 않는 호출. 두 스레드가 한 구독을 동시에 사용, 해제한 frame이나 끝난 loan의 사용, spin 중의 `add()` |
+| `flux.UsageError`(`flux.Error`, `RuntimeError`) | 상태가 허락하지 않는 호출. 두 스레드가 한 구독을 동시에 사용, executor가 처리하는 구독의 take, fork한 자식에서 부모의 구독 사용, 해제한 frame이나 끝난 loan의 사용, spin 중의 `add()` |
 | `flux.WireError`(`flux.Error`, `ValueError`) | 어댑터의 `View`가 스키마와 맞지 않는 프레임을 읽었거나 `Builder`의 쓰기가 슬롯을 넘었다 |
 | `TypeError` | 받지 않는 dtype, 콜백이 아닌 값 |
 | `OverflowError` | `Builder`의 정수 필드에 범위를 넘는 값을 넣었다 |

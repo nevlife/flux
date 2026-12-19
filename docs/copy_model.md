@@ -51,6 +51,7 @@ if loan is not None:
 | 카메라나 라이다 드라이버가 받은 버퍼를 슬롯에 바로 채운다 | 데이터가 슬롯 안에서 만들어진다 |
 | 계산 결과를 loan 배열이나 어댑터의 `alloc__*` 배열에 쓴다 | 위와 같다 |
 | GPU 커널이 loan의 GPU 주소에 쓴다 | 위와 같다 |
+| 라이브러리가 arena scope 안에서 만든 버퍼를 어댑터의 `adopt__<필드>`로 넘긴다 | 버퍼가 처음부터 arena에 있다([messages.md](messages.md#라이브러리가-만든-버퍼-보내기)) |
 
 | 복사가 1인 경우 | 이유 |
 | --- | --- |
@@ -74,8 +75,11 @@ flux 복사 0  : 없음
 | `flux_bridge`로 DDS에 다시 발행한다 | 프레임마다 1 + CDR 쓰기 + DDS 전달 |
 | 발행자의 mirror(`mirror_to_ros`)로 DDS에도 발행한다 | ROS 2 구독자가 있는 동안 프레임마다 1 + CDR 쓰기 + DDS 전달. Python은 CDR을 `bytes`로 한 번 더 복사한다 |
 | `flux_bag`으로 녹화한다 | 프레임마다 1(슬롯 -> 녹화 버퍼). 슬롯은 바로 반납하고, 파일 쓰기는 다른 스레드가 한다 |
-| rviz2 Image 디스플레이 | GPU 텍스처 업로드 1. `Normalize Range`를 활성화하면 CPU가 16-bit와 `32FC1` 프레임을 한 번 더 읽는다. step이 픽셀 크기의 배수가 아닌 행은 CPU에서 먼저 모은다 |
+| `flux_wrapper`의 `publish(const Msg &)`, `publish(std::unique_ptr<Msg>)` | 슬롯과 arena로 1([ros2_tools.md](ros2_tools.md#발행)) |
+| `flux_wrapper` 구독의 JPEG transport | 압축본을 디코딩해 메시지 버퍼에 쓴다([ros2_tools.md](ros2_tools.md#jpeg-압축본)) |
+| `flux_tools/Image`(rviz2) | GPU 텍스처 업로드 1. `Normalize Range`를 활성화하면 CPU가 16-bit와 `32FC1` 프레임을 한 번 더 읽는다. step이 픽셀 크기의 배수가 아닌 행은 CPU에서 먼저 모은다. `CompressedImage` 채널은 GUI 스레드에서 디코딩한 뒤 올린다 |
+| `flux_tools/PointCloud2`(rviz2) | 점을 메시지로 1 |
 
 ## loan의 비용
 
-loan한 슬롯은 commit이나 abort 시까지 링에서 제외되므로, 오래 유지하면 빈 슬롯이 줄어 `Backpressure`가 늘어난다. 데이터가 이미 다른 버퍼에 있으면 `publish()`가 간단하다. 데이터를 만들 위치를 선택 가능하면 loan으로 복사를 없앤다.
+loan한 슬롯은 commit이나 abort할 때까지 링에서 제외되므로, 오래 유지하면 빈 슬롯이 줄어 `Backpressure`가 늘어난다. 데이터가 이미 다른 버퍼에 있으면 `publish()`가 간단하다. 데이터를 만들 위치를 선택 가능하면 loan으로 복사를 없앤다.

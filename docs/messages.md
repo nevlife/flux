@@ -115,7 +115,7 @@ geometry_msgs/Pose pose
 | `Header header` | `v.header__sec()`, `v.header__nanosec()`, `v.header__frame_id()` | `v.header__stamp`(튜플), `v.header__frame_id` | `b.set__header__stamp(s, ns)`, `b.set__header__frame_id(f)` | `b.set__header__stamp(s, ns)`, `b.header__frame_id = f` |
 
 - 중첩된 메시지는 이름을 `__`로 이어 펼친다. `pose.position.x`는 `pose__position__x`다. ROS 필드 이름에는 `__`가 올 수 없으므로(rosidl 규칙) 펼친 이름끼리 겹치지 않는다. 최상위의 `std_msgs/Header`와 `builtin_interfaces/Time` 필드는 시각을 한 번에 읽는 접근자가 따로 있다(C++ `header__sec()`, `stamp__sec()`, Python `header__stamp`, `stamp__stamp`). 더 깊은 곳의 Header는 다른 메시지처럼 펼친다(`target__header__frame_id`).
-- 가변 배열은 `alloc__<name>(n)`이 슬롯 안에, 들어가지 않으면 arena에 할당한다([concepts.md](concepts.md#arena)). 반환한 자리에 바로 쓰면 복사가 없다. 호출 순서는 상관없다.
+- 가변 배열은 `alloc__<name>(n)`이 arena에 할당한다. 길이가 0이거나 arena가 비활성화되어 있으면 슬롯에 할당한다([concepts.md](concepts.md#arena)). 반환한 자리에 바로 쓰면 복사가 없다. 호출 순서는 상관없다.
 - 고정 길이 배열은 `alloc__` 없이 바로 쓴다.
 - 숫자 가변 배열은 `alloc_device__<name>(n)`으로 GPU에서 쓰고 `<name>__device`(C++는 `<name>__device()`)로 GPU에서 읽는 것도 가능하다([gpu.md](gpu.md#생성-메시지의-gpu-필드)).
 - 슬롯과 arena 모두 자리가 모자라면(arena가 비활성화되었거나 가득 찬 경우) C++ `alloc__`은 빈 `Span`을 반환하고, 그 뒤 `Builder`는 `false`, `commit__()`은 발행 없이 `TooLarge`를 반환한다.
@@ -144,6 +144,7 @@ geometry_msgs/Pose pose
 | `@optional` 필드 | 지원하지 않는다 |
 | `T[N]`에서 N > 65536 | `T[]`를 사용한다 |
 | 자기 자신을 포함하는 타입, 필드가 없는 중첩 타입 | 펼치기가 불가능하다 |
+| 고정 길이 배열과 중첩 메시지를 펼친 필드가 4096개를 넘는 메시지 | 고정 길이 배열의 중첩을 줄이거나 `T[]`를 사용한다 |
 
 프레임 하나의 최대 크기는 4 GiB다. 길이와 위치를 32-bit로 적기 때문이다. 슬롯 안의 부분(고정 필드와 메시지 자신의 문자열)은 발행자의 `slot_size`가, arena에 저장한 부분(배열과 메시지 배열)은 arena 크기(최대 16 GiB)가 상한이다.
 
@@ -168,10 +169,11 @@ b = Image.build__(pub)
 b.adopt__data(pixels)
 ```
 
-- 프로세스를 `LD_PRELOAD=libflux_heaphook.so`로 시작해야 한다(flux_ffi와 같은 `lib`에 설치된다). 없으면 `ArenaScope::open()`과 `arena_scope()`가 `false`이고 아무것도 바뀌지 않는다.
+- 프로세스를 `LD_PRELOAD=libflux_heaphook.so`로 시작해야 하고(flux_ffi와 같은 `lib`에 설치된다), arena가 켜져 있어야 한다([concepts.md](concepts.md#arena)의 `FLUX_ARENA_BYTES`). 둘 중 하나라도 아니면 C++ `ArenaScope::open()`은 `false`, Python `with flux.arena_scope() as opened`의 `opened`는 `False`이고, 아무것도 바뀌지 않는다.
 - scope 안에서는 그 스레드의 모든 할당(`malloc`, `new`, numpy 배열)이 arena로 가므로, 버퍼를 만드는 호출만 감싼다. arena가 가득 차면 일반 힙으로 간다.
+- numpy는 1024 B 미만의 배열에 전에 해제한 버퍼를 다시 쓴다. 그런 배열은 scope 안에서 만들어도 arena 밖에 있을 수 있고, `adopt__<name>`이 복사한다.
 - `adopt__<name>`은 기본 타입 가변 배열 필드에 있다. 버퍼가 arena에 없으면 복사하고 `false`를 반환한다. Python은 C-contiguous이고 원소 크기가 필드와 같은 numpy 배열만 받는다.
-- 넘긴 버퍼는 프레임이 소유한다. 그 슬롯에 다음 프레임을 쓰는 시점에 C++ 컨테이너를 지우고 Python 배열의 참조를 해제한다.
+- 넘긴 버퍼는 프레임이 소유한다. 그 슬롯에 다음 프레임을 쓸 때 C++ 컨테이너를 지우고 Python 배열의 참조를 해제한다.
 - preload한 프로세스는 모든 `malloc`에 검사가 하나 더해진다.
 
 ## tensor 메시지

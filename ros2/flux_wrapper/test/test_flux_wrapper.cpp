@@ -2220,6 +2220,45 @@ TEST_F(WrapperTest, AMessageFiltersSynchronizerPairsTwoTopicsByStamp)
   EXPECT_EQ(left.unreadable(), 0U);
 }
 
+namespace
+{
+// The user's work on a pair in the message_filters example of docs/ros2_tools.md.
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+std::atomic<bool> paired{false};
+
+template <class L, class R>
+void use(const L &, const R &)
+{
+  paired = true;
+}
+}  // namespace
+
+// The message_filters example of docs/ros2_tools.md, as written there.
+TEST_F(WrapperTest, TheDocumentedSynchronizerPairsTwoTopics)
+{
+  const rclcpp::Node::SharedPtr node = node_;
+  // [doc:wrapper_message_filters]
+  using flux_wrapper::message_filters::Stamped;
+  using Policy = message_filters::sync_policies::ApproximateTime<Stamped<Image>, Stamped<Image>>;
+  using Ptr = std::shared_ptr<const Stamped<Image>>;
+
+  flux_wrapper::message_filters::Subscriber<Image> left(*node, "left", rclcpp::QoS(10), 10);
+  flux_wrapper::message_filters::Subscriber<Image> right(*node, "right", rclcpp::QoS(10), 10);
+  message_filters::Synchronizer<Policy> sync(Policy(10), left, right);
+  sync.registerCallback(std::function<void(const Ptr &, const Ptr &)>(
+    [](const Ptr & l, const Ptr & r) { use(l->view->data(), r->view->data()); }));
+  // [doc:/wrapper_message_filters]
+  flux_wrapper::Publisher<Image> lpub(*node, "left", rclcpp::QoS(10));
+  flux_wrapper::Publisher<Image> rpub(*node, "right", rclcpp::QoS(10));
+  std::int32_t sec = 0;
+  run_until(paired, [&] {
+    ++sec;
+    EXPECT_TRUE(lpub.publish(image(sec, {1, 2, 3})));
+    EXPECT_TRUE(rpub.publish(image(sec, {4, 5, 6})));
+  });
+  EXPECT_TRUE(paired);
+}
+
 // A negative stamp is no ROS time: the filter counts it instead of forwarding it to a synchronizer
 // that would throw on it.
 TEST_F(WrapperTest, AMessageFiltersInputDropsANegativeStamp)

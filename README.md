@@ -32,7 +32,7 @@ CUDA 스트림을 선언한 채널은 GPU에서 쓴 데이터를 다른 프로�
 
 ### Jetson
 
-Jetson은 CPU와 GPU가 메모리를 공유한다. flux는 공유 메모리 슬롯을 GPU에 등록하므로, GPU가 슬롯을 복사 없이 읽는다. Orin에서 GPU가 등록한 공유 메모리를 읽는 속도는 `cudaMalloc`으로 할당한 메모리와 같았다(9.2 MB 합산 커널이 둘 다 59~60 μs).
+Jetson은 CPU와 GPU가 메모리를 공유한다. flux는 공유 메모리 슬롯을 GPU에 등록하므로, GPU가 슬롯을 복사 없이 읽는다. Jetson AGX Orin(JetPack 7.2, L4T R39.2.1)에서 GPU가 등록한 공유 메모리를 읽는 속도는 `cudaMalloc`으로 할당한 메모리와 같았다(2026-10-14 측정, 9.2 MB 합산 커널이 둘 다 59~60 μs).
 
 ### 그 밖
 
@@ -47,16 +47,19 @@ Jetson은 CPU와 GPU가 메모리를 공유한다. flux는 공유 메모리 슬�
 
 ## 빌드
 
-colcon 워크스페이스의 `src/` 아래에 submodule(nanobind)과 함께 받아 빌드한다.
+colcon 워크스페이스의 `src/` 아래에 submodule(nanobind)과 함께 받고, ROS 의존성(rosbag2, rviz2, image_transport, libjpeg 등)을 rosdep으로 설치한 뒤 빌드한다.
 
 ```bash
 cd ~/ros2_ws/src
 git clone --recurse-submodules <flux 저장소 주소> flux
 cd ~/ros2_ws
 source /opt/ros/<distro>/setup.bash
+rosdep install --from-paths src --ignore-src -y
 colcon build --symlink-install
 source install/setup.bash
 ```
+
+첫 빌드에서 rustup이 `rust-toolchain.toml`에 고정된 Rust 버전을 설치하고, cargo가 `Cargo.lock`에 적힌 crate를 내려받는다. 그래서 네트워크가 필요하다.
 
 ## 빠른 시작
 
@@ -97,7 +100,7 @@ ex.spin()
 
 ## 패키지
 
-- `flux_core`: Rust 엔진. 공유 메모리 링, discovery, 생존 확인, executor
+- `flux_core`: Rust 엔진. 공유 메모리 링, discovery, 생존 확인, executor. 공개 Rust API가 아니고, 밖에서는 C ABI(`flux_ffi`)로만 쓴다
 - `flux_ffi`: C ABI(`flux.h`, `libflux_ffi.so`)
 - `flux_cpp`: C++ API와 rclcpp 통합(`flux::Publisher`, `flux::Subscription`, `flux::Executor`)
 - `flux_py`: Python 모듈 `flux`(nanobind, numpy)

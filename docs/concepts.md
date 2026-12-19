@@ -13,7 +13,7 @@ C++와 Python API에 공통인 규칙이다. 언어별 사용법은 [cpp.md](cpp
 
 - ROS 2처럼 한 이름에 fingerprint가 다른 채널이 공존 가능하다.
 - 채널은 ROS domain(`ROS_DOMAIN_ID`, 없으면 0)마다 따로다. DDS처럼 domain이 다른 프로세스끼리는 같은 이름이어도 만나지 않고, 목록에도 보이지 않는다. rcl의 init option으로 준 domain은 읽지 않는다.
-- 이름은 185자까지이고 `A-Z a-z 0-9 _ /`만 사용 가능하다. 다른 문자가 있으면 생성자가 `INVALID_ARGUMENT`를 낸다.
+- 이름은 namespace를 적용한 이름 기준으로 185자까지이고 `A-Z a-z 0-9 _ /`만 사용 가능하다. 넘거나 다른 문자가 있으면 생성자가 `INVALID_ARGUMENT`를 낸다. rclcpp와 rclpy 노드에서는 ROS의 이름 검사가 허용하지 않는 문자를 먼저 거절한다(C++ `rclcpp::exceptions::InvalidTopicNameError`, Python `RCLError`).
 
 채널은 `/dev/shm`에 파일 두 종류를 만든다. 이름의 `/`는 `.`으로 바뀐다. 죽은 프로세스가 남긴 파일은 다음에 시작하는 flux 프로세스가 지운다.
 
@@ -57,7 +57,7 @@ arena는 발행 프로세스마다 하나 있는 공유 메모리다. 생성된 
 | 항목 | 동작 |
 | --- | --- |
 | 생성 시점 | 배열이 있는 첫 프레임 |
-| 크기 | 환경 변수 `FLUX_ARENA_BYTES`(바이트 수). 기본값이자 최대값은 16 GiB이고, 0이면 arena를 비활성화한다. 숫자가 아닌 값은 메시지를 남기고 기본값을 쓰고, 최대값보다 큰 값은 최대값으로 줄인다. 프로세스의 모든 발행자가 나눠 쓴다 |
+| 크기 | 환경 변수 `FLUX_ARENA_BYTES`(바이트 수). 기본값이자 최대값은 16 GiB이다. 값은 4 KiB 단위로 내림하므로 4096 미만(0 포함)이면 arena를 비활성화한다. 숫자가 아닌 값은 메시지를 남기고 기본값을 쓰고, 최대값보다 큰 값은 최대값으로 줄인다. 프로세스의 모든 발행자가 나눠 쓴다 |
 | 공간이 모자라면 | commit이 `TOO_LARGE`를 낸다. SIGBUS는 발생하지 않는다 |
 | arena 비활성화 시 | 모든 가변 필드를 슬롯에 저장하고, 슬롯보다 큰 프레임의 commit이 `TOO_LARGE`를 낸다. 타입의 기본 슬롯에는 배열 자리가 없으므로 `slot_size`를 지정한다 |
 | 삭제 시점 | 발행 프로세스의 정상 종료. 죽은 프로세스의 arena는 다음 flux 프로세스가 지운다 |
@@ -105,7 +105,7 @@ arena는 발행 프로세스마다 하나 있는 공유 메모리다. 생성된 
 
 ## 스레드
 
-- 두 스레드가 한 `Publisher`나 한 `Subscription`을 동시에 사용하면 거절된다. 발행자는 `InUse`나 빈 loan을 반환하고, 구독은 예외를 던진다(C++ `std::logic_error`, Python `RuntimeError`).
+- 두 스레드가 한 `Publisher`나 한 `Subscription`을 동시에 사용하면 거절된다. 발행자는 `InUse`나 빈 loan을 반환하고, 구독은 예외를 던진다(C++ `std::logic_error`, Python `flux.UsageError`).
 - 순차 사용은 호출마다 스레드가 달라도 가능하다(rclcpp, rclpy의 MultiThreadedExecutor).
 - executor가 처리하는 구독에서 직접 `take()`를 호출하면 같은 예외가 발생한다. executor와 사용자가 프레임을 나눠 받게 되기 때문이다.
 - 여러 스레드가 각자 모든 프레임을 받으려면 스레드마다 구독을 만든다.
@@ -113,7 +113,7 @@ arena는 발행 프로세스마다 하나 있는 공유 메모리다. 생성된 
 
 ## fork
 
-fork한 자식 프로세스에서는 상속받은 채널이 사용 불가능하다. 구독의 `take()`는 예외(C++ `std::logic_error`, Python `RuntimeError`)를 던지고, 발행은 거절된다. 자식이 새로 만든 발행자와 구독은 정상 동작한다.
+fork한 자식 프로세스에서는 상속받은 채널이 사용 불가능하다. 구독의 `take()`는 예외(C++ `std::logic_error`, Python `flux.UsageError`)를 던지고, 발행은 거절된다. 자식이 새로 만든 발행자와 구독은 정상 동작한다.
 
 ## 신뢰와 권한
 

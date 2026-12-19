@@ -75,7 +75,7 @@ repos:
         # One run: a changed header checks every translation unit, so parallel batches multiply.
         require_serial: true
 
-      # Reads every document and both example sources, so any of them changing reruns it.
+      # Reads every document and every example source, so any of them changing reruns it.
       - id: doc-examples
         name: document fences match the tested examples
         entry: scripts/check_doc_examples.py

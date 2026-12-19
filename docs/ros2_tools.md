@@ -1,6 +1,6 @@
 # ROS 2 도구
 
-flux 채널은 DDS의 ROS 그래프에 없으므로 기본 ROS 2 도구(`ros2 topic`, `ros2 bag`, rqt, rviz2)로는 확인 불가능하다. `ros2/` 아래의 세 패키지가 flux 채널을 이 도구들과 연결한다.
+flux 채널은 DDS의 ROS 그래프에 없으므로 기본 ROS 2 도구(`ros2 topic`, `ros2 bag`, rqt, rviz2)로는 확인 불가능하다. `ros2/` 아래의 `flux_bridge`, `flux_bag`, `flux_tools`가 flux 채널을 이 도구들과 연결한다. 같은 디렉터리의 `flux_wrapper`는 flux 없이도 빌드되는 드라이버용 API다([flux_wrapper](#flux_wrapper)).
 
 | 패키지 | 하는 일 | 복사 |
 | --- | --- | --- |
@@ -65,9 +65,9 @@ mirror를 활성화하면 발행자가 같은 이름의 ROS 2 토픽도 발행�
 | 발행 경로 | `publish()`와 commit은 변환을 기다리지 않는다 |
 | ROS 2 구독자가 없는 경우 | flux 구독을 해제하고 100 ms마다 구독자 수만 확인한다. 구독자 번호(`max_subscribers`)를 차지하지 않는다 |
 | ROS 2 구독자가 있는 경우 | flux 구독자 하나로 연결되므로 구독자 번호 하나를 사용한다. 발행자의 `subscriber_count`에도 1로 들어간다 |
-| DDS QoS | depth 1, best-effort, volatile |
+| DDS QoS | 기본 depth 1, best-effort, volatile. C++ `mirror_to_ros(qos)`, Python `mirror_qos`로 바꾼다 |
 | flux QoS | depth 1, `max_borrow` 1 |
-| 생성 비용 | 활성화 시 설치된 `.msg`를 모두 읽는다 |
+| 생성 비용 | 활성화할 때 설치된 `.msg`를 모두 읽는다 |
 | 거절하는 것 | 타입이 없는 발행자(`kNoSchema`, `NO_SCHEMA`), fingerprint가 설치된 `.msg`에 없는 발행자, 설치된 타입의 GPU 메모리 채널이 아닌 GPU 메모리 발행자. C++은 `flux::Error`, Python은 `flux.Error`(`INVALID_ARGUMENT`)다 |
 | Python | 스레드는 `threading.Thread`이고 rclpy 발행자에 `bytes`로 발행한다. 발행자 객체가 사라지면 스레드도 종료된다 |
 
@@ -133,6 +133,7 @@ flux_wrapper::Subscription<my_msgs::msg::Foo> sub(
 | 최상위에 `uint8[] data`나 `byte[] data`가 있는 타입 | `alloc_data(n)`, `alloc_buffer(n)` | `data()`, `size()`, `on_device()`, `device_ptr()`, `stream()`, `after()` |
 
 - 이 문서에서 `data`는 최상위의 `uint8[] data`나 `byte[] data`다. 다른 이름이나 다른 원소 타입의 배열, 중첩된 메시지 안의 `data`는 다른 필드와 같다.
+- Lyrical의 C++ 메시지에서 `uint8[]`은 `rosidl::Buffer`다. wrapper는 이것을 CPU 바이트 배열로만 다룬다. CPU가 아닌 backend가 준 버퍼면 `data()`와 vector 변환이 `std::runtime_error`를 던진다.
 - `set_from(msg)`는 `data`를 뺀 필드를 한 번에 쓰고 `data`는 그대로 둔다. `data`가 없는 타입은 모든 필드를 쓴다. flux 경로에서는 바로 슬롯에 쓰므로, 슬롯에 들어가지 않는 필드가 있으면 loan이 `false`가 된다. `alloc_data(n)`과 호출 순서는 상관없다.
 - loan이 `false`면 `alloc_data(n)`은 빈 span을, `alloc_buffer(n)`은 `false`인 `Buffer`를 반환한다. 빈 슬롯이 없을 때, 앞서 쓴 필드나 `data`가 슬롯이나 aux에 들어가지 않았을 때, 발행자 없이 만든 loan일 때다. publish가 보내지 않을 `data`를 쓰지 않게 하기 위해서다. Python은 둘 다 `None`이다.
 - `without_data()`는 `data`를 비운 메시지를 반환한다. 두 경로 모두 `data`를 읽거나 복사하지 않는다. ROS 경로에서는 메시지의 introspection type support로 필드를 복사한다. `data`가 없는 타입은 `to_msg()`와 같다.
@@ -142,7 +143,7 @@ flux_wrapper::Subscription<my_msgs::msg::Foo> sub(
 ### 발행
 
 - `publish(std::unique_ptr<Msg>)`와 `publish(const Msg &)`는 이미 만든 ROS 메시지를 보낸다. flux 경로에서는 슬롯과 arena로 한 번 복사한다. 메시지를 계속 사용하는 쪽은 `const Msg &`를 사용한다. ROS 경로에서 복사본을 만들지 않는다.
-- `publish()`는 `flux_wrapper::PublishResult`를 반환한다. 메시지가 나갔으면 참이고(`if (!pub.publish(m))`), 아니면 `status()`가 이유(`Published::Backpressure`는 빈 슬롯 없음, `TooLarge`는 필드가 슬롯이나 aux에 들어가지 않음, `DeviceError`는 CUDA 복사 실패나 이미지의 step과 슬롯 pitch 불일치 등)다. 결과를 버리면 컴파일러가 경고한다. Python은 `PublishResult`(참과 거짓, `status`는 `"backpressure"` 같은 문자열)다.
+- `publish()`는 `flux_wrapper::PublishResult`를 반환한다. 메시지가 나갔으면 참이고(`if (!pub.publish(m))`), 아니면 `status()`가 이유(`Published::Backpressure`는 빈 슬롯 없음, `TooLarge`는 필드가 슬롯이나 aux에 들어가지 않음, `DeviceError`는 CUDA 복사 실패 등)다. 결과를 버리면 컴파일러가 경고한다. Python은 `PublishResult`(참과 거짓, `status`는 `"backpressure"` 같은 문자열)다.
 - mirror는 발행자에 준 QoS로 ROS 2 토픽을 발행한다. ROS 경로와 같으므로, 기본 QoS(reliable)로 만든 일반 ROS 노드도 받는다. QoS의 depth만큼 mirror가 변환이 밀린 프레임을 기다린다.
 - `get_subscription_count()`는 ROS 경로에서 rclcpp 값을, flux 경로에서 `subscriber_count()`를 반환한다.
 - `PublisherOptions::alloc`(Python `alloc="arena"|"slot"`)은 flux 경로의 `Cpu` 발행자에만 적용된다. 기본 `Arena`는 `data`를 발행 프로세스의 arena에 저장한다. `Slot`은 `data`까지 모두 슬롯 안에 두고, 슬롯(기본 4 MiB)에 들어가지 않는 메시지는 보내지 않는다. Jetson 같은 통합 GPU에서 `Device::Cuda` 구독은 두 발행자의 `data`를 모두 복사 없이 GPU에서 읽는다. `Arena` 발행자의 `data`는 구독 프로세스가 arena를 GPU에 등록해서 읽는다([gpu.md](gpu.md)).
@@ -155,7 +156,7 @@ flux_wrapper::Subscription<my_msgs::msg::Foo> sub(
 - `View`는 복사할 수 없다. 복사본이 슬롯보다 오래 남지 않게 하기 위해서다. 콜백 뒤에도 쓰려면 아래의 `HeldCallback`을 쓴다.
 - 콜백이 `std::shared_ptr<const View<Msg>>`를 받으면(`HeldCallback`) 콜백 뒤에도 View를 보유 가능하다. 포인터가 살아 있는 동안 View가 읽는 메시지가 남고, flux 경로에서는 슬롯도 남는다. 마지막 포인터가 사라지는 시점에 반납되며, 반납하는 스레드는 무관하다.
 - `SubscriptionOptions::max_borrow`(기본 4, flux QoS의 기본값)는 한 구독에서 동시에 살아 있는 View의 최대 수다. 콜백 안의 View와 보유한 View를 합한다. 0이면 생성자가 `std::invalid_argument`를 던진다.
-- flux 경로에서는 View를 `max_borrow`개 보유한 동안 다음 프레임이 발행자의 링에서 기다린다. 슬롯이 `max_borrow`개 이하인 발행자는 거절한다. 생성자에서 연결 시에는 `flux::Error`를 던지고, executor 아래에서는 로그를 한 번 남기고 발행자 재시작 시까지 그 구독을 제외한다.
+- flux 경로에서는 View를 `max_borrow`개 보유한 동안 다음 프레임이 발행자의 링에서 기다린다. 슬롯이 `max_borrow`개 이하인 발행자는 거절한다. 생성자에서 연결할 때는 `flux::Error`를 던지고, executor 아래에서는 로그를 한 번 남기고 발행자가 재시작할 때까지 그 구독을 제외한다.
 - 보유된 슬롯에는 발행자가 쓰지 않는다. 프레임이 버려지지 않으려면 발행자의 `slot_count`가 같은 토픽의 모든 구독이 동시에 점유하는 수보다 1 이상 커야 한다.
 - ROS 경로에서 `max_borrow`는 `Cuda` 구독의 GPU 버퍼 수만 정한다. 버퍼가 모두 점유되어 있으면 그 메시지를 건너뛰고 오류 로그를 한 번 남긴다. Reentrant 그룹에서 콜백이 `max_borrow`개보다 많이 겹치는 경우도 같다. 호스트 구독에는 제한이 없다.
 
@@ -165,20 +166,23 @@ flux_wrapper::Subscription<my_msgs::msg::Foo> sub(
 
 ```cpp
 #include <flux_wrapper/message_filters.hpp>
-#include <message_filters/sync_policies/approximate_time.h>
-#include <message_filters/synchronizer.h>
+#include <message_filters/sync_policies/approximate_time.hpp>
+#include <message_filters/synchronizer.hpp>
+```
 
+```cpp doc:wrapper_message_filters
 using flux_wrapper::message_filters::Stamped;
 using Policy = message_filters::sync_policies::ApproximateTime<Stamped<Image>, Stamped<Image>>;
 using Ptr = std::shared_ptr<const Stamped<Image>>;
 
-flux_wrapper::message_filters::Subscriber<Image> left(node, "left", rclcpp::QoS(10), 10);
-flux_wrapper::message_filters::Subscriber<Image> right(node, "right", rclcpp::QoS(10), 10);
+flux_wrapper::message_filters::Subscriber<Image> left(*node, "left", rclcpp::QoS(10), 10);
+flux_wrapper::message_filters::Subscriber<Image> right(*node, "right", rclcpp::QoS(10), 10);
 message_filters::Synchronizer<Policy> sync(Policy(10), left, right);
 sync.registerCallback(std::function<void(const Ptr &, const Ptr &)>(
   [](const Ptr & l, const Ptr & r) { use(l->view->data(), r->view->data()); }));
 ```
 
+- 여기서 `Image`는 `sensor_msgs::msg::Image`이고, `use()`는 사용자의 처리다.
 - synchronizer가 받는 메시지는 `Stamped<Msg>`다. `header`는 메시지 header의 사본이고, `view`는 `std::shared_ptr<const View<Msg>>`다(`HeldCallback`과 같다). flux 경로에서는 `view`가 살아 있는 동안 슬롯을 보유한다.
 - 네 번째 인자는 synchronizer나 `Cache`의 큐 크기다. 큐에 든 메시지가 View를 보유하고 필터는 버리기 전에 새 것을 넣으므로, `max_borrow`를 큐 크기 + 1로 올린다. flux 경로에서는 슬롯이 그보다 많지 않은 발행자를 거절한다.
 - stamp가 음수인 메시지는 ROS 시각이 아니어서 필터가 예외를 던진다. 그래서 넘기지 않고 `unreadable()`로 센다. 넘긴 수는 `forwarded()`다.
@@ -197,7 +201,6 @@ sync.registerCallback(std::function<void(const Ptr &, const Ptr &)>(
 - ROS 경로의 `Cuda` 구독은 구독마다 GPU 버퍼를 `max_borrow`개 생성하고, 메시지 수신마다 빈 버퍼로 복사한다. 버퍼마다 스트림이 따로 있다.
 - GPU 메모리 프레임을 `stream()`이 아닌 스트림 `s`에서 읽으면, 반납 전에 `View::after(s)`를 호출한다. `stream()`이 `s`에 지금까지 올린 작업 뒤에 오게 해서, 슬롯이나 GPU 버퍼가 그 작업이 완료된 뒤 반납된다. 호출하지 않으면 그 작업이 완료되기 전에 발행자가 슬롯에 새 프레임을 쓸 가능성이 있다.
 - GPU 기능은 CMake가 CUDAToolkit을 찾은 경우에 컴파일된다. 찾지 못해도 `Device::Cuda`, `stream()`, `after()`는 있으므로 코드는 그대로 빌드된다. 그 빌드에서 `stream()`은 null이고 `after()`는 참이다.
-- 이미지 형식을 준 `Cuda` 발행자가 `Cuda`를 쓰지 못하면, 경고를 남기고 형식을 버린 `Cpu` 발행자가 된다. `Cpu`를 요청하면서 형식을 주면 생성자가 `flux::Error`를 던진다.
 
 ### JPEG 압축본
 
@@ -258,7 +261,7 @@ sync.registerCallback(std::function<void(const Ptr &, const Ptr &)>(
 ## flux_bag
 
 ```bash
-ros2 bag record_flux -a                         # 모든 flux 채널과 ROS 토픽, 서비스
+ros2 bag record_flux -a                         # 모든 flux 채널과 ROS 토픽, 서비스(Lyrical은 action도)
 ros2 bag record_flux --topics /camera/image /imu   # 이름으로. flux와 ROS 이름은 한 목록이다
 ros2 bag record_flux -a -s mcap --storage-preset-profile zstd_fast   # 무손실 압축
 ros2 bag play_flux rosbag2_2026_10_23-10_00_00
@@ -266,7 +269,7 @@ ros2 bag convert_flux rosbag2_2026_10_23-10_00_00 -o converted
 ros2 bag convert_to_flux ros_bag -o flux_bag --topics /velodyne_points   # ROS 토픽을 flux 채널로
 ```
 
-`record_flux`와 `play_flux`는 `ros2 bag record`, `ros2 bag play`의 옵션을 모두 받는다. 인자 정의, 검사, rosbag2 옵션으로의 변환은 설치된 `ros2bag`의 것을 그대로 쓴다. 그래서 ROS 토픽은 `ros2 bag record`, `ros2 bag play`와 똑같이 녹화, 재생되고, flux 채널은 같은 bag에 들어간다. 옵션 목록은 `-h`로 본다. 옵션은 이름 전체로만 받고 줄인 이름은 받지 않는다. 설치된 rosbag2에 없는 옵션(다른 배포판의 rosbag2에만 있는 `play`의 `--storage`, `--actions` 등)은 그 이름을 대며 거절한다. 아래 표는 각 옵션이 flux 채널에 어떻게 적용되는지다.
+`record_flux`와 `play_flux`는 `ros2 bag record`, `ros2 bag play`의 옵션을 모두 받는다. 인자 정의, 검사, rosbag2 옵션으로의 변환은 설치된 `ros2bag`의 것을 그대로 쓴다. 그래서 ROS 토픽은 `ros2 bag record`, `ros2 bag play`와 똑같이 녹화, 재생되고, flux 채널은 같은 bag에 들어간다. 옵션 목록은 `-h`로 본다. 옵션은 이름 전체로만 받고 줄인 이름은 받지 않는다. 설치된 rosbag2에 없는 옵션(다른 배포판의 rosbag2에만 있는 `play`의 `--storage`, `--actions` 등)은 그 이름을 대며 거절한다. 아래 표는 각 옵션이 flux 채널에 어떻게 적용되는지다. (Lyrical)로 표시한 옵션은 Lyrical의 rosbag2에만 있고, (Jazzy)로 표시한 것은 Jazzy의 rosbag2에만 있다.
 
 ### 녹화
 
@@ -293,15 +296,16 @@ string ros_type          # fingerprint가 가리키는 설치된 타입(sensor_m
 
 | 옵션 | flux 채널에서 |
 | --- | --- |
-| `--topics`(위치 인자도), `-a`, `--all-topics`, `-e`, `--exclude-regex`, `--exclude-topics`, `--include-hidden-topics` | 채널 이름에 ROS 토픽 이름과 같은 규칙으로 적용한다. `-x`는 `--exclude-regex`와 같다 |
+| `--topics`, 위치 인자(Jazzy, deprecated), `-a`, `--all`, `--all-topics`, `-e`, `--exclude-regex`, `--exclude-topics`, `--include-hidden-topics` | 채널 이름에 ROS 토픽 이름과 같은 규칙으로 적용한다. `-x`는 `--exclude-regex`와 같다 |
 | `--topic-types`, `--exclude-topic-types` | 채널의 fingerprint가 가리키는 설치된 ROS 타입(`sensor_msgs/msg/Image` 등)으로 비교한다. 타입이 설치되어 있지 않은 채널은 `flux_msgs/msg/FluxFrame`으로 본다 |
 | `--no-discovery` | 시작할 때 있던 채널만 녹화한다 |
-| `-o`, `-s`, `--storage-config-file`, `--storage-preset-profile`, `-b`, `-d`, `--custom-data` | bag 전체에 적용된다 |
-| `--max-cache-size`, `--snapshot-mode` | rosbag2 writer의 cache다. flux 프레임도 ROS 메시지처럼 이 cache를 거친다(아래) |
+| `-o`, `-s`, `--storage-config-file`, `--storage-preset-profile`, `-b`, `-d`, `--max-bag-files`(Lyrical), `--custom-data` | bag 전체에 적용된다 |
+| `--max-cache-size`, `--max-cache-duration`(Lyrical), `--snapshot-mode` | rosbag2 writer의 cache다. flux 프레임도 ROS 메시지처럼 이 cache를 거친다(아래) |
 | `--compression-mode`, `--compression-format`, `--compression-queue-size`, `--compression-threads`, `--compression-threads-priority` | flux 프레임도 압축된다. `message` 모드는 flux 프레임 하나하나를 압축한다 |
 | `--start-paused`, `--disable-keyboard-controls`, `--node-name`, `--log-level` | 녹화기 전체에 적용된다. pause 동안의 프레임은 받지만 쓰지 않는다 |
 | `--use-sim-time` | flux 프레임의 시각도 녹화기의 시계(`/clock`)로 기록한다. 첫 `/clock` 전의 프레임은 쓰지 않는다 |
-| `--services`, `--all-services`, `--exclude-services`, `--include-unpublished-topics`, `--ignore-leaf-topics`, `--qos-profile-overrides-path`, `-p`, `-f` | ROS 토픽과 서비스에만 적용된다. flux 채널은 발행자가 있을 때만 목록에 있고, QoS와 직렬화 형식이 없다 |
+| `--services`, `--all-services`, `--exclude-services`, `--actions`(Lyrical), `--all-actions`(Lyrical), `--exclude-actions`(Lyrical), `--static-topics-path`(Lyrical), `--repeat-transient-local`(Lyrical), `--repeat-all-transient-local`(Lyrical), `--include-unpublished-topics`, `--ignore-leaf-topics`, `--qos-profile-overrides-path`, `-p`, `-f` | ROS 토픽, 서비스, action에만 적용된다. flux 채널은 발행자가 있을 때만 목록에 있고, QoS와 직렬화 형식이 없다 |
+| `--stats_max_publishing_rate`(Lyrical) | rosbag2가 잃은 메시지의 통계를 발행하는 최대 주기다. flux 프레임이 그 통계에 들어가는지는 확인하지 않았다 |
 | `--poll` | flux 전용. 채널 목록을 다시 읽는 간격(기본 0.1 s)이다. 10 s 넘게 내려간 채널은 해제한다 |
 
 | 항목 | 값 |
@@ -333,11 +337,11 @@ ros2 bag play_flux [ros2 bag play의 옵션]
 | `-r`, `-p`, `--disable-keyboard-controls`, `--log-level` | ROS 토픽과 함께 적용된다. `-r`은 유한한 양수다 |
 | `--topics`, `-e`, `-x`, `--exclude-topics` | 채널 이름(`NAME/flux`가 아니라 `NAME`)에 rosbag2의 storage plugin과 같은 규칙으로 적용한다. 목록에 있거나 정규식이 이름 전체에 맞으면 재생하고, 제외 목록에 있거나 제외 정규식이 전체에 맞으면 뺀다 |
 | `-l` | ROS 토픽과 함께 반복한다. 한 회차는 둘 다 마지막 메시지를 재생하면 끝나고, 둘이 함께 처음부터 다시 시작한다 |
-| `--remap` | 채널 이름에도 player 노드의 remap 규칙을 적용한다 |
+| `--remap`, `-m` | 채널 이름에도 player 노드의 remap 규칙을 적용한다 |
 | `--start-offset`, `-d`, `--playback-duration`, `--playback-until-sec`, `--playback-until-nsec` | ROS 토픽과 같은 시작 시각과 끝 시각을 쓴다. `-d`는 첫 회차 앞에서만 기다린다 |
-| bag 경로, `-i`, `-s`, `--storage-config-file` | bag 하나만 받는다. `-i`를 두 번 이상 주면 거절한다 |
+| bag 경로, `-i`, `-s`(Jazzy), `--storage-config-file` | bag 하나만 받는다. `-i`를 두 번 이상 주면 거절한다 |
 | `--clock` | 재생 시각을 주어진 주기로 `/clock`에 발행한다. flux 채널의 시계와 같은 시점에 시작하므로, `/clock`은 flux 프레임이 나가는 시각과 한 주기 안에서 맞는다. `ros2 bag play`처럼 pause 동안에도 멈춘 시각을 계속 발행하고, rate, seek, play_next를 따른다. flux 채널만 있거나 ROS 메시지가 먼저 끝나는 bag에서도 재생이 끝날 때까지 발행한다. `-l`의 한 회차가 끝나고 다음 회차가 시작할 때까지는 발행하지 않는다 |
-| `--read-ahead-queue-size`, `--qos-profile-overrides-path`, `--clock-topics`, `--clock-topics-all`, `--wait-for-all-acked`, `--disable-loan-message`, `--services`, `--exclude-services`, `--publish-service-requests`, `--service-requests-source` | ROS 토픽과 서비스에만 적용된다. `--clock-topics`, `--clock-topics-all`은 ROS 메시지를 재생할 때만 `/clock`을 발행하고, 미리 읽기는 아래의 256 MiB다 |
+| `--read-ahead-queue-size`, `--qos-profile-overrides-path`, `--clock-topics`, `--clock-topics-all`, `--wait-for-all-acked`, `--disable-loan-message`, `--services`, `--exclude-services`, `--publish-service-requests`, `--service-requests-source`, `--actions`(Lyrical), `--exclude-actions`(Lyrical), `--send-actions-as-client`(Lyrical), `--message-order`(Lyrical), `--progress-bar-update-rate`(Lyrical), `--progress-bar-separation-lines`(Lyrical) | ROS 토픽, 서비스, action에만 적용된다. `--clock-topics`, `--clock-topics-all`은 ROS 메시지를 재생할 때만 `/clock`을 발행하고, flux 채널의 미리 읽기는 아래의 256 MiB다. `--message-order`는 ROS 토픽의 순서만 정하고, flux 프레임은 recv 시각 순서로 재생한다. 진행 표시(`--progress-bar-*`)는 ROS 토픽을 재생하는 rosbag2 player의 것이다 |
 
 flux 채널은 자기 시계를 따른다. player의 pause, resume, rate(서비스와 키보드)는 이 시계도 함께 조정한다. play_next와 burst는 ROS 토픽을 진행시키고, flux 채널은 그 뒤를 따라간다. ROS 메시지가 모두 소진되면 play_next와 burst는 flux 프레임을 진행시킨다. 서비스는 player 노드(`rosbag2_player`, `ros2 bag play`와 같다) 아래에 있다.
 

@@ -8,7 +8,7 @@ flux는 `libcuda.so.1`을 실행 시점에 로드하고, GPU마다 아래 표에
 
 | 경로 | 조건 | GPU 예 | 슬롯 데이터 |
 | --- | --- | --- | --- |
-| `ShmRegistered` | 통합 GPU이고 호스트 메모리 등록을 지원한다 | Jetson Orin, Thor | 공유 메모리 매핑을 `cuMemHostRegister`로 등록한다 |
+| `ShmRegistered` | 통합 GPU이고 호스트 메모리 등록을 지원한다 | Jetson Orin, Thor(JetPack 7.2) | 공유 메모리 매핑을 `cuMemHostRegister`로 등록한다 |
 | `ShmDirect` | 통합 GPU이고 pageable memory에 접근한다 | | 공유 메모리 매핑 주소를 그대로 사용한다 |
 | `DeviceHandle` | VMM과 POSIX fd export를 지원한다 | 외장 GPU | GPU 메모리를 조각으로 잡아 조각마다 fd로 넘긴다 |
 | `None` | 그 밖 | GPU 없음 | GPU 채널 생성이 불가능하다 |
@@ -23,7 +23,7 @@ const flux::gpu::Platform p = flux::gpu::probe();   // p.route, p.reason
 p = flux.probe()                                     # p.route, p.reason
 ```
 
-확인한 장비는 Jetson AGX Orin(JetPack 7.2, `ShmRegistered`)과 RTX 4070 SUPER(`DeviceHandle`)다.
+확인한 장비는 Jetson AGX Orin(JetPack 7.2, `ShmRegistered`)과 RTX 4070 SUPER(`DeviceHandle`)다. 커널 5.15 이하인 JetPack 5와 6의 Jetson은 flux가 요구하는 Linux 5.16(`futex_waitv`)에 미치지 못해 지원하지 않는다([concepts.md](concepts.md#메모리와-컨테이너)).
 
 ## C++
 
@@ -87,7 +87,7 @@ if frame is not None:
         print(depth.shape, float(depth.mean()))
 ```
 
-- `device="cuda"` 구독의 `flux.Frame`은 GPU 메모리를 `with frame:` 블록이나 콜백 안에서만 제공하고(`frame.on_device`가 참), `shape`, `dtype`, `nbytes`, `stream`은 언제든 읽기 가능하다.
+- `device="cuda"` 구독의 `flux.Frame`은 `frame.on_device`가 참이다. 이 Frame은 GPU 메모리를 `with frame:` 블록이나 콜백 안에서만 제공하고, `shape`, `dtype`, `nbytes`, `stream`은 언제든 읽기 가능하다.
 - `Frame`과 `Loan`은 `__dlpack__`과 `__cuda_array_interface__`를 제공한다. torch는 읽기 전용인 `__cuda_array_interface__`를 받지 않으므로 `torch.from_dlpack()`을 사용한다. bf16은 `__dlpack__`으로만 받는다.
 - flux는 `__dlpack__(stream=s)`로 받은 소비자 측 스트림(torch의 현재 스트림)도 해제나 commit 전에 상한 없이 기다린다. 그래서 torch가 자기 스트림에서 읽고 쓰는 동안 슬롯이 넘어가지 않는다. 생성된 View의 `<필드>__device`도 같다.
 - 그 스트림은 frame이 해제될 때까지 지우지 않는다. flux는 해제할 때 스트림 핸들로 기다리므로, 먼저 지운 스트림은 기다리지 못한다. 기다리기가 실패하면 frame은 슬롯을 점유한 채 남는다(아래). 스레드별 기본 스트림(`cudaStreamPerThread`, 핸들 2)은 해제하는 스레드의 스트림으로 해석되므로, frame을 그 스트림을 쓴 스레드에서 해제한다.
@@ -146,21 +146,23 @@ CPU와 GPU가 서로의 필드를 읽는 경우는 다음과 같다.
 
 Python에서는 같은 필드가 DLPack 객체로 오간다. GPU 필드는 loan의 스트림에서 쓴다.
 
-```python
+```python doc:py_gpu_field_publish
 loan = pub.loan(dtype="uint8")
-b = image.Builder(loan.array, loan)
+b = Image.Builder(loan.array, loan)
 b.encoding = "rgb8"
 with torch.cuda.stream(torch.cuda.ExternalStream(loan.stream)):
     torch.from_dlpack(b.alloc_device__data(nbytes)).copy_(pixels)
 b.commit__()
 ```
 
-```python
+```python doc:py_gpu_field_read
 frame = sub.take_blocking(1.0)  # None when nothing came
 if frame is not None:
     with frame, torch.cuda.stream(torch.cuda.ExternalStream(frame.stream)):
-        data = torch.from_dlpack(image.View(frame).data__device)
+        data = torch.from_dlpack(Image.View(frame).data__device)
 ```
+
+여기서 `Image`는 [python.md](python.md#패키지-설정)의 import(`from sensor_msgs_flux.image import Image`)다.
 
 - 생성 모듈은 import 시 fingerprint를 등록하므로, `device="cuda"` 발행자도 C++처럼 슬롯이 호스트 메모리다.
 - `<필드>__device`와 `alloc_device__<필드>`는 `flux.wire.DeviceSpan`을 반환한다. `DeviceSpan`은 `__dlpack__`, `__cuda_array_interface__`, `nbytes`, `dtype`을 갖고, 받는 쪽 것은 읽기 전용이다. `<필드>__device`는 GPU 주소가 없으면 None이다.
