@@ -83,6 +83,7 @@
 * GPU 메모리 채널에서 loan의 스트림에 작업을 올린 뒤 abort하고 곧 발행자를 지우면, 그 작업이 해제된 GPU 메모리에 써서 프로세스의 CUDA context가 망가졌다(`CUDA_ERROR_ILLEGAL_ADDRESS`). 그 뒤의 CUDA 호출은 모두 실패했다. 이제 채널을 지우기 전에 스트림의 작업이 끝나기를 기다린다
 * `play_flux --clock`이 마지막 ROS 메시지를 재생한 뒤 남은 flux 프레임을 재생하는 동안 `/clock`을 발행하지 않았다. flux 채널만 있는 bag에서는 `/clock`이 아예 나오지 않았다. rosbag2 0.33.4(Lyrical)의 player가 마지막 ROS 메시지 뒤에 `/clock`을 멈추기 때문이다. 이제 `/clock`을 `play_flux`가 재생이 끝날 때까지 직접 발행한다. pause 상태에서 play_next로 flux 프레임을 하나씩 보낼 때도 `/clock`이 그 프레임의 시각으로 옮겨 간다
 * `rmw_zenoh_cpp`에서 `flux_bag`의 실행 파일 `record`, `play`가 옵션 파일을 읽지 못하면 exit 2로 끝나지 않고 abort했다
+* Python `PartitionedExecutor`에서 노드 스레드의 콜백이 쉬지 않고 GIL을 쥐면, flux 구독 스레드가 콜백을 마친 프레임을 반납하려고 GIL을 다시 기다리는 동안 굶어 프레임 대부분을 놓쳤다(10 ms 간격 100개 중 10~37개). 이제 flux 코드가 GIL을 다시 잡는 모든 곳에서 노드 스레드가 비켜 준다
 
 ### 리팩터링
 
