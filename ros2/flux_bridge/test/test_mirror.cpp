@@ -67,6 +67,8 @@ TEST_F(Mirror, AFrameReachesARosSubscriber)
   sensor_msgs::msg::Imu msg;
   msg.header.frame_id = "imu";
   msg.linear_acceleration.z = 9.8;
+  rclcpp::executors::SingleThreadedExecutor ex;
+  ex.add_node(node_);
   const auto end = std::chrono::steady_clock::now() + 10s;
   for (;;) {
     {
@@ -78,7 +80,7 @@ TEST_F(Mirror, AFrameReachesARosSubscriber)
     Imu::Builder b = Imu::build__(pub);
     sensor_msgs::flux_msg::msg_to_frame(msg, b);
     ASSERT_FALSE(flux::faulted(b.commit__()));
-    rclcpp::spin_some(node_);
+    ex.spin_some();
     std::this_thread::sleep_for(10ms);
   }
   ASSERT_FALSE(got.empty());

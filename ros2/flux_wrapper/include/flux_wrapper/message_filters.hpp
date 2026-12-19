@@ -3,11 +3,10 @@
 
 #include "flux_wrapper/subscription.hpp"
 
+#include <message_filters/simple_filter.hpp>
 #include <rclcpp/qos.hpp>
 
 #include <std_msgs/msg/header.hpp>
-
-#include <message_filters/simple_filter.h>
 
 #include <algorithm>
 #include <cstdint>

@@ -132,7 +132,7 @@ def test_frames_published_while_paused_are_not_recorded(node, tmp_path):
     pub = flux.Publisher(node, k, slot_size=4096, slot_count=4)
     # --node-name: the services are this test's alone.
     name = f"rec{os.getpid()}"
-    rec = record(bag, k, "--node-name", name)
+    rec = record(bag, "--topics", k, "--node-name", name)
     time.sleep(1.0)
     publish(pub, 0, 20)
     call(node, Pause, f"/{name}/pause")
@@ -151,7 +151,7 @@ def test_frames_published_while_paused_are_not_recorded(node, tmp_path):
 def test_a_channel_made_after_the_recorder_started_is_recorded_from_its_start(node, tmp_path):
     k = key("late")
     bag = str(tmp_path / "bag")
-    rec = record(bag, k)
+    rec = record(bag, "--topics", k)
     time.sleep(1.0)
     pub = flux.Publisher(node, k, slot_size=4096, slot_count=4)
     publish(pub, 0, 50)
@@ -166,7 +166,7 @@ def test_a_channel_made_after_the_recorder_started_is_recorded_from_its_start(no
 def test_a_publisher_back_after_its_channel_was_let_go_is_recorded_at_once(node, tmp_path):
     k = key("back")
     bag = str(tmp_path / "bag")
-    rec = record(bag, k)
+    rec = record(bag, "--topics", k)
     pub = flux.Publisher(node, k, slot_size=4096, slot_count=4)
     signpost = "/dev/shm" + pub.signpost_name
     time.sleep(1.0)
@@ -204,7 +204,7 @@ def test_a_burst_of_large_frames_waits_in_memory_for_the_bag(node, tmp_path):
     # The ZED wrapper's slot count.
     pub = flux.Publisher(node, k, slot_size=FRAME + 4096, slot_count=8)
     # rosbag2's cache (100 MiB by default) holds the burst while the disk catches up.
-    rec = record(bag, k)
+    rec = record(bag, "--topics", k)
     time.sleep(1.0)
     burst(pub, 100)
     time.sleep(0.5)
@@ -237,7 +237,9 @@ def test_frames_the_writer_cannot_take_are_lost_and_counted_once(node, tmp_path,
     config = tmp_path / "slow.yaml"
     config.write_text(SLOW_WRITER)
     pub = flux.Publisher(node, k, slot_size=FRAME + 4096, slot_count=8)
-    rec = record(bag, k, "--max-cache-size", cache, "-s", "mcap", "--storage-config-file", config)
+    rec = record(
+        bag, "--topics", k, "--max-cache-size", cache, "-s", "mcap", "--storage-config-file", config
+    )
     deadline = time.monotonic() + 10
     while pub.subscriber_count == 0:
         assert time.monotonic() < deadline, "the recorder did not subscribe within 10 s"
@@ -279,7 +281,16 @@ def test_what_rosbag2s_cache_loses_is_logged_while_recording(node, tmp_path):
     pub = flux.Publisher(node, k, slot_size=FRAME + 4096, slot_count=8)
     ros_pub = node.create_publisher(Int32, topic, 100)
     rec = record(
-        bag, k, topic, "--max-cache-size", 4 * FRAME, "-s", "mcap", "--storage-config-file", config
+        bag,
+        "--topics",
+        k,
+        topic,
+        "--max-cache-size",
+        4 * FRAME,
+        "-s",
+        "mcap",
+        "--storage-config-file",
+        config,
     )
     deadline = time.monotonic() + 10
     while pub.subscriber_count == 0 or ros_pub.get_subscription_count() == 0:
@@ -311,7 +322,7 @@ def test_frames_with_fields_in_the_arena_are_recorded_and_play_back_as_they_were
     k = key("arena")
     bag = str(tmp_path / "bag")
     pub = flux.Publisher(node, k, fingerprint=Image.FINGERPRINT__, slot_size=4096, slot_count=4)
-    rec = record(bag, k)
+    rec = record(bag, "--topics", k)
     time.sleep(1.0)
     sizes = (16, 8192, 16, 8192, 16)
     for i, n in enumerate(sizes):
@@ -371,7 +382,7 @@ def test_frames_with_fields_in_the_gpu_arena_are_recorded_and_play_back_as_they_
     pub = flux.Publisher(
         node, k, fingerprint=Image.FINGERPRINT__, device="cuda", slot_size=4096, slot_count=4
     )
-    rec = record(bag, k)
+    rec = record(bag, "--topics", k)
     time.sleep(1.0)
     for v in (5, 6, 7):
         publish_device_image(pub, v, 8192)
@@ -403,7 +414,7 @@ def test_no_discovery_records_the_channels_up_at_the_start_only(node, tmp_path):
     early, late = key("nodisc_early"), key("nodisc_late")
     bag = str(tmp_path / "bag")
     pub = flux.Publisher(node, early, slot_size=4096, slot_count=4)
-    rec = record(bag, early, late, "--no-discovery")
+    rec = record(bag, "--topics", early, late, "--no-discovery")
     time.sleep(1.0)
     pub_late = flux.Publisher(node, late, slot_size=4096, slot_count=4)
     time.sleep(0.5)
@@ -418,7 +429,7 @@ def test_sim_time_records_no_frame_before_the_first_clock(node, tmp_path):
     k = key("simtime")
     bag = str(tmp_path / "bag")
     pub = flux.Publisher(node, k, slot_size=4096, slot_count=4)
-    rec = record(bag, k, "--use-sim-time")
+    rec = record(bag, "--topics", k, "--use-sim-time")
     time.sleep(1.0)
     publish(pub, 0, 10)
     stop(rec)
@@ -454,7 +465,9 @@ def test_snapshot_mode_writes_the_frames_when_asked(node, tmp_path):
     bag = str(tmp_path / "bag")
     name = f"snap{os.getpid()}"
     pub = flux.Publisher(node, k, slot_size=4096, slot_count=4)
-    rec = record(bag, k, "--snapshot-mode", "--max-cache-size", 1 << 20, "--node-name", name)
+    rec = record(
+        bag, "--topics", k, "--snapshot-mode", "--max-cache-size", 1 << 20, "--node-name", name
+    )
     time.sleep(1.0)
     publish(pub, 0, 10)
     time.sleep(0.3)
@@ -482,7 +495,7 @@ def test_a_qos_override_sets_the_recorder_subscription_of_a_ros_topic(node, tmp_
     ros_pub = node.create_publisher(
         Int32, topic, QoSProfile(depth=10, durability=DurabilityPolicy.TRANSIENT_LOCAL)
     )
-    rec = record(bag, k, topic, "--qos-profile-overrides-path", str(overrides))
+    rec = record(bag, "--topics", k, topic, "--qos-profile-overrides-path", str(overrides))
     deadline = time.monotonic() + 10
     while ros_pub.get_subscription_count() == 0 or pub.subscriber_count == 0:
         assert time.monotonic() < deadline, "the recorder did not take both topics within 10 s"

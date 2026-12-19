@@ -14,9 +14,10 @@
 #include <flux_wrapper_test_msgs/flux/foo_ros.hpp>
 #endif
 
+#include <message_filters/sync_policies/approximate_time.hpp>
+#include <message_filters/synchronizer.hpp>
+
 #include <gtest/gtest.h>
-#include <message_filters/sync_policies/approximate_time.h>
-#include <message_filters/synchronizer.h>
 #include <rcutils/logging.h>
 #include <signal.h>
 #include <spawn.h>

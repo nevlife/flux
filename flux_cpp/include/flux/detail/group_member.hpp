@@ -14,6 +14,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace flux::detail
 {
@@ -37,6 +38,13 @@ public:
   auto is_ready(const rcl_wait_set_t &) -> bool override { return false; }
   void execute(const std::shared_ptr<void> &) override {}
   auto take_data() -> std::shared_ptr<void> override { return nullptr; }
+  auto take_data_by_entity_id(std::size_t) -> std::shared_ptr<void> override { return nullptr; }
+#if RCLCPP_VERSION_MAJOR >= 29
+  [[nodiscard]] auto get_timers() const -> std::vector<std::shared_ptr<rclcpp::TimerBase>> override
+  {
+    return {};
+  }
+#endif
   void set_on_ready_callback(std::function<void(std::size_t, int)>) override
   {
     refuse_outside_flux();

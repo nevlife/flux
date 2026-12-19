@@ -14,6 +14,10 @@
 #include <sensor_msgs/msg/point_field.hpp>
 #include <std_msgs/msg/header.hpp>
 
+#if __has_include(<rosidl_buffer/buffer.hpp>)
+#include <rosidl_buffer/buffer.hpp>
+#endif
+
 #ifdef USE_FLUX_ENABLED
 #include <flux/channel.hpp>
 #include <flux/ros_adapter.hpp>
@@ -195,6 +199,16 @@ template <class A>
 struct IsByteVector<std::vector<std::uint8_t, A>> : std::true_type
 {
 };
+#if __has_include(<rosidl_buffer/buffer.hpp>)
+// uint8[] of Lyrical and after. Used as a CPU byte array only: data() and the vector conversion
+// throw std::runtime_error for a buffer a non-CPU backend delivered.
+// shortcut: a non-CPU rosidl::Buffer is not passed through, when GPU-backed ROS messages are
+// designed.
+template <class A>
+struct IsByteVector<rosidl::Buffer<std::uint8_t, A>> : std::true_type
+{
+};
+#endif
 
 // A root `data` of bytes (uint8[], byte[] or char[]): written and read in place, and carried in
 // device memory with Device::Cuda.

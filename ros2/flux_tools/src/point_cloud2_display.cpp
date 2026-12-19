@@ -61,7 +61,7 @@ auto PointCloud2Display::takeFrame() -> sensor_msgs::msg::PointCloud2::SharedPtr
   return msg;
 }
 
-void PointCloud2Display::update(float wall_dt, float ros_dt)
+void PointCloud2Display::update(UpdateDt wall_dt, UpdateDt ros_dt)
 {
   if (sensor_msgs::msg::PointCloud2::SharedPtr msg = takeFrame()) {
     common_->addMessage(msg);

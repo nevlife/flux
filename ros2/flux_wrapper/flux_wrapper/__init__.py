@@ -108,6 +108,14 @@ def _root_data(msg_type):
 
 
 @functools.cache
+def _keeps_array(msg_type):
+    """Whether the data setter keeps a buffer: rclpy from Lyrical on turns a byte[] into a list."""
+    m = msg_type()
+    m.data = array.array("B")
+    return not isinstance(m.data, list)
+
+
+@functools.cache
 def _root_header(msg_type):
     return msg_type.get_fields_and_field_types().get("header") == "std_msgs/Header"
 
@@ -244,6 +252,8 @@ class Loan:
         object.__setattr__(self, "_over", None)
         object.__setattr__(self, "_stamp", (0, 0))
         object.__setattr__(self, "_step", None)
+        # The data alloc_data(n) gave out on the ROS path, where the field cannot hold it.
+        object.__setattr__(self, "_octets", None)
 
     def __bool__(self):
         if self._gpu:
@@ -354,6 +364,9 @@ class Loan:
                 return self._builder.alloc__data(n)
             except _flux.wire.WireError:
                 return None  # past the slot: the Builder is bad now
+        if not _keeps_array(self._type):
+            object.__setattr__(self, "_octets", array.array("B", bytes(n)))
+            return np.frombuffer(self._octets, np.uint8)
         # The setter keeps the array it is given, and rclpy serializes a byte[] from a buffer too.
         self._msg.data = array.array("B", bytes(n))
         return np.frombuffer(self._msg.data, np.uint8)
@@ -582,6 +595,8 @@ class Publisher:
                     self._overflow("", "slot", self._flux.slot_size, loan)
                     return PublishResult("too_large")
                 return self._report(loan._builder.commit__())
+            if loan._octets is not None:
+                _set_data(loan._msg, loan._octets.tobytes())
             self._ros.publish(loan._msg)
             return _OK
         if self._cuda:

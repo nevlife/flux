@@ -367,7 +367,7 @@ void ImageDisplay::fitRectangleToImage()
   }
 }
 
-void ImageDisplay::update(float, float)
+void ImageDisplay::update(UpdateDt, UpdateDt)
 {
   const flux::Frame frame = take();
   if (!frame) {

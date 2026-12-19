@@ -40,7 +40,7 @@ Jetson은 CPU와 GPU가 메모리를 공유한다. flux는 공유 메모리 슬�
 
 ## 지원 환경
 
-- Linux, ROS 2 Jazzy
+- Linux, ROS 2 Jazzy, Lyrical
 - C++17, Python 3(numpy 1.x, 2.x)
 - colcon, CMake 3.16 이상, rustup
 - GPU(선택): Jetson Orin, Thor(JetPack 7.2), VMM과 POSIX fd를 지원하는 외장 GPU
@@ -53,7 +53,7 @@ colcon 워크스페이스의 `src/` 아래에 submodule(nanobind)과 함께 받�
 cd ~/ros2_ws/src
 git clone --recurse-submodules <flux 저장소 주소> flux
 cd ~/ros2_ws
-source /opt/ros/jazzy/setup.bash
+source /opt/ros/<distro>/setup.bash
 colcon build --symlink-install
 source install/setup.bash
 ```

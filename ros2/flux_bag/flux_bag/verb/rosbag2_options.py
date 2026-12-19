@@ -10,6 +10,7 @@ play_options.cpp); the C++ programs decode it with those converters.
 import datetime
 import math
 
+import rosbag2_py
 import yaml
 
 
@@ -77,6 +78,10 @@ STORAGE_KEYS = (
     "end_time_ns",
     "custom_data",
 )
+# rosbag2 0.33 (Lyrical) adds fields to each of the three; Jazzy's rosbag2_py has none of them.
+ROSBAG2_0_33 = hasattr(rosbag2_py.StorageOptions, "max_bag_files")
+if ROSBAG2_0_33:
+    STORAGE_KEYS += ("max_bag_files", "max_cache_duration")
 
 
 def storage(s):
@@ -110,6 +115,23 @@ RECORD_KEYS = {
     "use_sim_time": "use_sim_time",
     "disable_keyboard_controls": "disable_keyboard_controls",
 }
+if ROSBAG2_0_33:
+    RECORD_KEYS.update(
+        {
+            k: k
+            for k in (
+                "all_actions",
+                "actions",
+                "exclude_actions",
+                "input_serialization_format",
+                "output_serialization_format",
+                "static_topics_uri",
+                "statistics_max_publishing_rate",
+                "repeat_transient_local_messages",
+                "repeat_all_transient_local_depth",
+            )
+        }
+    )
 
 
 def record(r):
@@ -142,6 +164,20 @@ PLAY_KEYS = {
     "topic_remapping_options": "topic_remapping_options",
     "publish_service_requests": "publish_service_requests",
 }
+if ROSBAG2_0_33:
+    PLAY_KEYS.update(
+        {
+            k: k
+            for k in (
+                "progress_bar_update_rate",
+                "progress_bar_separation_lines",
+                # Not read by 0.33's decoder either.
+                "actions_to_filter",
+                "exclude_actions_to_filter",
+                "send_actions_as_client",
+            )
+        }
+    )
 
 
 def play(p):
@@ -154,6 +190,8 @@ def play(p):
     out["playback_until_timestamp"] = duration(p.playback_until_timestamp)
     out["wait_acked_timeout"] = duration(p.wait_acked_timeout)
     out["service_requests_source"] = int(p.service_requests_source)
+    if ROSBAG2_0_33:
+        out["message_order"] = int(p.message_order)
     return out
 
 

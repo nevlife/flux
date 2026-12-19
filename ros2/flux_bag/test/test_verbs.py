@@ -49,6 +49,8 @@ def test_every_rosbag2_option_field_is_handed_over():
     play = set(rosbag2_options.PLAY_KEYS.values())
     play |= {"topic_qos_profile_overrides", "delay", "playback_duration", "start_offset"}
     play |= {"playback_until_timestamp", "wait_acked_timeout", "service_requests_source"}
+    if rosbag2_options.ROSBAG2_0_33:
+        play.add("message_order")
     assert play == fields(rosbag2_py.PlayOptions())
 
 
@@ -78,7 +80,7 @@ def test_record_flux_hands_over_what_ros2_bag_record_builds(tmp_path):
 
 
 def test_record_flux_takes_ros2_bag_record_defaults(tmp_path):
-    o, ros_args = record_options(["/cam", "-o", tmp_path / "out"])
+    o, ros_args = record_options(["--topics", "/cam", "-o", tmp_path / "out"])
     assert ros_args == ["--ros-args", "--log-level", "info"]
     assert o["record"]["topics"] == ["/cam"] and not o["record"]["all_topics"]
     assert o["storage"]["max_cache_size"] == 100 * 1024 * 1024

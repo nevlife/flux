@@ -139,7 +139,7 @@ def test_a_recorded_channel_plays_back_as_it_was(node, tmp_path):
     k = key("typed")
     bag = str(tmp_path / "bag")
     pub = flux.Publisher(node, k, fingerprint=FINGERPRINT, slot_size=4096, slot_count=4)
-    rec = record(bag, k)
+    rec = record(bag, "--topics", k)
     for i in range(100):
         assert pub.publish(np.full((2, 3), i, dtype=np.float32))
         time.sleep(0.02)
@@ -163,7 +163,7 @@ def test_a_recorded_channel_plays_back_as_it_was(node, tmp_path):
 def test_slots_changed_mid_recording_play_back_whole(node, tmp_path):
     k = key("geometry")
     bag = str(tmp_path / "bag")
-    rec = record(bag, k)
+    rec = record(bag, "--topics", k)
     for slot_size, n in ((4096, 1000), (1 << 20, 100_000)):
         pub = flux.Publisher(node, k, slot_size=slot_size, slot_count=4)
         time.sleep(0.5)
@@ -189,7 +189,7 @@ def test_a_publisher_that_grew_its_slots_plays_back_whole(node, tmp_path):
     k = key("grow")
     bag = str(tmp_path / "bag")
     pub = flux.Publisher(node, k, alloc="slot")
-    rec = record(bag, k)
+    rec = record(bag, "--topics", k)
     time.sleep(0.5)
     big = 5 << 20
     for i in range(10):
@@ -222,7 +222,7 @@ def test_a_channel_that_refuses_the_recorder_is_left_out_until_it_restarts(node,
     full = flux.Publisher(node, key("full"), slot_size=4096, slot_count=4, max_subscribers=1)
     holder = hold_the_only_place(full)
     ok = flux.Publisher(node, key("ok"), slot_size=4096, slot_count=4)
-    rec = record(bag, full.topic_name, ok.topic_name)
+    rec = record(bag, "--topics", full.topic_name, ok.topic_name)
     time.sleep(0.5)
     for _ in range(10):
         assert ok.publish(np.zeros(4, dtype=np.uint8))
@@ -248,7 +248,7 @@ def test_a_channel_that_refuses_the_recorder_is_left_out_until_it_restarts(node,
 def test_a_publisher_back_under_another_fingerprint_is_recorded(node, tmp_path):
     k = key("retyped")
     bag = str(tmp_path / "bag")
-    rec = record(bag, k)
+    rec = record(bag, "--topics", k)
     for fp in (FINGERPRINT, FINGERPRINT + 1):
         pub = flux.Publisher(node, k, fingerprint=fp, slot_size=4096, slot_count=4)
         time.sleep(0.5)
@@ -288,7 +288,7 @@ def test_a_frame_is_stamped_when_it_was_published(node, tmp_path):
     k = key("stamped")
     bag = str(tmp_path / "bag")
     pub = flux.Publisher(node, k, slot_size=4096, slot_count=4)
-    rec = record(bag, k)
+    rec = record(bag, "--topics", k)
     time.sleep(0.5)
     for _ in range(20):
         assert pub.publish(np.zeros(4, dtype=np.uint8))
@@ -422,6 +422,15 @@ def messages(bag):
     return out
 
 
+def decoded(bag, types):
+    """messages(bag), each deserialized as types[topic]: CDR leaves its padding bytes unspecified,
+    and rclpy leaves them as its buffer held them."""
+    return {
+        topic: (type_name, [(t, deserialize_message(d, types[topic])) for t, d in got])
+        for topic, (type_name, got) in messages(bag).items()
+    }
+
+
 # A typed channel comes out as its ROS message on the channel's own topic, at the recorded times;
 # a ROS topic of the same bag is copied as it is.
 def test_a_typed_channel_converts_to_its_ros_message(node, tmp_path):
@@ -432,7 +441,7 @@ def test_a_typed_channel_converts_to_its_ros_message(node, tmp_path):
     k = key("imu")
     bag, out = str(tmp_path / "bag"), str(tmp_path / "ros")
     pub = flux.Publisher(node, k, fingerprint=FluxImu.FINGERPRINT__, slot_size=4096, slot_count=4)
-    rec = record(bag, k, "/bag_chatter")
+    rec = record(bag, "--topics", k, "/bag_chatter")
     chatter = node.create_publisher(String, "/bag_chatter", 10)
     # Until the recorder takes both: a fixed wait lost the ROS topic to a slow discovery once.
     deadline = time.monotonic() + 10
@@ -476,7 +485,7 @@ def test_a_bag_recorded_with_zstd_reads_back_whole_and_smaller(node, tmp_path):
     k = key("zstd")
     bag = str(tmp_path / "bag")
     pub = flux.Publisher(node, k, slot_size=1 << 20, slot_count=4)
-    rec = record(bag, k, "-s", "mcap", "--storage-preset-profile", "zstd_fast")
+    rec = record(bag, "--topics", k, "-s", "mcap", "--storage-preset-profile", "zstd_fast")
     time.sleep(0.5)
     for i in range(20):
         assert pub.publish(np.full(1 << 19, i, dtype=np.uint8))
@@ -540,7 +549,7 @@ def test_aux_bytes_are_recorded_and_played_back(node, tmp_path):
     pub = flux.Publisher(
         node, k, fingerprint=FINGERPRINT, slot_size=4096, slot_count=4, aux_size=32
     )
-    rec = record(bag, k)
+    rec = record(bag, "--topics", k)
     time.sleep(0.5)
     sent = []
     for i in range(30):
@@ -673,7 +682,7 @@ def test_a_gpu_image_channel_is_recorded_and_played_to_cpu_and_cuda(node, tmp_pa
     )
     # On a discrete GPU the slots are device memory: the recorder reads its own host copy.
     assert pub.device_backed or flux.probe().integrated
-    rec = record(bag, k)
+    rec = record(bag, "--topics", k)
     time.sleep(0.5)
     sent = []
     for i in range(20):
@@ -747,7 +756,7 @@ def test_a_bag_split_by_duration_holds_every_frame(node, tmp_path):
     k = key("split")
     bag = str(tmp_path / "bag")
     pub = flux.Publisher(node, k, fingerprint=FINGERPRINT, slot_size=4096, slot_count=4)
-    rec = record(bag, k, "-d", "1")
+    rec = record(bag, "--topics", k, "-d", "1")
     time.sleep(0.5)
     publish_values(pub, 100)
     stop(rec)
@@ -776,7 +785,7 @@ def test_a_compressed_bag_holds_every_frame_and_plays_back(node, tmp_path, mode)
     bag = str(tmp_path / "bag")
     size = 1 << 18
     pub = flux.Publisher(node, k, fingerprint=FINGERPRINT, slot_size=size + 4096, slot_count=8)
-    rec = record(bag, k, "--compression-mode", mode, "--compression-format", "zstd")
+    rec = record(bag, "--topics", k, "--compression-mode", mode, "--compression-format", "zstd")
     time.sleep(0.5)
     for i in range(40):
         assert pub.publish(np.full(size, i, dtype=np.uint8))
@@ -967,7 +976,7 @@ def test_a_recorded_service_call_is_sent_to_the_service_again(node, tmp_path):
             endpoint.configure_introspection(
                 n.get_clock(), qos_profile_system_default, ServiceIntrospectionState.CONTENTS
             )
-        rec = record(bag, k, "--services", service)
+        rec = record(bag, "--topics", k, "--services", service)
         deadline = time.monotonic() + 10
         while pub.subscriber_count == 0 or not n.count_subscribers(service + "/_service_event"):
             assert time.monotonic() < deadline, "the recorder did not take both within 10 s"
@@ -1008,7 +1017,9 @@ def test_a_message_compressed_bag_records_plays_and_converts(node, tmp_path):
     bag, out = str(tmp_path / "bag"), str(tmp_path / "ros")
     pub = flux.Publisher(node, k, fingerprint=FluxImu.FINGERPRINT__, slot_size=4096, slot_count=4)
     ros_pub = node.create_publisher(Int32, topic, 10)
-    rec = record(bag, k, topic, "--compression-mode", "message", "--compression-format", "zstd")
+    rec = record(
+        bag, "--topics", k, topic, "--compression-mode", "message", "--compression-format", "zstd"
+    )
     deadline = time.monotonic() + 10
     while ros_pub.get_subscription_count() == 0 or pub.subscriber_count == 0:
         assert time.monotonic() < deadline, "the recorder did not take both topics within 10 s"
@@ -1171,7 +1182,8 @@ def test_ros_topics_convert_to_flux_channels_and_back(tmp_path):
         slot_size, slot_count = struct.unpack_from("<II", bytes(f.meta))
         assert slot_size >= len(f.data) and slot_count == 12
     convert(out, back)
-    assert messages(back) == messages(bag)
+    types = {topic: type(msgs[0]) for topic, (_, msgs) in topics.items()}
+    assert decoded(back, types) == decoded(bag, types)
 
 
 def test_a_converted_cloud_plays_to_a_flux_subscription(node, tmp_path):

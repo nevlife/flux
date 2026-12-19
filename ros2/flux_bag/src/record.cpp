@@ -216,21 +216,21 @@ public:
   }
 
   // With the writer's lock held, as rosbag2 counts.
+#if FLUX_ROSBAG2_MINOR >= 33
+  // rosbag2 0.33 tells whether the message went in.
+  auto push(std::shared_ptr<const rosbag2_storage::SerializedBagMessage> msg) -> bool override
+  {
+    const bool pushed = cache_->push(std::move(msg));
+    report();
+    return pushed;
+  }
+#else
   void push(std::shared_ptr<const rosbag2_storage::SerializedBagMessage> msg) override
   {
     cache_->push(std::move(msg));
-    const LostPerTopic & lost = LostIn::of(*cache_);
-    if (lost.empty()) {
-      return;
-    }
-    const auto now = std::chrono::steady_clock::now();
-    if (lost.size() == topics_ && now - posted_ < kLossReportEvery) {
-      return;
-    }
-    topics_ = lost.size();
-    posted_ = now;
-    losses_->post(lost);
+    report();
   }
+#endif
 
   auto get_consumer_buffer() -> std::shared_ptr<rosbag2_cpp::cache::CacheBufferInterface> override
   {
@@ -245,6 +245,21 @@ public:
   void notify_data_ready() override { cache_->notify_data_ready(); }
 
 private:
+  void report()
+  {
+    const LostPerTopic & lost = LostIn::of(*cache_);
+    if (lost.empty()) {
+      return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (lost.size() == topics_ && now - posted_ < kLossReportEvery) {
+      return;
+    }
+    topics_ = lost.size();
+    posted_ = now;
+    losses_->post(lost);
+  }
+
   std::shared_ptr<rosbag2_cpp::cache::MessageCache> cache_;
   std::shared_ptr<CacheLosses> losses_;
   std::size_t topics_ = 0;
@@ -475,9 +490,16 @@ void run(Options & opt)
 {
   // As ros2 bag record (rosbag2_py's Recorder) makes it: the rmw's format unless one was asked
   // for, and a compressing writer for a compression mode.
+#if FLUX_ROSBAG2_MINOR >= 33
+  // rosbag2 0.33 deprecates rmw_serialization_format for output_serialization_format.
+  if (opt.record.output_serialization_format.empty()) {
+    opt.record.output_serialization_format = rmw_get_serialization_format();
+  }
+#else
   if (opt.record.rmw_serialization_format.empty()) {
     opt.record.rmw_serialization_format = rmw_get_serialization_format();
   }
+#endif
   const auto losses = std::make_shared<CacheLosses>();
   std::shared_ptr<rosbag2_cpp::Writer> writer = make_writer(opt.record, losses);
   auto recorder =
