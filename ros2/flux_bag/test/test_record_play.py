@@ -786,18 +786,38 @@ def test_a_compressed_bag_holds_every_frame_and_plays_back(node, tmp_path, mode)
     bag = str(tmp_path / "bag")
     size = 1 << 18
     pub = flux.Publisher(node, k, fingerprint=FINGERPRINT, slot_size=size + 4096, slot_count=40)
-    rec = record(bag, "--topics", k, "--compression-mode", mode, "--compression-format", "zstd")
-    time.sleep(0.5)
+    # A queue for the whole burst: rosbag2 drops what its compression queue (1 by default) cannot
+    # hold, and how many that is depends on the CPU the compressor gets.
+    rec = record(
+        bag,
+        "--topics",
+        k,
+        "--compression-mode",
+        mode,
+        "--compression-format",
+        "zstd",
+        "--compression-queue-size",
+        "40",
+    )
+    deadline = time.monotonic() + 10
+    while pub.subscriber_count == 0:
+        assert time.monotonic() < deadline, "the recorder did not take the channel within 10 s"
+        time.sleep(0.05)
     for i in range(40):
         assert pub.publish(np.full(size, i, dtype=np.uint8))
     time.sleep(0.5)
-    stop(rec)
+    err = stop(rec)
     if mode == "file":
         assert all(n.endswith(".zstd") for n in bag_files(bag))
     recorded = compressed_values(bag)
+    # A recorder that gets no CPU during the burst loses the oldest frames in the channel, as a
+    # rosbag2 subscription keeps its last ones; it counts them. None goes missing uncounted.
+    counts = re.search(r"(\d+) frames handed to rosbag2, (\d+) lost in the channel", err)
+    assert counts, err
+    handed, lost = int(counts.group(1)), int(counts.group(2))
+    assert handed + lost == 40 and len(recorded) == handed >= 1, err
     firsts = [r[0] for r in recorded]
-    # Message compression drops what its queue cannot hold, as rosbag2 does with any topic.
-    assert len(recorded) >= 10 and firsts == sorted(set(firsts)), firsts
+    assert firsts == sorted(set(firsts)), firsts
     assert all(r == bytes([r[0]]) * size for r in recorded)
     del pub
     gc.collect()
