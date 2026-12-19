@@ -20,7 +20,6 @@ type GetAccess = unsafe extern "C" fn(*mut u64, *const MemLocation, DevicePtr) -
 
 type CtxCreate = unsafe extern "C" fn(*mut *mut c_void, std::ffi::c_uint, c_int) -> CuResult;
 type CtxDestroy = unsafe extern "C" fn(*mut c_void) -> CuResult;
-type MemGetInfo = unsafe extern "C" fn(*mut usize, *mut usize) -> CuResult;
 type HostGetFlags = unsafe extern "C" fn(*mut std::ffi::c_uint, *mut c_void) -> CuResult;
 type HostFn = unsafe extern "C" fn(*mut c_void);
 type LaunchHostFunc = unsafe extern "C" fn(*mut c_void, HostFn, *mut c_void) -> CuResult;
@@ -290,11 +289,12 @@ fn an_allocation_comes_apart_after_the_context_current_at_its_making_is_destroye
     if gpu().is_none() || !(probe(0).vmm && probe(0).posix_fd_handle) {
         return;
     }
-    // An integrated GPU's free memory is the system's: other processes move it, and on Orin this
-    // allocation did not lower it. There the process's anonymous pages hold the allocation, so
-    // the test runs alone in a child, away from the other tests' allocations.
+    // The device memory this process uses, which the device's free memory is not: the other tests
+    // of this process and other processes move that. So the test runs alone in a child. On an
+    // integrated GPU the allocation does not lower free memory and the process's anonymous pages
+    // hold it.
     let integrated = probe(0).integrated;
-    if integrated && std::env::var_os(ENV).is_none() {
+    if std::env::var_os(ENV).is_none() {
         let name = "gpu::tests::an_allocation_comes_apart_after_the_context_current_at_its_making_is_destroyed";
         let out = sys::test_output(
             std::process::Command::new(std::env::current_exe().unwrap())
@@ -314,8 +314,7 @@ fn an_allocation_comes_apart_after_the_context_current_at_its_making_is_destroye
     let create: CtxCreate = unsafe { drv.extra(c"cuCtxCreate_v2") }.unwrap();
     // SAFETY: cuCtxDestroy_v2's C signature.
     let destroy: CtxDestroy = unsafe { drv.extra(c"cuCtxDestroy_v2") }.unwrap();
-    // SAFETY: cuMemGetInfo_v2's C signature.
-    let info: MemGetInfo = unsafe { drv.extra(c"cuMemGetInfo_v2") }.unwrap();
+    let pid = std::process::id().to_string();
     let used = || {
         if integrated {
             let status = std::fs::read_to_string("/proc/self/status").unwrap();
@@ -326,13 +325,22 @@ fn an_allocation_comes_apart_after_the_context_current_at_its_making_is_destroye
                 .unwrap();
             return kib << 10;
         }
-        let (mut free, mut total) = (0, 0);
-        // SAFETY: valid out-pointers, on a thread with a current context.
-        assert_eq!(unsafe { info(&raw mut free, &raw mut total) }, SUCCESS);
-        total - free
+        let out = std::process::Command::new("nvidia-smi")
+            .args([
+                "--query-compute-apps=pid,used_memory",
+                "--format=csv,noheader,nounits",
+            ])
+            .output()
+            .expect("nvidia-smi reports a process's device memory");
+        let mib: usize = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.split_once(','))
+            .filter(|(p, _)| p.trim() == pid)
+            .map(|(_, m)| m.trim().parse::<usize>().unwrap())
+            .sum();
+        mib << 20
     };
     let _primary = Stream::create().unwrap();
-    let before = used();
     let core = super::core().unwrap();
     let mut dev = 0;
     // SAFETY: dev is a valid out-pointer.
@@ -346,10 +354,11 @@ fn an_allocation_comes_apart_after_the_context_current_at_its_making_is_destroye
     let import = DeviceImport::open(&endpoint, n, n, n, 0).unwrap();
     // SAFETY: created above; destroying it pops it and leaves the primary context current.
     assert_eq!(unsafe { destroy(ctx) }, SUCCESS);
+    let held = used();
     drop(import);
     drop(alloc);
-    let leaked = used().saturating_sub(before);
-    assert!(leaked < n / 2, "{leaked} bytes still allocated");
+    let freed = held.saturating_sub(used());
+    assert!(freed > n / 2, "only {freed} of {n} bytes given back");
 }
 
 #[test]
