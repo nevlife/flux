@@ -209,7 +209,7 @@ typedef struct flux_executor flux_executor;
 // Stop, interrupt and wake from any thread. Outlives its executor: the calls then do nothing.
 typedef struct flux_handle flux_handle;
 
-// Which frames of a join go together; the caller holds the frames. One thread.
+// Which frames of a join go together; the caller holds them. One thread, but for `read_stats`.
 typedef struct flux_join flux_join;
 
 typedef struct flux_schema flux_schema;
@@ -358,6 +358,14 @@ typedef struct flux_gpu_platform {
   bool vmm;
   bool posix_fd_handle;
 } flux_gpu_platform;
+
+typedef struct flux_join_stats {
+  uint64_t sets;
+  uint64_t timed_out;
+  uint64_t without_publisher;
+  uint64_t late;
+  uint64_t no_key;
+} flux_join_stats;
 
 typedef struct flux_manifest_entry {
   const char *signpost;
@@ -739,8 +747,13 @@ bool flux_join_ready(struct flux_join *j, uint64_t now_ns, bool (*up)(void *ctx,
 // Input `i`'s frame is in the set `flux_join_ready` found.
 bool flux_join_in_set(const struct flux_join *j, size_t i);
 
-// The set's frames were moved out.
+// The set's frames were moved out, or a join without a key ran.
 void flux_join_ran(struct flux_join *j);
+
+void flux_join_no_key(const struct flux_join *j);
+
+// Any thread, also while another runs the join; each count is read alone.
+void flux_join_read_stats(const struct flux_join *j, struct flux_join_stats *out);
 
 // As `flux_source.due`.
 int64_t flux_join_due(const struct flux_join *j);

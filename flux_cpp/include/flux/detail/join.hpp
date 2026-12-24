@@ -86,7 +86,7 @@ public:
   {
     flux_join * j = nullptr;
     check(flux_join_create(each, latest, by_key, tolerance.count(), timeout.count(), &j));
-    join_.reset(j);
+    join_.reset(j, flux_join_free);
   }
 
   // `take(i)` takes a frame of input i and offers it; false when there was none. Bounded, as a
@@ -124,20 +124,29 @@ public:
     return flux_join_in_set(join_.get(), i);
   }
 
-  // The set's frames were moved out.
+  // The set's frames were moved out, or a join without a key ran.
   void ran() noexcept { flux_join_ran(join_.get()); }
+
+  // The key gave none for a frame, which was dropped.
+  void no_key() noexcept { flux_join_no_key(join_.get()); }
+
+  // From any thread, also while another runs the join.
+  [[nodiscard]] auto stats() const noexcept -> flux_join_stats { return stats_of(join_.get()); }
+  static auto stats_of(const flux_join * j) noexcept -> flux_join_stats
+  {
+    flux_join_stats s{};
+    flux_join_read_stats(j, &s);
+    return s;
+  }
+  // Keeps the counts readable past this object.
+  [[nodiscard]] auto handle() const noexcept -> std::shared_ptr<const flux_join> { return join_; }
 
   // As Source::due().
   [[nodiscard]] auto due() const noexcept -> std::int64_t { return flux_join_due(join_.get()); }
 
 private:
-  struct Free
-  {
-    void operator()(flux_join * j) const noexcept { flux_join_free(j); }
-  };
-
   std::size_t inputs_;
-  std::unique_ptr<flux_join, Free> join_;
+  std::shared_ptr<flux_join> join_;
 };
 
 }  // namespace flux::detail

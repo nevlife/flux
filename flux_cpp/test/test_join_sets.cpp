@@ -1,6 +1,6 @@
-// Random runs of detail::JoinSets on a virtual clock, against what a set may and must hold. Every
-// sequence follows from its number, so a failure is run again with FLUX_JOIN_SEED=<number>;
-// FLUX_JOIN_RUNS sets how many follow it.
+// Random runs of detail::JoinSets on a virtual clock, against what a set may and must hold and
+// what it counts. Every sequence follows from its number, so a failure is run again with
+// FLUX_JOIN_SEED=<number>; FLUX_JOIN_RUNS sets how many follow it.
 #include "flux/detail/join.hpp"
 
 #include <gtest/gtest.h>
@@ -223,7 +223,9 @@ private:
       const Frame f = in.ring.front();
       in.ring.pop_front();
       in.taken_key = f.key;
-      if (sets_.offer(i, f.key, f.publish_ns)) {
+      const bool kept = sets_.offer(i, f.key, f.publish_ns);
+      late_ += kept ? 0 : 1;
+      if (kept) {
         if (in.held) {
           fail(now, "a frame of input " + std::to_string(i) + " replaced one that waits");
         }
@@ -242,7 +244,25 @@ private:
     }
     check_set(now);
     sets_.ran();
+    check_counts(now);
     return true;
+  }
+
+  // Sets run and late frames are known. Whether the join saw a missing input as gone is not when
+  // the set ran at its timeout and that input's publisher was down at some point of the wait: it
+  // depends on when the join asked. There only bounds are checked.
+  void check_counts(std::uint64_t now)
+  {
+    const flux_join_stats s = sets_.stats();
+    if (s.sets != sets_run_ || s.late != late_ || s.no_key != 0) {
+      return fail(now, "it counted another number of sets, late or keyless frames");
+    }
+    if (s.timed_out < timed_out_.first || s.timed_out > timed_out_.second) {
+      return fail(now, "it counted a set as timed out or not, against the timeout and publishers");
+    }
+    if (s.without_publisher < gone_.first || s.without_publisher > gone_.second) {
+      return fail(now, "it counted inputs without a publisher that could not be, or missed some");
+    }
   }
 
   static auto of(std::size_t i, const Frame & f) -> std::string
@@ -286,6 +306,9 @@ private:
     }
     const bool over =
       p_.timeout >= 0 && now >= first_publish + static_cast<std::uint64_t>(p_.timeout);
+    ++sets_run_;
+    bool missing = false;
+    bool live_missing = false;
     for (std::size_t i = 0; i < p_.inputs.size(); ++i) {
       Input & in = p_.inputs[i];
       if (sets_.in_set(i)) {
@@ -293,6 +316,13 @@ private:
         continue;
       }
       const bool passed = in.held.has_value();
+      const bool down = in.down_within(first_publish, now);
+      if (!passed) {
+        missing = true;
+        live_missing = live_missing || !down;
+        gone_.first += down && !over ? 1 : 0;
+        gone_.second += down ? 1 : 0;
+      }
       // Found without a publisher once, it is not waited for again in this set.
       if (!over && !passed && !in.down_within(first_publish, now)) {
         return fail(
@@ -300,6 +330,8 @@ private:
                  ", which may still come");
       }
     }
+    timed_out_.first += over && live_missing ? 1 : 0;
+    timed_out_.second += over && missing ? 1 : 0;
   }
 
   // Waiting is right only for an input that may still come, and not past the timeout.
@@ -357,6 +389,11 @@ private:
   JoinSets sets_;
   std::set<std::uint64_t> ran_;
   std::uint64_t waited_for_ = kNone;
+  std::uint64_t sets_run_ = 0;
+  std::uint64_t late_ = 0;
+  // What the counts may be, at least and at most.
+  std::pair<std::uint64_t, std::uint64_t> timed_out_;
+  std::pair<std::uint64_t, std::uint64_t> gone_;
   std::string why_;
 };
 

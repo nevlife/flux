@@ -44,6 +44,16 @@ struct JoinOptions
   std::optional<std::chrono::nanoseconds> timeout;
 };
 
+// Join::stats(), from any thread: what a Join did. Without a key only `sets` counts, its runs.
+struct JoinStats
+{
+  std::uint64_t sets{0};
+  std::uint64_t timed_out{0};
+  std::uint64_t without_publisher{0};
+  std::uint64_t late{0};
+  std::uint64_t no_key{0};
+};
+
 // A key: the header stamp of a frame of `Adapter`, none when it does not read or is negative.
 template <class Adapter>
 auto stamp_of(const Frame & f) -> std::optional<std::uint64_t>
@@ -80,6 +90,8 @@ public:
   Join(Join &&) = delete;
   auto operator=(Join &&) -> Join & = delete;
   ~Join();
+
+  [[nodiscard]] auto stats() const noexcept -> JoinStats;
 
   // Every input, as Subscription::add_to_callback_group.
   void add_to_callback_group(

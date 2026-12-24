@@ -397,6 +397,27 @@ def state(frame):
     return "result" if len(Image.View(frame).data) else "no result"
 ```
 
+### 실행 기록
+
+`join.stats()`는 센 값을 `flux.JoinStats`로 반환한다. 필드의 이름과 순서는 C++의 `flux::JoinStats`와 같다. executor가 그 `Join`을 실행하는 중에도 어느 스레드에서든 부를 수 있다.
+
+```python
+stats = join.stats()
+print(stats.sets, stats.timed_out, stats.late)
+```
+
+| 필드 | 세는 것 |
+| --- | --- |
+| `sets` | 실행한 세트 수. `key`가 없으면 콜백을 실행한 수다 |
+| `timed_out` | 발행자가 있는 입력이 빠진 채 `timeout`이 지나 실행한 세트 수 |
+| `without_publisher` | 발행자가 없어서 세트에서 뺀 입력 수. 한 세트에서 입력마다 1이다 |
+| `late` | 이미 실행한 세트의 프레임이라 버린 수 |
+| `no_key` | `key`가 `None`을 반환해 버린 프레임 수 |
+
+- executor에 넣기 전에는 모두 0이다. 값은 그 `Join`을 마지막으로 넣은 executor에서 센 것이고, 넣을 때 0부터 센다. `PartitionedExecutor`는 `spin()`마다 `Join`을 다시 넣으므로 그 `spin()`부터 센다.
+- `key`가 없는 `Join`은 `sets`만 센다. 콜백이 예외를 낸 세트도 실행한 세트로 센다.
+- 실제 센서 파이프라인에서는 `timed_out`과 `late`를 지켜본다. `timed_out`은 콜백이 일부 입력만으로 실행된 수이고 `late`는 늦게 온 프레임을 버린 수인데, 둘 다 `lost`에 들지 않아 다른 곳에서는 보이지 않는다.
+
 ## 오류
 
 flux가 던지는 예외는 모두 `flux.Error`의 하위 클래스이고 `status` 속성(`flux.Status`, 잘못된 사용은 `None`)이 있다. 잘못된 타입의 인자만 Python 관례대로 `TypeError`다.

@@ -58,6 +58,7 @@
 * `Join`이 stamp나 순번이 가까운 프레임끼리 짝을 짓는다(`JoinOptions`의 `key`, `tolerance`, `timeout`). 빠진 프레임은 시간 제한까지만 기다리고, 발행자가 없는 입력은 기다리지 않으며, 온 프레임만으로 콜백을 실행한다([cpp.md](../cpp.md#번호로-짝짓기))
 * C ABI의 `flux_source`에 선택 항목 `due`가 있다. 프레임이 없어도 `deliver_one`을 호출할 시각이다
 * 한 브랜치가 ROS 2 Jazzy와 Lyrical을 같은 기능으로 지원한다. Lyrical의 C++ 메시지에서 `uint8[]`은 `rosidl::Buffer`이고, `flux_wrapper`는 이것을 CPU 바이트 배열로만 다룬다([ros2_tools.md](../ros2_tools.md#메시지-타입)). `record_flux`, `play_flux`의 옵션은 설치된 rosbag2의 것이라 배포판마다 다르다([ros2_tools.md](../ros2_tools.md#flux_bag))
+* `Join`이 실행한 세트, 시간 제한으로 실행한 세트, 발행자가 없어 뺀 입력, 늦어서 버린 프레임, `key`가 번호를 주지 않은 프레임을 센다(C++ `Join::stats()`, Python `Join.stats()`). executor가 실행하는 중에도 어느 스레드에서든 읽는다([cpp.md](../cpp.md#실행-기록), [python.md](../python.md#실행-기록))
 
 ### 버그 수정
 

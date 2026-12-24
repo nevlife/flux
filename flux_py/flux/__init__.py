@@ -65,6 +65,7 @@ __all__ = [
     "InvalidArgument",
     "Join",
     "JoinOptions",
+    "JoinStats",
     "Loan",
     "PartitionedExecutor",
     "Platform",
@@ -474,6 +475,20 @@ class JoinOptions:
     timeout: datetime.timedelta | None = None
 
 
+@dataclasses.dataclass(frozen=True)
+class JoinStats:
+    """What a Join did, as flux::JoinStats. `sets` counts its runs; the rest only a Join with a
+    key: sets run at the timeout while an input that had a publisher was missing, inputs left out
+    of a set for having no publisher (one per input per set), frames dropped as late, frames `key`
+    gave None for."""
+
+    sets: int = 0
+    timed_out: int = 0
+    without_publisher: int = 0
+    late: int = 0
+    no_key: int = 0
+
+
 class Join:
     """One callback over several subscriptions made without a callback, as flux::Join.
 
@@ -516,6 +531,12 @@ class Join:
             raise TypeError("flux: key must be callable")
         self.subscriptions = subs
         self.callback = callback
+        self._counts = None
+
+    def stats(self):
+        """A JoinStats, from any thread. The counts of the executor it was added to last, which
+        start at zero; a PartitionedExecutor adds it again at every spin()."""
+        return JoinStats() if self._counts is None else JoinStats(*self._counts.read())
 
 
 def _ns(duration):
@@ -902,7 +923,7 @@ def _inputs(source):
 
 def _add_to(ex, source, priority):
     if isinstance(source, Join):
-        ex.add_join(
+        source._counts = ex.add_join(
             list(source.subscriptions),
             source._consumed,
             source.callback,

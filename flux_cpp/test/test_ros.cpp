@@ -847,6 +847,12 @@ struct Runs
 };
 
 using Pairs = std::vector<std::vector<std::string>>;
+using Counts = std::array<std::uint64_t, 5>;
+
+auto counts(const flux::JoinStats & s) -> Counts
+{
+  return {s.sets, s.timed_out, s.without_publisher, s.late, s.no_key};
+}
 
 TEST_F(Ros, AJoinRunsOnceEveryInputHasAFrameAndTakesTheOldest)
 {
@@ -932,6 +938,7 @@ TEST_F(Ros, AJoinWhoseCallbackThrowsStartsFromTheNextFrames)
   const Spinning spin{*ex_};
   EXPECT_TRUE(eventually([&] { return runs.count() == 1; }));
   EXPECT_EQ(runs.get(), (Pairs{{"2", "2"}}));
+  EXPECT_EQ(counts(join.stats()), (Counts{2, 0, 0, 0, 0}));
 }
 
 // A pose at 100 Hz beside a camera at 30 Hz: each image runs once, with the newest pose, which may
@@ -1104,6 +1111,7 @@ TEST_F(JoinByKey, StaysPairedPastAMissingFrame)
   send(pb_, "3");
   ASSERT_TRUE(ran(3));
   EXPECT_EQ(runs(), (Pairs{{"1", "1"}, {"2", "-"}, {"3", "3"}}));
+  EXPECT_EQ(counts(join_->stats()), (Counts{3, 0, 0, 0, 0}));
 }
 
 TEST_F(JoinByKey, RunsWithWhatCameAtTheTimeoutAndDropsTheLateFrame)
@@ -1120,6 +1128,7 @@ TEST_F(JoinByKey, RunsWithWhatCameAtTheTimeoutAndDropsTheLateFrame)
   send(pb_, "2");
   ASSERT_TRUE(ran(2));
   EXPECT_EQ(runs(), (Pairs{{"1", "-"}, {"2", "2"}}));
+  EXPECT_EQ(counts(join_->stats()), (Counts{2, 1, 0, 1, 0}));
 }
 
 // b's 3 completes the set of 2 and is then itself what waits, with no publish left to wake for.
@@ -1164,6 +1173,7 @@ TEST_F(JoinByKey, DoesNotWaitForAnInputWithNoPublisher)
   send(pa_, "3");
   ASSERT_TRUE(ran(3));
   EXPECT_EQ(runs(), (Pairs{{"1", "1"}, {"2", "-"}, {"3", "3"}}));
+  EXPECT_EQ(counts(join_->stats()), (Counts{3, 0, 1, 0, 0}));
 }
 
 // Both start over: frames that come while the other input is still ahead are taken as late.
@@ -1220,6 +1230,7 @@ TEST_F(JoinByKey, AFrameWithNoKeyIsDropped)
   send(pb_, "1");
   ASSERT_TRUE(ran(1));
   EXPECT_EQ(runs(), (Pairs{{"1", "1"}}));
+  EXPECT_EQ(counts(join_->stats()), (Counts{1, 0, 0, 0, 1}));
 }
 
 // With no timeout a set waits for a live input, and not for one whose publisher goes meanwhile.
@@ -1233,6 +1244,7 @@ TEST_F(JoinByKey, WithNoTimeoutItWaitsAsLongAsThePublisherIsThere)
   pb_.reset();
   ASSERT_TRUE(ran(1));
   EXPECT_EQ(runs(), (Pairs{{"1", "-"}}));
+  EXPECT_EQ(counts(join_->stats()), (Counts{1, 0, 1, 0, 0}));
 }
 
 TEST_F(JoinByKey, ACallbackThatThrowsUsedItsFrames)

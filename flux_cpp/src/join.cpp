@@ -55,6 +55,12 @@ Join::Join(const std::vector<Subscription *> & each, Callback callback, const Jo
 
 Join::~Join() = default;
 
+auto Join::stats() const noexcept -> JoinStats
+{
+  const flux_join_stats s = sets_.stats();
+  return {s.sets, s.timed_out, s.without_publisher, s.late, s.no_key};
+}
+
 void Join::add_to_callback_group(
   const NodeRef & node, const std::shared_ptr<rclcpp::CallbackGroup> & group, std::int32_t priority)
 {
@@ -97,6 +103,7 @@ auto Join::run() -> bool
   if (!frames_.fill([this](std::size_t i) { return take(*subs_[i]); })) {
     return false;
   }
+  sets_.ran();
   // A callback that throws used its frames too: the next run starts from the next ones.
   try {
     trace_inputs(frames_.frames());
@@ -118,7 +125,9 @@ auto Join::run_set() -> bool
       return false;
     }
     const std::optional<std::uint64_t> key = key_(f);
-    if (key && sets_.offer(i, *key, f.publish_ns())) {
+    if (!key) {
+      sets_.no_key();
+    } else if (sets_.offer(i, *key, f.publish_ns())) {
       held[i] = std::move(f);
     }
     return true;

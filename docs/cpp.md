@@ -27,7 +27,7 @@ target_include_directories(camera_node PRIVATE ${flux_std_adapters_INCLUDE_DIRS}
 | `flux/executor.hpp` | `flux::Executor` |
 | `flux/partitioned_executor.hpp` | `flux::PartitionedExecutor` |
 | `flux/callback_scope.hpp` | `flux::CallbackScope`([콜백이 끝난 뒤 발행](#콜백이-끝난-뒤-발행)) |
-| `flux/join.hpp` | `flux::Join`, `flux::JoinOptions`, `flux::stamp_of`([Join](#join)) |
+| `flux/join.hpp` | `flux::Join`, `flux::JoinOptions`, `flux::JoinStats`, `flux::stamp_of`([Join](#join)) |
 | `flux/component_manager.hpp` | `flux::ComponentManager`, `flux::run_component_container`(패키지 `flux_components`) |
 | `flux/message_filters/subscriber.hpp` | `flux::message_filters::Subscriber` |
 | `flux/topics.hpp` | `enumerate_topics`, `read_channel_stats` |
@@ -586,7 +586,7 @@ options.timeout = 50ms;
 - 기다리는 동안 발행자가 종료되면 `Join`은 종료를 알아챌 때까지 기다린다. 알아채기까지 200 ms 정도 걸리고, 그 전에 `timeout`이 지나면 `timeout`에 실행한다. 다음 세트부터는 기다리지 않는다.
 - 모든 입력의 번호가 작은 값으로 돌아가면(bag 반복 재생 등) 새 번호로 짝을 짓는다. 그 전환에서 먼저 온 프레임 몇 개는 늦은 프레임으로 처리되어 버려진다.
 - 기다리는 동안 온 프레임은 링에서 기다린다. 입력 구독의 QoS depth를 `timeout`을 발행 주기로 나눈 값보다 크게 둔다.
-- `key`가 버린 프레임과 늦어서 버린 프레임은 `lost()`에 더하지 않는다.
+- `key`가 버린 프레임과 늦어서 버린 프레임은 `lost()`에 더하지 않고 [`stats()`](#실행-기록)의 `no_key`와 `late`에 더한다.
 - `key`는 `latest`와 함께 쓸 수 없다. 함께 지정하거나, `tolerance`가 음수이거나, `key` 없이 `tolerance`나 `timeout`을 지정하면 생성자가 `flux::Error`(`Status::InvalidArgument`)를 던진다.
 
 > **주의:** 발행자가 순번을 0부터 세면, 그 발행자만 재시작했을 때 짝이 맞지 않는다. 다른 입력의 번호를 따라잡을 때까지 그 입력의 프레임은 버려지고, 세트마다 `timeout`까지 기다린다. 발행자가 따로 재시작할 수 있으면 stamp로 묶거나 재시작해도 이어지는 번호를 쓴다.
@@ -620,6 +620,26 @@ const auto state = [](const flux::Frame & frame) {
 - 그 토픽의 다른 구독자도 이 메시지를 받으므로, 내용이 없는 메시지를 처리해야 한다.
 - 물체 목록처럼 비어 있는 것이 정상인 결과는 이 방법으로 구분되지 않는다. 메시지에 성공 여부를 적는 필드를 둔다.
 - 콜백이 예외를 던져 끝나는 노드는 이 메시지를 발행하지 못한다. 예외를 콜백 안에서 잡고 발행한다. `commit_after_callback`을 켠 발행자는 예외가 콜백 밖으로 나가면 그 콜백의 발행을 버린다.
+
+### 실행 기록
+
+`join.stats()`는 `Join`을 만든 뒤로 센 값을 `flux::JoinStats`로 반환한다. executor가 그 `Join`을 실행하는 중에도 어느 스레드에서든 부를 수 있다.
+
+```cpp
+const flux::JoinStats stats = join.stats();
+```
+
+| 필드 | 세는 것 |
+| --- | --- |
+| `sets` | 실행한 세트 수. `key`가 없으면 콜백을 실행한 수다 |
+| `timed_out` | 발행자가 있는 입력이 빠진 채 `timeout`이 지나 실행한 세트 수 |
+| `without_publisher` | 발행자가 없어서 세트에서 뺀 입력 수. 한 세트에서 입력마다 1이다 |
+| `late` | 이미 실행한 세트의 프레임이라 버린 수 |
+| `no_key` | `key`가 `std::nullopt`를 반환해 버린 프레임 수 |
+
+- `key`가 없는 `Join`은 `sets`만 센다.
+- 콜백이 예외를 던진 세트도 실행한 세트로 센다.
+- 실제 센서 파이프라인에서는 `timed_out`과 `late`를 지켜본다. `timed_out`은 콜백이 일부 입력만으로 실행된 수이고 `late`는 늦게 온 프레임을 버린 수인데, 둘 다 `lost()`에 들지 않아 다른 곳에서는 보이지 않는다.
 
 ## 오류
 

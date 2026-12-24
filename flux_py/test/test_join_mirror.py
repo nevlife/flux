@@ -1,4 +1,5 @@
-"""flux.Join and flux.JoinOptions mirror flux::Join and flux::JoinOptions of the C++ header."""
+"""flux.Join, flux.JoinOptions and flux.JoinStats mirror their flux:: namesakes of the C++
+header."""
 
 import dataclasses
 import inspect
@@ -29,9 +30,9 @@ def split(text, sep):
     return [p for p in parts if p]
 
 
-def cpp_fields():
-    """(name, initializer or None) of each field of struct JoinOptions, in order."""
-    body = re.search(r"struct JoinOptions\s*\{(.*?)\n\};", code(), re.S).group(1)
+def cpp_fields(struct="JoinOptions"):
+    """(name, initializer or None) of each field of `struct`, in order."""
+    body = re.search(rf"struct {struct}\s*\{{(.*?)\n\}};", code(), re.S).group(1)
     fields = []
     for member in split(body, ";"):
         m = re.fullmatch(r".*?(\w+)\s*(\{[^{}]*\})?", member, re.S)
@@ -39,9 +40,13 @@ def cpp_fields():
     return fields
 
 
+def cpp_join():
+    return code()[code().index("class Join") :]
+
+
 def cpp_join_parameters():
     """(name, has a default) of each parameter of the one constructor of class Join."""
-    body = code()[code().index("class Join") :]
+    body = cpp_join()
     made = [
         params
         for params in re.findall(r"\n\s*Join\(([^;]*?)\)\s*;", body, re.S)
@@ -82,3 +87,14 @@ def test_join_has_the_cpp_constructors_parameters():
         cpp_join_parameters()
     )
     assert all(p.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD for p in params)
+
+
+def test_join_stats_has_the_cpp_fields_in_their_order():
+    py = dataclasses.fields(flux.JoinStats)
+    assert cpp_fields("JoinStats") == [(f.name, "{0}") for f in py]
+    assert all(f.default == 0 for f in py)
+
+
+def test_join_has_the_cpp_stats():
+    assert re.search(r"\bauto stats\(\) const noexcept -> JoinStats;", cpp_join())
+    assert list(inspect.signature(flux.Join.stats).parameters) == ["self"]

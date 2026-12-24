@@ -1429,6 +1429,12 @@ private:
   nb::callable cb_;
 };
 
+// What flux.Join.stats() reads; it keeps no Python object, so it holds no cycle the GC cannot see.
+struct JoinCounts
+{
+  std::shared_ptr<const flux_join> join;
+};
+
 // flux.Join's inputs: the callback runs with one frame of each once every input has one
 // (flux::Join). Its inputs are sources of one executor, so of one thread.
 class JoinState
@@ -1463,6 +1469,7 @@ public:
 
   [[nodiscard]] auto by_key() const noexcept -> bool { return !key_.is_none(); }
   [[nodiscard]] auto due() const noexcept -> std::int64_t { return sets_.due(); }
+  [[nodiscard]] auto counts() const noexcept -> JoinCounts { return JoinCounts{sets_.handle()}; }
 
   auto run() -> bool
   {
@@ -1472,6 +1479,7 @@ public:
     if (!frames_.fill([this](std::size_t i) { return take(i); })) {
       return false;
     }
+    sets_.ran();
     const Held held;
     nb::list args;
     for (std::size_t i = 0; i < cores_.size(); ++i) {
@@ -1525,7 +1533,9 @@ private:
       const Held held;
       nb::object frame = callback_frame(std::move(f), *cores_[i]);
       const std::optional<std::uint64_t> key = key_of(frame);
-      if (key && sets_.offer(i, *key, publish_ns)) {
+      if (!key) {
+        sets_.no_key();
+      } else if (sets_.offer(i, *key, publish_ns)) {
         kept_[i] = std::move(frame);
         traced_[i] = traced;
       }
@@ -1660,9 +1670,9 @@ public:
     sources_.push_back(std::move(src));
   }
 
-  void add_join(
+  auto add_join(
     std::vector<nb::object> subs, std::size_t consumed, nb::callable cb, nb::object key,
-    std::int64_t tolerance_ns, std::int64_t timeout_ns, std::int32_t priority)
+    std::int64_t tolerance_ns, std::int64_t timeout_ns, std::int32_t priority) -> JoinCounts
   {
     auto join = std::make_shared<JoinState>(
       std::move(subs), consumed, std::move(cb), std::move(key), tolerance_ns, timeout_ns);
@@ -1671,6 +1681,7 @@ public:
       core_->add(*src, priority);
       sources_.push_back(std::move(src));
     }
+    return join->counts();
   }
 
   // Held if serve() has not started, so a stop racing its start is not lost.
@@ -2183,6 +2194,11 @@ NB_MODULE(_flux, m)
     .def("next", &RosMirror::next, "timeout_ns"_a)
     .def("detach", &RosMirror::detach)
     .def_prop_ro("ros_type", &RosMirror::ros_type);
+
+  nb::class_<JoinCounts>(m, "_JoinCounts").def("read", [](const JoinCounts & c) {
+    const flux_join_stats s = flux::detail::JoinSets::stats_of(c.join.get());
+    return nb::make_tuple(s.sets, s.timed_out, s.without_publisher, s.late, s.no_key);
+  });
 
   nb::class_<Executor>(m, "_Executor", nb::type_slots(executor_slots.data()))
     .def(nb::init<>())
