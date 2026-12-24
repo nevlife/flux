@@ -56,6 +56,11 @@ public:
 
   auto frames() noexcept -> std::vector<Frame> & { return frames_; }
   [[nodiscard]] auto latest(std::size_t i) const noexcept -> bool { return i >= consumed_; }
+  // How many of frames() are latest inputs: the last ones.
+  [[nodiscard]] auto latest_count() const noexcept -> std::size_t
+  {
+    return frames_.size() - consumed_;
+  }
 
   // The binding moved latest input i's frame out and keeps it until a newer one comes.
   void kept(std::size_t i) noexcept { kept_[i] = true; }

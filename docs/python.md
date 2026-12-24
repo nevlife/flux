@@ -139,7 +139,7 @@ flux.create_subscription(node, topic, qos, callback, *, fingerprint=flux.NO_SCHE
 | `add_node(node)` | rclpy 노드를 추가한다 |
 | `spin()` | `cancel()`, 콜백 예외, rclpy context 종료 중 하나가 일어날 때까지 실행한다 |
 | `cancel()` | 어느 스레드, 콜백, signal handler에서든 spin을 끝낸다. spin 전에 호출하면 다음 `spin()`이 바로 끝난다. C++와 rclcpp의 `cancel()`과 같은 이름이다 |
-| `on_callback(hook)` | flux 콜백마다 콜백 대신 `hook(frames, run)`을 부른다([아래](#콜백-감싸기)) |
+| `on_callback(hook)` | flux 콜백마다 콜백 대신 `hook(frames, latest, run)`을 부른다([아래](#콜백-감싸기)) |
 
 - flux 구독만 있으면 executor는 rclpy executor 없이 실행된다. 대기 중에는 GIL을 해제하고, 콜백을 호출할 때와 100 ms마다 GIL을 획득한다.
 - 노드가 있으면 helper 스레드가 GIL 없이 프레임을 기다렸다가 rclpy executor에 task를 넣는다.
@@ -261,11 +261,12 @@ ROS 2 노드도 같은 토픽을 구독해야 하면 발행자의 `mirror_to_ros
 
 ### 콜백 감싸기
 
-`on_callback(hook)`은 C++ `flux::Executor::on_callback`과 같다([cpp.md](cpp.md#콜백-감싸기)). executor는 flux 구독, `Join`, `flux.message_filters.Subscriber`의 콜백 대신 `hook(frames, run)`을 부르고, 훅이 `run()`을 부르면 콜백이 실행된다.
+`on_callback(hook)`은 C++ `flux::Executor::on_callback`과 같다([cpp.md](cpp.md#콜백-감싸기)). executor는 flux 구독, `Join`, `flux.message_filters.Subscriber`의 콜백 대신 `hook(frames, latest, run)`을 부르고, 훅이 `run()`을 부르면 콜백이 실행된다.
 
 ```python doc:py_on_callback
-def hook(frames, run):
-    stamps = [s for f in frames if f is not None and (s := f.stamp_ns()) is not None]
+def hook(frames, latest, run):
+    consumed = frames[: len(frames) - latest]  # a Join's latest inputs left out
+    stamps = [s for f in consumed if f is not None and (s := f.stamp_ns()) is not None]
     print("oldest stamp", min(stamps, default=0), "ns")
     run()  # the callback, once
 
@@ -276,7 +277,8 @@ ex.spin()
 ```
 
 - `frames`는 콜백이 받는 프레임의 목록이다. 구독은 1개, `Join`은 콜백과 같은 순서의 입력 전부이고, 빠진 입력은 `None`이다.
-- `run()`은 한 번, 훅이 실행되는 동안 부른다. 두 번째 호출과 훅이 반환한 뒤의 호출은 `flux.UsageError`다. 부르지 않으면 콜백은 실행되지 않고 프레임은 콜백이 실행된 것처럼 반납된다.
+- `latest`는 `frames` 끝의 몇 개가 `Join`의 `latest` 입력인지다. C++와 같다.
+- `run()`은 한 번, 훅을 부른 스레드에서, 훅이 실행되는 동안 부른다. 두 번째 호출, 다른 스레드의 호출, 훅이 반환한 뒤의 호출은 `flux.UsageError`다. 부르지 않으면 콜백은 실행되지 않고 프레임은 콜백이 실행된 것처럼 반납된다.
 - 훅이나 콜백의 예외는 콜백의 예외처럼 `spin()`을 끝내고, 붙잡아 둔 프레임은 발행되지 않는다.
 - rclpy 콜백에는 프레임이 없으므로 훅을 거치지 않는다.
 - spin 중에는 `flux.UsageError`, `None`과 두 번째 훅은 `flux.InvalidArgument`다.

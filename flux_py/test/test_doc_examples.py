@@ -132,8 +132,9 @@ def test_a_callback_hook(node, Image, capsys):  # noqa: N803
     )
 
     # [doc:py_on_callback]
-    def hook(frames, run):
-        stamps = [s for f in frames if f is not None and (s := f.stamp_ns()) is not None]
+    def hook(frames, latest, run):
+        consumed = frames[: len(frames) - latest]  # a Join's latest inputs left out
+        stamps = [s for f in consumed if f is not None and (s := f.stamp_ns()) is not None]
         print("oldest stamp", min(stamps, default=0), "ns")
         run()  # the callback, once
 

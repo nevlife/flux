@@ -1417,25 +1417,28 @@ struct Hooked
   std::mutex m;
   std::vector<std::vector<std::string>> calls;
   std::vector<std::string> order;
+  std::vector<std::size_t> latest;
   std::thread::id thread;
 
   auto hook() -> flux::CallbackHook
   {
-    return
-      [this](const flux::Frame * frames, std::size_t count, const std::function<void()> & run) {
-        std::vector<std::string> call;
-        call.reserve(count);
-        for (std::size_t i = 0; i < count; ++i) {
-          call.push_back(frames[i] ? text(frames[i]) : "-");
-        }
-        {
-          const std::lock_guard<std::mutex> l(m);
-          calls.push_back(call);
-          order.emplace_back("hook");
-          thread = std::this_thread::get_id();
-        }
-        run();
-      };
+    return [this](
+             const flux::Frame * frames, std::size_t count, std::size_t last,
+             const std::function<void()> & run) {
+      std::vector<std::string> call;
+      call.reserve(count);
+      for (std::size_t i = 0; i < count; ++i) {
+        call.push_back(frames[i] ? text(frames[i]) : "-");
+      }
+      {
+        const std::lock_guard<std::mutex> l(m);
+        calls.push_back(call);
+        latest.push_back(last);
+        order.emplace_back("hook");
+        thread = std::this_thread::get_id();
+      }
+      run();
+    };
   }
   void ran(const std::string & what)
   {
@@ -1472,6 +1475,7 @@ TEST_F(Ros, ACallbackHookRunsEachSubscriptionCallbackWithItsFrame)
   EXPECT_EQ(hooked.get(), (Pairs{{"a"}, {"b"}}));
   const std::lock_guard<std::mutex> l(hooked.m);
   EXPECT_EQ(hooked.order, (std::vector<std::string>{"hook", "a", "hook", "b"}));
+  EXPECT_EQ(hooked.latest, (std::vector<std::size_t>{0, 0}));
   EXPECT_EQ(hooked.thread, cb_thread.load());
 }
 
@@ -1514,6 +1518,8 @@ TEST_F(Ros, ACallbackHookIsGivenAJoinsLatestInputAfterTheOthers)
   ASSERT_EQ(pa.publish("a2", 2), flux::Published::Ok);
   ASSERT_TRUE(eventually([&] { return runs.count() == 2; }));
   EXPECT_EQ(hooked.get(), (Pairs{{"a1", "p1"}, {"a2", "p1"}}));
+  const std::lock_guard<std::mutex> l(hooked.m);
+  EXPECT_EQ(hooked.latest, (std::vector<std::size_t>{1, 1}));
 }
 
 TEST_F(Ros, AHookThatDoesNotRunSkipsTheCallbackAndReleasesTheFrames)
@@ -1527,7 +1533,9 @@ TEST_F(Ros, AHookThatDoesNotRunSkipsTheCallbackAndReleasesTheFrames)
     {});
   ex_->add(sub);
   ex_->on_callback(
-    [&](const flux::Frame *, std::size_t, const std::function<void()> &) { ++hooked; });
+    [&](const flux::Frame *, std::size_t, std::size_t, const std::function<void()> &) {
+      ++hooked;
+    });
   const Spinning spin{*ex_};
   for (int i = 1; i <= 3; ++i) {
     ASSERT_EQ(pub.publish("x", 1), flux::Published::Ok);
@@ -1552,12 +1560,13 @@ TEST_F(Ros, AnExceptionFromTheHookOrFromRunLeavesTheSpin)
     {});
   bool throw_in_hook = true;
   ex_->add(sub);
-  ex_->on_callback([&](const flux::Frame *, std::size_t, const std::function<void()> & run) {
-    if (throw_in_hook) {
-      throw std::runtime_error("hook");
-    }
-    run();
-  });
+  ex_->on_callback(
+    [&](const flux::Frame *, std::size_t, std::size_t, const std::function<void()> & run) {
+      if (throw_in_hook) {
+        throw std::runtime_error("hook");
+      }
+      run();
+    });
   ASSERT_EQ(pub.publish("x", 1), flux::Published::Ok);
   EXPECT_THROW(ex_->spin(), std::runtime_error);
   EXPECT_EQ(ran, 0);
@@ -1574,13 +1583,38 @@ TEST_F(Ros, ARunCalledTwiceThrowsAndTheCallbackRunsOnce)
   std::atomic<int> ran{0};
   flux::Subscription sub(*node_, topic("hook_twice"), 4, [&](const flux::Frame &) { ++ran; }, {});
   ex_->add(sub);
-  ex_->on_callback([](const flux::Frame *, std::size_t, const std::function<void()> & run) {
-    run();
-    run();
-  });
+  ex_->on_callback(
+    [](const flux::Frame *, std::size_t, std::size_t, const std::function<void()> & run) {
+      run();
+      run();
+    });
   ASSERT_EQ(pub.publish("x", 1), flux::Published::Ok);
   EXPECT_THROW(ex_->spin(), std::logic_error);
   EXPECT_EQ(ran, 1);
+}
+
+// A copy of run() outlives the hook's call: calling it then throws, as a second call does.
+TEST_F(Ros, ARunKeptPastItsHookThrows)
+{
+  flux::Publisher pub(*node_, topic("hook_kept"), slots(kSlot, kSlots));
+  std::atomic<int> ran{0};
+  flux::Subscription sub(*node_, topic("hook_kept"), 4, [&](const flux::Frame &) { ++ran; }, {});
+  ex_->add(sub);
+  std::function<void()> kept;
+  std::atomic<bool> hooked{false};
+  ex_->on_callback(
+    [&](const flux::Frame *, std::size_t, std::size_t, const std::function<void()> & run) {
+      kept = run;
+      hooked = true;
+    });
+  {
+    const Spinning spin{*ex_};
+    ASSERT_EQ(pub.publish("x", 1), flux::Published::Ok);
+    ASSERT_TRUE(eventually([&] { return hooked.load(); }));
+  }
+  EXPECT_THROW(kept(), std::logic_error);
+  std::thread([&] { EXPECT_THROW(kept(), std::logic_error); }).join();
+  EXPECT_EQ(ran, 0);
 }
 
 // The hook runs inside the callback's commit scope: what the callback held is published once the
@@ -1597,14 +1631,15 @@ TEST_F(Ros, ACallbackHookRunsInsideTheCommitScope)
   std::atomic<bool> throw_after_run{false};
   std::atomic<int> hooked{0};
   ex_->add(stage);
-  ex_->on_callback([&](const flux::Frame *, std::size_t, const std::function<void()> & run) {
-    run();
-    visible_in_hook = static_cast<bool>(seen.take());
-    ++hooked;
-    if (throw_after_run) {
-      throw std::runtime_error("hook");
-    }
-  });
+  ex_->on_callback(
+    [&](const flux::Frame *, std::size_t, std::size_t, const std::function<void()> & run) {
+      run();
+      visible_in_hook = static_cast<bool>(seen.take());
+      ++hooked;
+      if (throw_after_run) {
+        throw std::runtime_error("hook");
+      }
+    });
   ASSERT_EQ(in.publish("a", 1), flux::Published::Ok);
   {
     const Spinning spin{*ex_};
@@ -1632,7 +1667,9 @@ TEST_F(JoinByKey, ACallbackHookIsGivenAnEmptyFrameForAMissingInput)
 TEST_F(Ros, OnCallbackIsRefusedTwiceEmptyAndWhileSpinning)
 {
   EXPECT_THROW(ex_->on_callback({}), flux::Error);
-  const flux::CallbackHook run = [](const flux::Frame *, std::size_t, const auto & r) { r(); };
+  const flux::CallbackHook run = [](const flux::Frame *, std::size_t, std::size_t, const auto & r) {
+    r();
+  };
   ex_->on_callback(run);
   EXPECT_THROW(ex_->on_callback(run), flux::Error);
   flux::Executor other;

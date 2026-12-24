@@ -161,7 +161,7 @@ void Join::call(const CallbackHook & hook, std::vector<Frame> & frames)
     return;
   }
   auto callback = [this, &frames] { cb_(frames); };
-  detail::call_hooked(hook, frames.data(), frames.size(), callback);
+  detail::call_hooked(hook, frames.data(), frames.size(), frames_.latest_count(), callback);
 }
 
 }  // namespace flux

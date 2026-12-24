@@ -204,17 +204,18 @@ TEST_F(Doc, ACallbackHook)
   // [doc:cpp_on_callback]
   flux::Executor ex;
   ex.add(*sub);
-  ex.on_callback(
-    [](const flux::Frame * frames, std::size_t count, const std::function<void()> & run) {
-      std::optional<std::uint64_t> oldest;
-      for (std::size_t i = 0; i < count; ++i) {
-        if (const auto stamp = frames[i].stamp_ns(); stamp && (!oldest || *stamp < *oldest)) {
-          oldest = stamp;
-        }
+  ex.on_callback([](
+                   const flux::Frame * frames, std::size_t count, std::size_t latest,
+                   const std::function<void()> & run) {
+    std::optional<std::uint64_t> oldest;
+    for (std::size_t i = 0; i < count - latest; ++i) {  // a Join's latest inputs left out
+      if (const auto stamp = frames[i].stamp_ns(); stamp && (!oldest || *stamp < *oldest)) {
+        oldest = stamp;
       }
-      std::cout << "oldest stamp " << oldest.value_or(0) << " ns\n";
-      run();  // the callback, once
-    });
+    }
+    std::cout << "oldest stamp " << oldest.value_or(0) << " ns\n";
+    run();  // the callback, once
+  });
   ex.spin();
   // [doc:/cpp_on_callback]
 

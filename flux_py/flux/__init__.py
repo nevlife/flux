@@ -694,14 +694,15 @@ class Executor:
                 _add_context(self._contexts, sub._context)
 
     def on_callback(self, hook):
-        """Calls hook(frames, run) instead of each callback of a flux subscription, Join or
-        flux.message_filters input this executor runs, on its thread: `frames` is a list of what
-        the callback is given (one frame, or a Join's inputs in its order, None for a missing one),
-        and the hook runs the callback by calling run() once, while it runs; a second call raises
-        UsageError. Without a call the callback does not run, and the frames are released as after
-        it. Read the frames before run(). An exception from the hook or the callback ends spin()
-        as a callback's does. rclpy callbacks have no frame and run without it. Not while
-        spinning; one per executor."""
+        """Calls hook(frames, latest, run) instead of each callback of a flux subscription, Join
+        or flux.message_filters input this executor runs, on its thread: `frames` is a list of
+        what the callback is given (one frame, or a Join's inputs in its order, None for a missing
+        one), the last `latest` of them a Join's latest inputs, and the hook runs the callback by
+        calling run() once, on its thread, while it runs; a second call, a call from another
+        thread and a call after it returned raise UsageError. Without a call the callback does not
+        run, and the frames are released as after it. Read the frames before run(). An exception
+        from the hook or the callback ends spin() as a callback's does. rclpy callbacks have no
+        frame and run without it. Not while spinning; one per executor."""
         with self._lock:
             if self._spinning:
                 raise UsageError("flux: on_callback() while spinning")

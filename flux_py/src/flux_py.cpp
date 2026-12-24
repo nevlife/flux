@@ -1366,18 +1366,22 @@ auto report_refusal(flux::detail::Subscriber & core, const nb::object & sub) -> 
   sub.attr("_left_out")(*why);
 }
 
-// run() of a hook (flux::CallbackHook): runs the callback once, while the hook runs.
+// run() of a hook (flux::CallbackHook): runs the callback once, on the hook's thread, while the
+// hook runs.
 class HookRun
 {
 public:
-  explicit HookRun(const std::function<void()> * run) noexcept : run_(run) {}
+  explicit HookRun(const std::function<void()> * run) noexcept
+  : run_(run), thread_(std::this_thread::get_id())
+  {
+  }
   void operator()()
   {
+    if (run_ == nullptr || thread_ != std::this_thread::get_id()) {
+      throw flux_py::UsageError("flux: run() is called on the hook's thread while its hook runs");
+    }
     if (ran_) {
       throw flux_py::UsageError("flux: a callback hook called run() twice");
-    }
-    if (run_ == nullptr) {
-      throw flux_py::UsageError("flux: run() is called while its hook runs");
     }
     ran_ = true;
     (*run_)();
@@ -1386,18 +1390,20 @@ public:
 
 private:
   const std::function<void()> * run_;
+  std::thread::id thread_;
   bool ran_ = false;
 };
 
-// Calls `callback`, or with a hook set (valid) hook(frames, run) as flux::CallbackHook says.
+// Calls `callback`, or with a hook set (valid) hook(frames, latest, run) as flux::CallbackHook
+// says.
 template <class F>
-void call_hooked(const nb::object & hook, const nb::list & frames, F & callback)
+void call_hooked(const nb::object & hook, const nb::list & frames, std::size_t latest, F & callback)
 {
   const std::function<void()> run = [&callback] { callback(); };
   const nb::object r = nb::cast(HookRun(&run));
   HookRun & h = nb::cast<HookRun &>(r);
   try {
-    hook(frames, r);
+    hook(frames, latest, r);
   } catch (...) {
     h.close();
     throw;
@@ -1487,7 +1493,7 @@ private:
     nb::list frames;
     frames.append(frame);
     auto callback = [this, &frame] { cb_(frame); };
-    call_hooked(*hook_, frames, callback);
+    call_hooked(*hook_, frames, 0, callback);
   }
 
   nb::object sub_;
@@ -1666,7 +1672,7 @@ private:
           frames.append(f);
         }
         auto callback = [this, &given] { cb_(given); };
-        call_hooked(*hook_, frames, callback);
+        call_hooked(*hook_, frames, frames_.latest_count(), callback);
       } else {
         cb_(given);
       }

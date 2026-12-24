@@ -49,19 +49,62 @@ public:
   [[nodiscard]] virtual auto due() const -> std::int64_t { return -1; }
 };
 
-// Runs `callback` through `hook`, as CallbackHook says.
-template <class F>
-void call_hooked(const CallbackHook & hook, const Frame * frames, std::size_t count, F & callback)
+// A call_hooked() of this thread that has not returned. run() looks for its own among them, so a
+// copy kept past the call, or called on another thread, finds none and reads nothing of the call.
+struct HookCall
 {
-  bool ran = false;
-  const std::function<void()> run = [&ran, &callback] {
-    if (ran) {
-      throw std::logic_error("flux: a callback hook called run() twice");
-    }
-    ran = true;
-    callback();
-  };
-  hook(frames, count, run);
+  std::uint64_t id;
+  HookCall * outer;
+  void * callback;
+  void (*invoke)(void *);
+  bool ran;
+};
+struct HookCalls
+{
+  HookCall * open = nullptr;
+  std::uint64_t made = 0;
+};
+inline auto hook_calls() noexcept -> HookCalls &
+{
+  thread_local HookCalls calls;
+  return calls;
+}
+
+inline void run_hooked(const HookCall * call, std::uint64_t id)
+{
+  HookCall * open = hook_calls().open;
+  while (open != nullptr && (open != call || open->id != id)) {
+    open = open->outer;
+  }
+  if (open == nullptr) {
+    throw std::logic_error("flux: run() is called on the hook's thread while its hook runs");
+  }
+  if (open->ran) {
+    throw std::logic_error("flux: a callback hook called run() twice");
+  }
+  open->ran = true;
+  open->invoke(open->callback);
+}
+
+// Runs `callback` through `hook`, as CallbackHook says. `run` captures 16 bytes, which
+// std::function keeps without allocating.
+template <class F>
+void call_hooked(
+  const CallbackHook & hook, const Frame * frames, std::size_t count, std::size_t latest,
+  F & callback)
+{
+  HookCalls & calls = hook_calls();
+  HookCall call{
+    ++calls.made, calls.open, &callback, [](void * f) { (*static_cast<F *>(f))(); }, false};
+  calls.open = &call;
+  const std::function<void()> run = [c = &call, id = call.id] { run_hooked(c, id); };
+  try {
+    hook(frames, count, latest, run);
+  } catch (...) {
+    calls.open = call.outer;
+    throw;
+  }
+  calls.open = call.outer;
 }
 
 // Stop, interrupt and wake from any thread.

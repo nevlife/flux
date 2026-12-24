@@ -1,6 +1,6 @@
-"""Executor.on_callback, PartitionedExecutor.on_callback and Frame.stamp_ns mirror their flux::
-namesakes of the C++ headers: same names, the same parameters in the same order, both kinds
-methods."""
+"""Executor.on_callback, its hook, PartitionedExecutor.on_callback and Frame.stamp_ns mirror
+their flux:: namesakes of the C++ headers: same names, the same parameters in the same order, both
+kinds methods."""
 
 import inspect
 import re
@@ -59,3 +59,14 @@ def test_frame_stamp_ns_is_a_method_on_both_sides():
     )
     assert not isinstance(inspect.getattr_static(flux.Frame, "stamp_ns"), property)
     assert flux.Frame.stamp_ns.__nb_signature__[0][0] == "def stamp_ns(self) -> int | None"
+
+
+# C++ passes the frames as a pointer and a count, Python as one list; the rest is the same.
+def test_the_hook_takes_the_cpp_parameters_in_their_order():
+    code = re.sub(r"//[^\n]*", "", (INCLUDE / "callback_scope.hpp").read_text())
+    m = re.search(r"using CallbackHook = std::function<void\((.*?)\)>;", code, re.S)
+    assert m, "flux::CallbackHook in callback_scope.hpp"
+    cpp = [re.findall(r"\w+", p.strip())[-1] for p in m.group(1).split(",")]
+    assert cpp == ["frames", "count", "latest", "run"]
+    python = [p for p in cpp if p != "count"]
+    assert f"hook({', '.join(python)})" in flux.Executor.on_callback.__doc__

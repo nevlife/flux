@@ -200,33 +200,35 @@ void tick()
 
 ### 콜백 감싸기
 
-`on_callback(hook)`을 주면 executor는 flux 구독, `Join`, flux message_filters 입력의 콜백을 직접 부르지 않고 `hook(frames, count, run)`을 부른다. 훅이 `run()`을 부르면 콜백이 실행된다. 콜백마다 스레드 우선순위를 정하는 것처럼, 콜백 앞뒤에 할 일을 노드 코드 밖에서 정하는 위치다.
+`on_callback(hook)`을 주면 executor는 flux 구독, `Join`, flux message_filters 입력의 콜백을 직접 부르지 않고 `hook(frames, count, latest, run)`을 부른다. 훅이 `run()`을 부르면 콜백이 실행된다. 콜백마다 스레드 우선순위를 정하는 것처럼, 콜백 앞뒤에 할 일을 노드 코드 밖에서 정하는 위치다.
 
 ```cpp doc:cpp_on_callback
 flux::Executor ex;
 ex.add(*sub);
-ex.on_callback(
-  [](const flux::Frame * frames, std::size_t count, const std::function<void()> & run) {
-    std::optional<std::uint64_t> oldest;
-    for (std::size_t i = 0; i < count; ++i) {
-      if (const auto stamp = frames[i].stamp_ns(); stamp && (!oldest || *stamp < *oldest)) {
-        oldest = stamp;
-      }
+ex.on_callback([](
+                 const flux::Frame * frames, std::size_t count, std::size_t latest,
+                 const std::function<void()> & run) {
+  std::optional<std::uint64_t> oldest;
+  for (std::size_t i = 0; i < count - latest; ++i) {  // a Join's latest inputs left out
+    if (const auto stamp = frames[i].stamp_ns(); stamp && (!oldest || *stamp < *oldest)) {
+      oldest = stamp;
     }
-    std::cout << "oldest stamp " << oldest.value_or(0) << " ns\n";
-    run();  // the callback, once
-  });
+  }
+  std::cout << "oldest stamp " << oldest.value_or(0) << " ns\n";
+  run();  // the callback, once
+});
 ex.spin();
 ```
 
 ```cpp
-using flux::CallbackHook =
-  std::function<void(const Frame * frames, std::size_t count, const std::function<void()> & run)>;
+using flux::CallbackHook = std::function<void(
+  const Frame * frames, std::size_t count, std::size_t latest, const std::function<void()> & run)>;
 void flux::Executor::on_callback(CallbackHook hook);
 ```
 
 - `frames`는 콜백이 받는 프레임이다. 구독과 message_filters 입력은 1개, `Join`은 콜백과 같은 순서의 입력 전부다. 빠진 입력은 빈 `Frame`이다. 콜백이 프레임을 move할 수 있으므로 `run()` 전에 읽는다.
-- 훅은 `run()`을 한 번, 훅이 실행되는 동안 부른다. 두 번째 호출은 `std::logic_error`다. 부르지 않으면 콜백은 실행되지 않고, 프레임은 콜백이 실행된 것처럼 반납된다.
+- `latest`는 `frames` 끝의 몇 개가 `Join`의 `latest` 입력인지다. `latest` 입력의 프레임은 새 프레임이 올 때까지 매 실행에 다시 전달되므로, 그 stamp는 이번 실행이 소비한 프레임의 나이가 아니다. 구독, message_filters 입력, key로 묶는 `Join`은 0이다.
+- 훅은 `run()`을 한 번, 훅을 부른 스레드에서, 훅이 실행되는 동안 부른다. 두 번째 호출, 다른 스레드의 호출, 훅이 반환한 뒤의 호출은 `std::logic_error`다. 훅이 `run`을 복사해 두었다가 반환한 뒤 불러도 해제된 스택을 읽지 않는다. 부르지 않으면 콜백은 실행되지 않고, 프레임은 콜백이 실행된 것처럼 반납된다.
 - 훅과 콜백은 같은 스레드에서, 콜백이 끝난 뒤 발행([위](#콜백이-끝난-뒤-발행))의 범위 안에서 실행된다. 훅이나 `run()`의 예외는 콜백의 예외와 같다. 프레임은 반납되고 붙잡아 둔 프레임은 발행되지 않으며 `spin()`이 그 예외를 던진다.
 - ROS 콜백(타이머, 구독, 서비스 등)에는 프레임이 없으므로 훅을 거치지 않는다.
 - 훅이 없으면 콜백마다 분기 하나만 더 실행한다. 할당은 없다.

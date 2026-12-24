@@ -494,12 +494,13 @@ TEST_F(Partitioned, ACallbackHookRunsOnlyTheCallbacksOfItsGroup)
   flux::Subscription sb(*node_, topic("cbhook_b"), 4, [&](const flux::Frame &) { ++b_got; }, {});
   std::atomic<int> hooked{0};
   std::atomic<std::thread::id> hook_thread{};
-  const flux::CallbackHook hook = [&](const flux::Frame *, std::size_t count, const auto & run) {
-    EXPECT_EQ(count, 1U);
-    hook_thread = std::this_thread::get_id();
-    ++hooked;
-    run();
-  };
+  const flux::CallbackHook hook =
+    [&](const flux::Frame *, std::size_t count, std::size_t, const auto & run) {
+      EXPECT_EQ(count, 1U);
+      hook_thread = std::this_thread::get_id();
+      ++hooked;
+      run();
+    };
   flux::PartitionedExecutor ex;
   ex.add(sa, a_);
   ex.add(sb, b_);
@@ -524,7 +525,8 @@ TEST_F(Partitioned, ACallbackHookForAGroupNoThreadServesIsRefused)
   auto stray = other->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive, false);
   flux::PartitionedExecutor ex;
   ex.add_node(node_);
-  ex.on_callback(stray, [](const flux::Frame *, std::size_t, const auto & run) { run(); });
+  ex.on_callback(
+    stray, [](const flux::Frame *, std::size_t, std::size_t, const auto & run) { run(); });
   EXPECT_THROW(ex.spin(), flux::Error);
 }
 
@@ -545,7 +547,7 @@ TEST_F(Partitioned, AHookForEveryGroupIsAskedOnItsThread)
   ex.add(sa, a_);
   ex.add(sb, b_);
   ex.add_node(node_);
-  ex.on_callback(b_, [&](const flux::Frame *, std::size_t, const auto & run) {
+  ex.on_callback(b_, [&](const flux::Frame *, std::size_t, std::size_t, const auto & run) {
     ++by_own;
     run();
   });
@@ -556,7 +558,7 @@ TEST_F(Partitioned, AHookForEveryGroupIsAskedOnItsThread)
     if (group != a_) {
       return {};
     }
-    return [&](const flux::Frame *, std::size_t, const auto & run) {
+    return [&](const flux::Frame *, std::size_t, std::size_t, const auto & run) {
       ++by_made;
       run();
     };

@@ -189,11 +189,12 @@ TEST_F(Filters, ACallbackHookIsGivenTheInputsFrame)
   a.registerCallback(std::function<void(const MsgPtr &)>(
     [&](const MsgPtr & msg) { forwarded.push_back(msg->view().payload()); }));
   std::vector<std::optional<std::uint64_t>> stamps;
-  const flux::CallbackHook hook = [&](const flux::Frame * f, std::size_t n, const auto & run) {
-    ASSERT_EQ(n, 1U);
-    stamps.push_back(f->stamp_ns());
-    run();
-  };
+  const flux::CallbackHook hook =
+    [&](const flux::Frame * f, std::size_t n, std::size_t, const auto & run) {
+      ASSERT_EQ(n, 1U);
+      stamps.push_back(f->stamp_ns());
+      run();
+    };
   ASSERT_EQ(send(pa, 3, 7), flux::Published::Ok);
   ASSERT_TRUE(static_cast<flux::detail::Source &>(a).deliver_one(hook));
   EXPECT_EQ(stamps, (std::vector<std::optional<std::uint64_t>>{3'000'000'000U}));

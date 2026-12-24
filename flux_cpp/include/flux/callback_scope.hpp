@@ -13,11 +13,13 @@ namespace flux
 class Frame;
 
 // What an executor's on_callback() calls instead of each flux callback it runs: the frames the
-// callback is given, and run(), which runs the callback. It must call run() once, while it runs; a
-// second call throws std::logic_error. Without a call the callback does not run, and the frames are
-// released as after it. Read the frames before run(): the callback may move them out.
-using CallbackHook =
-  std::function<void(const Frame * frames, std::size_t count, const std::function<void()> & run)>;
+// callback is given, the last `latest` of them a Join's latest inputs (frames a later run is given
+// again), and run(), which runs the callback. It must call run() once, on its thread, while it
+// runs; a second call, a call from another thread and a call after it returned throw
+// std::logic_error. Without a call the callback does not run, and the frames are released as after
+// it. Read the frames before run(): the callback may move them out.
+using CallbackHook = std::function<void(
+  const Frame * frames, std::size_t count, std::size_t latest, const std::function<void()> & run)>;
 
 // A callback flux does not run itself, such as a callback of an rclcpp executor or a loop of a
 // thread of one's own: the frames publishers with commit_after_callback make on this thread while

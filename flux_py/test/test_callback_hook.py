@@ -67,11 +67,13 @@ class Hooked:
 
     def __init__(self):
         self.calls = []
+        self.latest = []
         self.order = []
         self.thread = None
 
-    def __call__(self, frames, run):
+    def __call__(self, frames, latest, run):
         self.calls.append([text(f) for f in frames])
+        self.latest.append(latest)
         self.order.append("hook")
         self.thread = threading.get_ident()
         run()
@@ -114,6 +116,7 @@ def test_a_callback_hook_runs_each_subscription_callback_with_its_frame(node):
     assert spin_until(ex, lambda: len(ran) == 2)
     assert hooked.calls == [["a"], ["b"]]
     assert hooked.order == ["hook", "a", "hook", "b"]
+    assert hooked.latest == [0, 0]
     assert hooked.thread == ran[0]
 
 
@@ -150,6 +153,7 @@ def test_a_callback_hook_is_given_a_joins_latest_input_after_the_others(node):
     pa.publish(b"a2")
     assert spin_until(ex, lambda: len(runs) == 2)
     assert hooked.calls == [["a1", "p1"], ["a2", "p1"]]
+    assert hooked.latest == [1, 1]
 
 
 def test_a_callback_hook_is_given_none_for_a_missing_input(node):
@@ -176,7 +180,7 @@ def test_a_hook_that_does_not_run_skips_the_callback_and_releases_the_frames(nod
     )
     ex = flux.Executor()
     ex.add(sub)
-    ex.on_callback(lambda frames, run: hooked.append(1))
+    ex.on_callback(lambda frames, latest, run: hooked.append(1))
     for i in range(1, 4):
         pub.publish(b"x")
         assert spin_until(ex, lambda i=i: len(hooked) == i)
@@ -193,7 +197,7 @@ def test_an_exception_from_the_hook_or_from_run_leaves_the_spin(node):
         if raise_in["callback"]:
             raise KeyError("callback")
 
-    def hook(frames, run):
+    def hook(frames, latest, run):
         if raise_in["hook"]:
             raise ValueError("hook")
         run()
@@ -216,7 +220,7 @@ def test_a_run_called_twice_raises_and_the_callback_runs_once(node):
     pub = flux.Publisher(node, topic("hook_twice"), **SMALL)
     ran = []
 
-    def twice(frames, run):
+    def twice(frames, latest, run):
         run()
         run()
 
@@ -235,11 +239,23 @@ def test_a_run_kept_past_its_hook_raises(node):
     kept = []
     ex = flux.Executor()
     ex.add(flux.Subscription(node, pub.topic_name, callback=ran.append))
-    ex.on_callback(lambda frames, run: kept.append(run))
+    ex.on_callback(lambda frames, latest, run: kept.append(run))
     pub.publish(b"x")
     assert spin_until(ex, lambda: kept)
     with pytest.raises(flux.UsageError, match="while its hook runs"):
         kept[0]()
+    elsewhere = []
+
+    def call_kept():
+        try:
+            kept[0]()
+        except flux.UsageError as e:
+            elsewhere.append(str(e))
+
+    t = threading.Thread(target=call_kept)
+    t.start()
+    t.join()
+    assert len(elsewhere) == 1
     assert ran == []
 
 
@@ -252,7 +268,7 @@ def test_a_callback_hook_runs_inside_the_commit_scope(node):
     inside = []
     raise_after_run = []
 
-    def hook(frames, run):
+    def hook(frames, latest, run):
         run()
         inside.append(seen.take())
         if raise_after_run:
@@ -276,9 +292,9 @@ def test_on_callback_is_refused_twice_without_a_hook_and_while_spinning(node):
     ex = flux.Executor()
     with pytest.raises(flux.InvalidArgument):
         ex.on_callback(None)
-    ex.on_callback(lambda frames, run: run())
+    ex.on_callback(lambda frames, latest, run: run())
     with pytest.raises(flux.InvalidArgument):
-        ex.on_callback(lambda frames, run: run())
+        ex.on_callback(lambda frames, latest, run: run())
     other = flux.Executor()
     t = threading.Thread(target=other.spin)
     t.start()
@@ -287,7 +303,7 @@ def test_on_callback_is_refused_twice_without_a_hook_and_while_spinning(node):
         while not other._spinning and time.monotonic() < end:
             time.sleep(0.005)
         with pytest.raises(flux.UsageError):
-            other.on_callback(lambda frames, run: run())
+            other.on_callback(lambda frames, latest, run: run())
     finally:
         other.cancel()
         t.join()
@@ -323,7 +339,7 @@ def test_a_callback_hook_runs_only_the_callbacks_of_its_group(node):
     ex.add(flux.Subscription(node, pa.topic_name, callback=lambda f: a_got.append(1)), group_a)
     ex.add(flux.Subscription(node, pb.topic_name, callback=lambda f: b_got.append(1)), group_b)
 
-    def hook(frames, run):
+    def hook(frames, latest, run):
         hooked.append(len(frames))
         run()
 
@@ -345,6 +361,6 @@ def test_a_callback_hook_runs_only_the_callbacks_of_its_group(node):
 def test_a_callback_hook_for_a_group_no_thread_serves_is_refused(node):
     ex = flux.PartitionedExecutor()
     ex.add_node(node)
-    ex.on_callback(MutuallyExclusiveCallbackGroup(), lambda frames, run: run())
+    ex.on_callback(MutuallyExclusiveCallbackGroup(), lambda frames, latest, run: run())
     with pytest.raises(flux.InvalidArgument, match="no thread serves"):
         ex.spin()

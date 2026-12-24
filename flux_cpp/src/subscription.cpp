@@ -71,7 +71,7 @@ auto Subscription::deliver_one(const CallbackHook & hook) -> bool
     return true;
   }
   auto callback = [this, &v] { cb_(std::move(v)); };
-  detail::call_hooked(hook, &v, 1, callback);
+  detail::call_hooked(hook, &v, 1, 0, callback);
   return true;
 }
 

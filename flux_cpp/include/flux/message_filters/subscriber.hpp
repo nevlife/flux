@@ -86,7 +86,7 @@ private:
       return true;
     }
     auto callback = [this, &f] { forward(std::move(f)); };
-    detail::call_hooked(hook, &f, 1, callback);
+    detail::call_hooked(hook, &f, 1, 0, callback);
     return true;
   }
   [[nodiscard]] auto channel() const -> const detail::Channel * override { return sub_.channel(); }
