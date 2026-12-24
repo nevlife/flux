@@ -36,8 +36,8 @@ struct StampedFrame
 // `View(const Frame &)` with `header__sec()`, `header__nanosec()`, `header__frame_id()` and
 // `ok__()`.
 //
-// `queue` is the synchronizer's or Cache's size. Every queued frame holds a slot and a filter
-// adds before it drops, so max_borrow is raised to queue + 1, and a publisher with no more slots
+// `queue_size` is the synchronizer's or Cache's. Every queued frame holds a slot and a filter adds
+// before it drops, so max_borrow is raised to queue_size + 1, and a publisher with no more slots
 // than the queue is refused with flux::Error.
 template <class Adapter>
 class Subscriber : public ::message_filters::SimpleFilter<StampedFrame<Adapter>>,
@@ -47,10 +47,11 @@ public:
   using Message = StampedFrame<Adapter>;
 
   Subscriber(
-    const NodeRef & node, const std::string & topic, std::uint32_t queue, const QoS & qos = QoS{})
-  : sub_(node, topic, covering(qos, queue), {}, SubscriptionOptions(), Adapter::kFingerprint)
+    const NodeRef & node, const std::string & topic, std::uint32_t queue_size,
+    const QoS & qos = QoS{})
+  : sub_(node, topic, covering(qos, queue_size), {}, SubscriptionOptions(), Adapter::kFingerprint)
   {
-    sub_.sub_.require_slots(queue + 1);
+    sub_.sub_.require_slots(queue_size + 1);
   }
 
   // As Subscription::add_to_callback_group. The inputs of one synchronizer go in one group.

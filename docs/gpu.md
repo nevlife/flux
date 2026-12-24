@@ -94,7 +94,7 @@ if frame is not None:
 - 받은 frame에서는 반대 순서도 건다. 소비자 스트림의 다음 작업은 take가 frame의 스트림에 올린 복사 뒤에 돈다.
 - 이 대기가 실패하면 view나 loan은 `fence_failed`에 세지 않고 점유를 유지하며, 그 뒤의 take는 `refused.max_borrow`로 거절된다.
 - GPU 배열을 `publish()`에 넘기면 `TypeError`다. GPU 데이터는 loan에 쓴다.
-- 호스트 배열은 `loan.copy_from(array, at=0)`으로 loan에 복사한다. bytes처럼 buffer protocol을 가진 객체도 받는다. 반환값은 C++와 같다. `frame.copy_to_host()`는 프레임의 dtype과 shape를 가진 새 numpy 배열을 반환하고, `with` 블록 밖에서도 호출 가능하다.
+- 호스트 배열은 `loan.copy_from(at, array)`로 loan의 바이트 `at`부터 복사한다. C++ `Loan::copy_from(at, src, n)`과 같은 순서이고, 길이는 배열이 정한다. bytes처럼 buffer protocol을 가진 객체도 받는다. 반환값은 C++와 같다. `frame.copy_to_host()`는 프레임의 dtype과 shape를 가진 새 numpy 배열을 반환하고, `with` 블록 밖에서도 호출 가능하다.
 
 `Frame`의 메모리는 범위가 끝나는 시점에 반납하고, 제공한 메모리가 아직 사용 중이면 늦춘다.
 
@@ -156,13 +156,13 @@ b.commit__()
 ```
 
 ```python doc:py_gpu_field_read
-frame = sub.take_blocking(1.0)  # None when nothing came
+frame = sub.take_blocking(timedelta(seconds=1))  # None when nothing came
 if frame is not None:
     with frame, torch.cuda.stream(torch.cuda.ExternalStream(frame.stream)):
         data = torch.from_dlpack(Image.View(frame).data__device)
 ```
 
-여기서 `Image`는 [python.md](python.md#패키지-설정)의 import(`from sensor_msgs_flux.image import Image`)다.
+여기서 `Image`와 `timedelta`는 [python.md](python.md#패키지-설정)의 import(`from sensor_msgs_flux.image import Image`, `from datetime import timedelta`)다.
 
 - 생성 모듈은 import 시 fingerprint를 등록하므로, `device="cuda"` 발행자도 C++처럼 슬롯이 호스트 메모리다.
 - `<필드>__device`와 `alloc_device__<필드>`는 `flux.wire.DeviceSpan`을 반환한다. `DeviceSpan`은 `__dlpack__`, `__cuda_array_interface__`, `nbytes`, `dtype`을 갖고, 받는 쪽 것은 읽기 전용이다. `<필드>__device`는 GPU 주소가 없으면 None이다.
@@ -200,7 +200,7 @@ if frame is not None:
 
 | 설정 | C++ | Python | 기본값 |
 | --- | --- | --- | --- |
-| 완료 신호 대기 상한 | `set_fence_timeout(ns)` | `fence_timeout=초` | 상한 없음 |
+| 완료 신호 대기 상한 | 옵션 `fence_timeout`, `set_fence_timeout(timeout)`(`std::chrono::nanoseconds`, 0은 상한 없음) | `fence_timeout=`, `set_fence_timeout(timeout)`(`datetime.timedelta`, `None`과 0은 상한 없음) | 상한 없음 |
 | 해제 방식 | `set_release_mode(gpu::ReleaseMode::Deferred)` | `release="deferred"` | `Wait` |
 
 - 상한이 없으면 GPU가 멈춘 경우 완료 신호를 기다리는 executor 스레드도 멈춘다. 상한을 넘긴 대기는 실패로 세고, commit은 `FenceFailed`를 반환하며, 슬롯은 작업 완료 시까지 점유를 유지한다.

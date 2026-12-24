@@ -13,7 +13,7 @@ namespace flux
 {
 
 Subscription::Subscription(
-  const NodeRef & node, const std::string & topic, const QoS & qos, Callback cb,
+  const NodeRef & node, const std::string & topic, const QoS & qos, Callback callback,
   const SubscriptionOptions & options, std::uint64_t fingerprint)
 : topic_(detail::resolve(node, topic)),
   logger_(node.logging()->get_logger_name()),
@@ -21,9 +21,10 @@ Subscription::Subscription(
   sub_(
     detail::signpost_name(topic_, fingerprint), fingerprint, qos, options.memory,
     options.stream.declared() ? options.stream : gpu::stream_for(options.device)),
-  cb_(std::move(cb)),
+  cb_(std::move(callback)),
   announced_(detail::announce(node, sub_.signpost_name(), topic_, false))
 {
+  sub_.set_fence_timeout(options.fence_timeout);
   detail::trace_endpoint(this, node, topic_, sub_.signpost_name(), fingerprint, false);
   // A volatile subscription counts from here, not from the first wake.
   sub_.attach();

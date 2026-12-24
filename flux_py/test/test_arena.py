@@ -2,6 +2,7 @@
 test runs a child under LD_PRELOAD=libflux_heaphook.so.
 """
 
+from datetime import timedelta
 import itertools
 import os
 import subprocess
@@ -301,7 +302,7 @@ def test_python_reads_what_cpp_put_in_the_arena(node, mod, driver):
         [driver, "pub", t], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
     ) as p:
         assert p.stdout.readline().strip() == "ready"
-        check(mod.View(sub.take_blocking(5.0)), "from c++")
+        check(mod.View(sub.take_blocking(timedelta(seconds=5))), "from c++")
         p.stdin.close()
 
 
@@ -346,7 +347,7 @@ def test_an_array_made_in_a_scope_goes_out_without_a_copy(node, mod):
         text=True,
     ) as p:
         assert p.stdout.readline().split() == ["True", "True", "True"]
-        v = mod.View(sub.take_blocking(5.0))
+        v = mod.View(sub.take_blocking(timedelta(seconds=5)))
         assert len(v.data) == RUN
         assert v.data[0] == 9 and v.data[-1] == 9
         p.stdin.close()

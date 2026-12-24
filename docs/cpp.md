@@ -55,7 +55,7 @@ auto flux::create_publisher(node, topic, const PublisherOptions & options = {},
 ```
 
 - rclcpp `create_publisher`처럼 `shared_ptr`를 반환한다. `flux::Publisher(node, topic, options, fingerprint)` 생성자도 같은 인자를 받는다. 생성자에서는 `options`를 생략할 수 없다.
-- `PublisherOptions`의 필드는 `alloc`, `slot_size`, `slot_count`, `max_slot_size`, `max_slot_count`, `growth`(`flux::Growth`, 기본 `PowerOfTwo`), `device`, `stream`, `memory`, `max_subscribers`(기본 16), `aux_size`, `alloc_on_subscriber`, `commit_after_callback`([콜백이 끝난 뒤 발행](#콜백이-끝난-뒤-발행))이다. 선언한 `stream`이 `device`보다 우선한다.
+- `PublisherOptions`의 필드는 `alloc`, `slot_size`, `slot_count`, `max_slot_size`, `max_slot_count`, `growth`(`flux::Growth`, 기본 `PowerOfTwo`), `device`, `stream`, `memory`, `max_subscribers`(기본 16), `aux_size`, `alloc_on_subscriber`, `image_slots`, `image_encoding`, `image_width`, `image_height`, `commit_after_callback`([콜백이 끝난 뒤 발행](#콜백이-끝난-뒤-발행)), `fence_timeout`이다. 선언한 `stream`이 `device`보다 우선한다. `fence_timeout`(`std::chrono::nanoseconds`, 기본 0은 상한 없음)은 생성한 뒤 `set_fence_timeout(timeout)`으로도 정한다([gpu.md](gpu.md#대기-상한과-해제-방식)).
 - 기본값은 `flux.h`의 `FLUX_DEFAULT_SLOT_SIZE`, `FLUX_DEFAULT_SLOT_COUNT`, `FLUX_DEFAULT_MAX_SUBSCRIBERS`이고, Python과 같다. `slot_size`와 `slot_count` 0의 뜻은 [concepts.md](concepts.md#발행자와-슬롯)에 있다. 타입이 없는 발행자의 크기는 `FLUX_UNTYPED_SLOT_SIZE`(8 MiB, `Alloc::Slot` 발행자와 GPU 메모리 채널은 4 MiB), 문자열 자리는 `FLUX_SLOT_STRING_BYTES`(4096 B)다.
 - `publish(data, dtype, shape)`는 배열을 슬롯에 한 번 복사한다. `publish(data, nbytes)`는 `u8[nbytes]`로 발행한다.
 - 같은 채널에 살아 있는 발행자가 있으면 생성자가 `flux::Error`(`Status::PublisherExists`)를 던진다.
@@ -121,12 +121,12 @@ ex.spin();
 ```
 
 ```cpp
-auto flux::create_subscription(node, topic, const QoS & qos, Callback cb,
+auto flux::create_subscription(node, topic, const QoS & qos, Callback callback,
                                const SubscriptionOptions & options = {},
                                fingerprint = flux::kNoSchema) -> std::shared_ptr<Subscription>;
 ```
 
-- `flux::Subscription(node, topic, qos, cb, options, fingerprint)` 생성자도 같은 인자를 받는다. 생성자에서는 `options`를 생략할 수 없다. `SubscriptionOptions`의 필드는 `device`, `stream`, `memory`이고, 선언한 `stream`이 `device`보다 우선한다.
+- `flux::Subscription(node, topic, qos, callback, options, fingerprint)` 생성자도 같은 인자를 받는다. 생성자에서는 `options`를 생략할 수 없다. `SubscriptionOptions`의 필드는 `device`, `stream`, `memory`, `fence_timeout`이고, 선언한 `stream`이 `device`보다 우선한다. `fence_timeout`은 `set_fence_timeout(timeout)`과 같다.
 - 콜백(`Callback`)은 `std::function<void(Frame &&)>`다. `const flux::Frame &`로 받으면 슬롯은 콜백이 반환할 때 반납된다. 프레임을 move해서 보유하면 그 `Frame`을 해제할 때 반납되고, 해제는 어느 스레드에서든 가능하다.
 - 한 구독이 동시에 보유 가능한 프레임은 QoS `max_borrow`개다. 그만큼 보유하는 동안 executor는 그 구독의 콜백을 호출하지 않고, 다음 프레임은 링에서 대기한다. depth보다 뒤처진 프레임은 `lost()`에 더해진다.
 - QoS에 거절되는 값이 있으면 생성자가 예외를 던진다([qos.md](qos.md)). 발행자가 이미 있고 그 발행자가 구독을 거절해도(구독 프로세스 자리 부족 `Status::SubscribersFull` 등) 생성자가 `flux::Error`를 던진다.
@@ -517,9 +517,9 @@ ex.add(right);
 ex.spin();
 ```
 
-- `Subscriber<Adapter>(node, topic, queue, qos = {})`의 `queue`는 synchronizer나 Cache의 큐 크기다.
+- `Subscriber<Adapter>(node, topic, queue_size, qos = {})`의 `queue_size`는 synchronizer나 Cache의 큐 크기다.
 - 큐에 들어가는 `StampedFrame`은 슬롯을 점유한 프레임과 header(stamp, `frame_id`)를 담고, `view()`로 어댑터의 `View`를 반환한다. 프레임 데이터는 복사하지 않고 header만 복사한다.
-- 큐에 든 프레임은 슬롯을 점유하므로 `Subscriber`는 `max_borrow`를 `queue + 1` 이상으로 올리고, 슬롯이 `queue`개 이하인 발행자를 거절한다. 생성자에서 연결되는 경우 `flux::Error`를 던지고, executor 아래에서는 로그를 한 번 남긴 뒤 발행자가 재시작할 때까지 그 입력을 제외한다.
+- 큐에 든 프레임은 슬롯을 점유하므로 `Subscriber`는 `max_borrow`를 `queue_size + 1` 이상으로 올리고, 슬롯이 `queue_size`개 이하인 발행자를 거절한다. 생성자에서 연결되는 경우 `flux::Error`를 던지고, executor 아래에서는 로그를 한 번 남긴 뒤 발행자가 재시작할 때까지 그 입력을 제외한다.
 - 어댑터에 `std_msgs/Header header`가 있어야 한다. header를 읽지 못하거나 stamp가 음수인 프레임은 넘기지 않고 `unreadable()`로 센다. `forwarded()`는 넘긴 수다.
 - 한 synchronizer의 입력은 한 스레드에서 실행되어야 하고, `flux::Executor`에서는 늘 충족된다. `PartitionedExecutor`에서는 입력을 같은 그룹에 넣고 `add_sync_group()`으로 알린다.
 

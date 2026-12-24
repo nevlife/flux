@@ -39,11 +39,13 @@ class Join;
 // process share one place. Under an executor, a subscription refused when it attaches is logged
 // once and left out until its publisher restarts; the other sources keep running.
 // Fields as rclcpp::SubscriptionOptions. A declared `stream` takes precedence over `device`.
+// `fence_timeout` is set_fence_timeout()'s.
 struct SubscriptionOptions
 {
   Device device = Device::Cpu;
   gpu::Stream stream;
   MemoryPolicy memory = {};
+  std::chrono::nanoseconds fence_timeout{0};
 };
 
 class Subscription : public detail::Source
@@ -53,7 +55,7 @@ public:
 
   // Throws on a QoS the channel would refuse, before anything is announced.
   Subscription(
-    const NodeRef & node, const std::string & topic, const QoS & qos, Callback cb,
+    const NodeRef & node, const std::string & topic, const QoS & qos, Callback callback,
     const SubscriptionOptions & options, std::uint64_t fingerprint = kNoSchema);
 
   auto take() -> Frame { return sub_.take(); }
@@ -103,7 +105,10 @@ public:
   [[nodiscard]] auto fence_failed() const noexcept -> std::uint64_t { return sub_.fence_failed(); }
   [[nodiscard]] auto fence_wait() const noexcept -> gpu::FenceWait { return sub_.fence_wait(); }
   // Bounds each release fence (zero: none); this and the release mode are kept across a re-attach.
-  void set_fence_timeout(std::chrono::nanoseconds t) noexcept { sub_.set_fence_timeout(t); }
+  void set_fence_timeout(std::chrono::nanoseconds timeout) noexcept
+  {
+    sub_.set_fence_timeout(timeout);
+  }
   void set_release_mode(gpu::ReleaseMode m) noexcept { sub_.set_release_mode(m); }
   // Refuses a publisher of fewer than n slots, as a message_filters input does. Before serving.
   void require_publisher_slots(std::uint32_t n) { sub_.require_slots(n); }
@@ -134,11 +139,12 @@ private:
 
 // As rclcpp::create_subscription, with flux's own arguments after rclcpp's.
 inline auto create_subscription(
-  const NodeRef & node, const std::string & topic, const QoS & qos, Subscription::Callback cb,
+  const NodeRef & node, const std::string & topic, const QoS & qos, Subscription::Callback callback,
   const SubscriptionOptions & options = SubscriptionOptions(),
   std::uint64_t fingerprint = kNoSchema) -> std::shared_ptr<Subscription>
 {
-  return std::make_shared<Subscription>(node, topic, qos, std::move(cb), options, fingerprint);
+  return std::make_shared<Subscription>(
+    node, topic, qos, std::move(callback), options, fingerprint);
 }
 
 }  // namespace flux

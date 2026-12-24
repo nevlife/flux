@@ -3,7 +3,7 @@
 from builtin_interfaces.msg import Time
 import message_filters
 
-from . import QoS, Subscription
+from . import QoS, Subscription, _qos
 
 
 class _Header:
@@ -32,20 +32,20 @@ class Subscriber(message_filters.SimpleFilter):
     slots than the queue is refused with flux.Error.
     """
 
-    def __init__(self, node, adapter, topic, queue_size, *, qos=None):
+    def __init__(self, node, adapter, topic, queue_size, qos=None):
         if not all(hasattr(adapter.View, f) for f in ("header__stamp", "header__frame_id")):
             raise TypeError("flux: a message_filters input needs a std_msgs/Header `header`")
         super().__init__()
         self._adapter = adapter
         self.forwarded = 0
         self.unreadable = 0
-        qos = qos if qos is not None else QoS()
+        qos = _qos(qos)
         if qos.max_borrow <= queue_size:
             qos = QoS(depth=qos.depth, replay=qos.replay, max_borrow=queue_size + 1)
         self.subscription = Subscription(
-            node, topic, callback=self._forward, fingerprint=adapter.FINGERPRINT__, qos=qos
+            node, topic, qos, self._forward, fingerprint=adapter.FINGERPRINT__
         )
-        self.subscription._require_slots(queue_size + 1)
+        self.subscription.require_publisher_slots(queue_size + 1)
 
     def getTopic(self):  # noqa: N802 message_filters' name
         return self.subscription.topic_name

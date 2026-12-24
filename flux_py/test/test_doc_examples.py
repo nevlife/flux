@@ -158,7 +158,7 @@ def test_take_without_an_executor(node, capsys):
     while (frame := sub.take()) is not None:
         print("frame of", frame.nbytes, "bytes")
         del frame
-    frame = sub.take_blocking(0.1)
+    frame = sub.take_blocking(timedelta(milliseconds=100))
     # [doc:/py_take_frames]
     assert frame is None
     assert capsys.readouterr().out.count("frame of 1 bytes") == 2
@@ -432,7 +432,7 @@ def test_gpu_fields(node, Image):  # noqa: N803
     b.commit__()
     # [doc:/py_gpu_field_publish]
     # [doc:py_gpu_field_read]
-    frame = sub.take_blocking(1.0)  # None when nothing came
+    frame = sub.take_blocking(timedelta(seconds=1))  # None when nothing came
     if frame is not None:
         with frame, torch.cuda.stream(torch.cuda.ExternalStream(frame.stream)):
             data = torch.from_dlpack(Image.View(frame).data__device)

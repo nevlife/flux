@@ -50,21 +50,24 @@ if(BUILD_TESTING)
   find_package(ament_cmake_pytest REQUIRED)
   add_library(flux_exit_delay MODULE test/exit_delay.cpp)
   add_library(flux_trace_log MODULE test/trace_log.cpp)
+  # flux's own deprecation warnings fail the tests: no flux code may call an old spelling.
+  set(FLUX_WARNINGS PYTHONWARNINGS=error:flux:DeprecationWarning)
   ament_add_pytest_test(test_trace test/test_trace.py TIMEOUT 120
-    ENV FLUX_TRACE_LOG_LIB=$<TARGET_FILE:flux_trace_log>)
+    ENV FLUX_TRACE_LOG_LIB=$<TARGET_FILE:flux_trace_log> ${FLUX_WARNINGS})
   foreach(t test_channel test_executor test_partitioned test_message_filters test_wire test_emit test_tensor test_gpu
-      test_arena test_join_mirror test_callback_hook test_mirror_hooks
+      test_arena test_join_mirror test_callback_hook test_mirror_hooks test_old_spellings
+      test_surface
       test_doc_examples)
     ament_add_pytest_test(${t} test/${t}.py TIMEOUT 120
       ENV FLUX_EXIT_DELAY=$<TARGET_FILE:flux_exit_delay>
-      FLUX_TEST_PARKER_FALLBACK=${flux_ffi_PARKER_FALLBACK})
+      FLUX_TEST_PARKER_FALLBACK=${flux_ffi_PARKER_FALLBACK} ${FLUX_WARNINGS})
   endforeach()
   # Again on the parker threads a kernel below 5.16 waits with, while flux_ffi has them reopened.
   if(flux_ffi_PARKER_FALLBACK)
     foreach(t test_executor test_partitioned)
       ament_add_pytest_test(${t}_parked test/${t}.py TIMEOUT 120
         ENV FLUX_EXIT_DELAY=$<TARGET_FILE:flux_exit_delay> FLUX_DISABLE_FUTEX_WAITV=1
-        FLUX_TEST_PARKER_FALLBACK=ON)
+        FLUX_TEST_PARKER_FALLBACK=ON ${FLUX_WARNINGS})
     endforeach()
   endif()
 endif()

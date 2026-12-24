@@ -12,6 +12,7 @@ import dataclasses
 import datetime
 import functools
 import threading
+import warnings
 import weakref
 
 from rclpy.callback_groups import CallbackGroup, ReentrantCallbackGroup
@@ -233,12 +234,92 @@ def callback_scope(func=None):
     return scoped
 
 
-def _timeout_ns(seconds):
-    if seconds is None:
-        return 0
-    if seconds <= 0:
-        raise InvalidArgument("flux: fence_timeout must be positive, or None for no bound")
-    return max(1, int(seconds * 1e9))
+def _deprecated(old, new, stacklevel):
+    warnings.warn(
+        f"flux: {old} is deprecated; {new}", DeprecationWarning, stacklevel=stacklevel + 1
+    )
+
+
+def _duration_ns(value, what, stacklevel):
+    """A datetime.timedelta in ns. shortcut: a number of seconds, the old spelling, is taken with a
+    DeprecationWarning; remove in the next release."""
+    if isinstance(value, datetime.timedelta):
+        return _ns(value)
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        _deprecated(f"a number of seconds for {what}", "pass a datetime.timedelta", stacklevel + 1)
+        return int(value * 1e9)
+    raise TypeError(f"flux: {what} takes a datetime.timedelta or None, not {type(value).__name__}")
+
+
+def _fence_ns(timeout, stacklevel):
+    # None, zero and negative are no bound, as C++'s set_fence_timeout() takes them.
+    return 0 if timeout is None else _duration_ns(timeout, "fence_timeout", stacklevel + 1)
+
+
+def _qos(qos):
+    """None is QoS(); an int is a depth, as C++'s implicit QoS(depth)."""
+    if qos is None:
+        return QoS()
+    return QoS(qos) if isinstance(qos, int) else qos
+
+
+def _renamed(**old_to_new):
+    """shortcut: keeps the old keyword names, with a DeprecationWarning; remove in the next
+    release."""
+
+    def wrap(func):
+        @functools.wraps(func)
+        def shim(*args, **kwargs):
+            for old, new in old_to_new.items():
+                if old in kwargs:
+                    if new in kwargs:
+                        raise TypeError(f"flux: {old}= and {new}= are the same argument")
+                    _deprecated(f"{func.__qualname__}({old}=)", f"pass {new}=", 2)
+                    kwargs[new] = kwargs.pop(old)
+            return func(*args, **kwargs)
+
+        return shim
+
+    return wrap
+
+
+def _old_mirror_arguments(init):
+    """shortcut: Publisher(mirror_to_ros=, mirror_qos=), with a DeprecationWarning; remove in the
+    next release."""
+
+    @functools.wraps(init)
+    def shim(self, *args, **kwargs):
+        old = {k: kwargs.pop(k) for k in ("mirror_to_ros", "mirror_qos") if k in kwargs}
+        init(self, *args, **kwargs)
+        if old:
+            _deprecated(
+                "Publisher(mirror_to_ros=, mirror_qos=)", "call publisher.mirror_to_ros(qos)", 2
+            )
+            if old.get("mirror_to_ros"):
+                self.mirror_to_ros(old.get("mirror_qos"))
+
+    return shim
+
+
+def _old_subscription_order(init):
+    """shortcut: Subscription(node, topic, callback, *, qos=), the order before `qos` came third,
+    with a DeprecationWarning; remove in the next release. A callable third argument is a callback,
+    as is None beside qos=: neither is a valid call in the new order."""
+
+    @functools.wraps(init)
+    def shim(self, node, topic, *args, **kwargs):
+        if args and (callable(args[0]) or (args[0] is None and "qos" in kwargs)):
+            if len(args) > 1 or "callback" in kwargs:
+                raise TypeError("flux: Subscription takes (node, topic, qos, callback, ...)")
+            _deprecated(
+                "Subscription(node, topic, callback, qos=)",
+                "pass (node, topic, qos, callback), as C++ and create_subscription()",
+                2,
+            )
+            kwargs["callback"], args = args[0], ()
+        init(self, node, topic, *args, **kwargs)
+
+    return shim
 
 
 def _start_mirror(publisher, node, qos):
@@ -290,6 +371,7 @@ class Publisher(_flux._Publisher):
     the device through __cuda_array_interface__ or __dlpack__.
     """
 
+    @_old_mirror_arguments
     def __init__(
         self,
         node,
@@ -302,8 +384,6 @@ class Publisher(_flux._Publisher):
         max_subscribers=DEFAULT_MAX_SUBSCRIBERS,
         device="cpu",
         fence_timeout=None,
-        mirror_to_ros=False,
-        mirror_qos=None,
         aux_size=0,
         alloc="arena",
         max_slot_size=0,
@@ -323,23 +403,21 @@ class Publisher(_flux._Publisher):
         gives them memory once a subscriber attaches, and publish fails until then. A slot_size of
         0 there grows past a frame that does not fit, up to max_slot_size: growth "power_of_two"
         to the frame's size in a power of two, "best_fit" in pages, "static" never. That frame is
-        refused; the frames after it go to the larger slots. fence_timeout, in seconds, bounds each
-        commit's wait for the stream; None waits as long as it takes. A commit that runs out is
-        FENCE_FAILED, and its slot comes back once the work is done. mirror_to_ros also publishes
-        every frame as its ROS 2 message on the same topic while a ROS 2 subscriber wants it, with
-        mirror_qos (default depth 1, best effort, volatile; an rclpy QoSProfile or a depth).
+        refused; the frames after it go to the larger slots. fence_timeout is set_fence_timeout()'s.
         aux_size gives each slot that many bytes of host memory beside its payload: a loan writes
-        them through
-        loan.aux and loan.aux_len, and flux.aux(frame) reads them. commit_after_callback holds
+        them through loan.aux and loan.aux_len, and flux.aux(frame) reads them. commit_after_callback holds
         a publish or commit made inside a callback of a flux subscription until that callback
         returns, then publishes them in the order made; a callback that raises publishes none of
         them. Meanwhile each keeps its slot, as a loan does. Elsewhere, such as in an rclpy
         callback or on another thread, it is published at once."""
-        bound = _timeout_ns(fence_timeout)
+        bound = _fence_ns(fence_timeout, 3)  # a warning names the decorated call's caller
         slot = _slot(alloc)
         self.topic_name = node.resolve_topic_name(topic)
         self.signpost_name = _flux.signpost_name(self.topic_name, fingerprint)
         self._fingerprint = fingerprint
+        # Weak, as a subscription's context: the publisher does not keep the node.
+        self._node = weakref.ref(node)
+        self._mirrored = False
         super().__init__(
             self.signpost_name,
             self.topic_name,
@@ -364,8 +442,24 @@ class Publisher(_flux._Publisher):
         self._set_fence_timeout(bound)
         if commit_after_callback:
             self._set_commit_after_callback(True)
-        if mirror_to_ros:
-            _start_mirror(self, node, mirror_qos)
+
+    def mirror_to_ros(self, qos=None):
+        """Also publishes each frame as its ROS 2 message on this topic, with `qos` (None: depth 1,
+        best effort, volatile; an rclpy QoSProfile or a depth), while a ROS 2 subscriber wants it.
+        A second call does nothing."""
+        if self._mirrored:
+            return
+        node = self._node()
+        if node is None:
+            raise UsageError("flux: mirror_to_ros() after the publisher's node is gone")
+        _start_mirror(self, node, qos)
+        self._mirrored = True
+
+    def set_fence_timeout(self, timeout):
+        """Bounds each commit's wait for the stream, a datetime.timedelta; None or zero waits as
+        long as it takes. A commit that runs out is FENCE_FAILED, and its slot comes back once the
+        work is done."""
+        self._set_fence_timeout(_fence_ns(timeout, 2))
 
     def publish(self, array):
         """A host array. A device array is refused: loan() a slot and write it on the device."""
@@ -382,31 +476,31 @@ class Subscription(_flux._Subscription):
     restarts; the others keep running.
     """
 
+    @_old_subscription_order
     def __init__(
         self,
         node,
         topic,
+        qos=None,
         callback=None,
         *,
         fingerprint=NO_SCHEMA,
-        qos=None,
         memory="default",
         device="cpu",
         fence_timeout=None,
         release="wait",
     ):
-        """device="cuda" hands out Frames whose device memory is reachable only
-        inside `with frame:` or the callback, and leaving either waits for the
-        subscription's stream before the slot goes back. fence_timeout, in seconds, bounds that
-        wait; None waits as long as it takes. A release that runs out keeps its slot until the
-        work is done, and counts in fence_failed. release="deferred" does not wait: the slot goes
-        back once the device is done, at the next take or executor pass, and counts against
-        max_borrow until then."""
+        """As flux::Subscription, with qos None for QoS() and an int for a depth; a callback of
+        None leaves frames to take(). device="cuda" hands out Frames whose device memory is
+        reachable only inside `with frame:` or the callback, and leaving either waits for the
+        subscription's stream before the slot goes back. fence_timeout is set_fence_timeout()'s.
+        release="deferred" does not wait: the slot goes back once the device is done, at the next
+        take or executor pass, and counts against max_borrow until then."""
         if callback is not None and not callable(callback):
             raise TypeError("flux: callback must be callable")
         if release not in ("wait", "deferred"):
             raise InvalidArgument('flux: release must be "wait" or "deferred"')
-        bound = _timeout_ns(fence_timeout)
+        bound = _fence_ns(fence_timeout, 3)  # a warning names the decorated call's caller
         self.topic_name = node.resolve_topic_name(topic)
         self.callback = callback
         self._logger = node.get_logger()
@@ -418,19 +512,31 @@ class Subscription(_flux._Subscription):
             self.topic_name,
             node.get_fully_qualified_name(),
             fingerprint,
-            qos if qos is not None else QoS(),
+            _qos(qos),
             _memory(memory),
             _cuda(device),
         )
         self._set_fence_timeout(bound)
         self._set_release_deferred(release == "deferred")
 
-    def take_blocking(self, timeout_sec=None):
-        """With no publisher yet it also waits for one; None or a negative timeout waits forever,
-        as rclpy's. None at the timeout, once the node's context is shut down, and at once while
-        max_borrow views are held."""
-        ns = -1 if timeout_sec is None or timeout_sec < 0 else int(timeout_sec * 1e9)
-        return super().take_blocking(ns, self._context_ok)
+    @_renamed(timeout_sec="timeout")
+    def take_blocking(self, timeout=None):
+        """With no publisher yet it also waits for one; `timeout`, a datetime.timedelta, None or
+        negative waits forever. None at the timeout, once the node's context is shut down, and at
+        once while max_borrow views are held."""
+        ns = -1 if timeout is None else _duration_ns(timeout, "take_blocking()", 3)
+        return super().take_blocking(max(ns, -1), self._context_ok)
+
+    def set_fence_timeout(self, timeout):
+        """Bounds each release's wait for the stream, a datetime.timedelta; None or zero waits as
+        long as it takes. A release that runs out keeps its slot until the work is done, and counts
+        in fence_failed. Kept across a re-attach."""
+        self._set_fence_timeout(_fence_ns(timeout, 2))
+
+    # shortcut: the old name, with a DeprecationWarning; remove in the next release.
+    def _require_slots(self, n):
+        _deprecated("Subscription._require_slots()", "call require_publisher_slots()", 2)
+        self.require_publisher_slots(n)
 
     def _context_ok(self):
         return _all_ok([self._context])
@@ -551,7 +657,7 @@ def create_publisher(node, topic, *, fingerprint=NO_SCHEMA, **options):
 def create_subscription(node, topic, qos, callback, *, fingerprint=NO_SCHEMA, **options):
     """As flux::create_subscription: a Subscription, with the options of its constructor. A qos
     of None is QoS(); a callback of None leaves frames to take()."""
-    return Subscription(node, topic, callback, fingerprint=fingerprint, qos=qos, **options)
+    return Subscription(node, topic, qos, callback, fingerprint=fingerprint, **options)
 
 
 class Executor:

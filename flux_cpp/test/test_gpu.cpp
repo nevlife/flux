@@ -843,8 +843,10 @@ TEST_F(Gpu, ABoundedFenceWaitsForWorkThatEndsInTime)
   }
   auto node = std::make_shared<rclcpp::Node>("flux_gpu_bound");
   const std::string topic = "/gpu" + std::to_string(getpid()) + "_bound";
-  flux::Publisher pub(*node, topic, cuda_slots());
-  pub.set_fence_timeout(std::chrono::seconds(5));
+  // One side's bound through its options, the other's through the setter.
+  flux::PublisherOptions o = cuda_slots();
+  o.fence_timeout = std::chrono::seconds(5);
+  flux::Publisher pub(*node, topic, o);
   flux::QoS q(4);
   q.transient_local(4);
   flux::Subscription sub(*node, topic, q, {}, cuda_subscription());

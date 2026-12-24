@@ -2,6 +2,7 @@
 large frames are read ahead of the time they are due."""
 
 import contextlib
+from datetime import timedelta
 import os
 import signal
 import statistics
@@ -108,7 +109,7 @@ class Arrivals:
 
     def _take(self):
         while True:
-            frame = self._sub.take_blocking(0.02)
+            frame = self._sub.take_blocking(timedelta(milliseconds=20))
             if frame is not None:
                 self.flux.append((time.monotonic(), int(frame.array[0])))
                 del frame

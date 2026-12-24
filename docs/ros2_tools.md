@@ -52,9 +52,8 @@ pub->mirror_to_ros();
 ```
 
 ```python
-pub = flux.create_publisher(
-    node, "image", fingerprint=Image.FINGERPRINT__, mirror_to_ros=True
-)
+pub = flux.create_publisher(node, "image", fingerprint=Image.FINGERPRINT__)
+pub.mirror_to_ros()
 ```
 
 mirror를 활성화하면 발행자가 같은 이름의 ROS 2 토픽도 발행한다. 일반 ROS 2 노드와 기본 도구가 그 토픽을 구독 가능하고, flux 구독자의 경로는 바뀌지 않는다.
@@ -65,7 +64,7 @@ mirror를 활성화하면 발행자가 같은 이름의 ROS 2 토픽도 발행�
 | 발행 경로 | `publish()`와 commit은 변환을 기다리지 않는다 |
 | ROS 2 구독자가 없는 경우 | flux 구독을 해제하고 100 ms마다 구독자 수만 확인한다. 구독자 번호(`max_subscribers`)를 차지하지 않는다 |
 | ROS 2 구독자가 있는 경우 | flux 구독자 하나로 연결되므로 구독자 번호 하나를 사용한다. 발행자의 `subscriber_count`에도 1로 들어간다 |
-| DDS QoS | 기본 depth 1, best-effort, volatile. C++ `mirror_to_ros(qos)`, Python `mirror_qos`로 바꾼다 |
+| DDS QoS | 기본 depth 1, best-effort, volatile. C++와 Python 모두 `mirror_to_ros(qos)`로 바꾼다 |
 | flux QoS | depth 1, `max_borrow` 1 |
 | 생성 비용 | 활성화할 때 설치된 `.msg`를 모두 읽는다 |
 | 거절하는 것 | 타입이 없는 발행자(`kNoSchema`, `NO_SCHEMA`), fingerprint가 설치된 `.msg`에 없는 발행자, 설치된 타입의 GPU 메모리 채널이 아닌 GPU 메모리 발행자. C++은 `flux::Error`, Python은 `flux.Error`(`INVALID_ARGUMENT`)다 |

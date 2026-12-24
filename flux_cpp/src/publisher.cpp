@@ -125,6 +125,7 @@ Publisher::Publisher(
   if (options.commit_after_callback) {
     ch_.set_commit_after_callback(true);
   }
+  ch_.set_fence_timeout(options.fence_timeout);
   detail::trace_endpoint(this, node, topic_, signpost_, fingerprint, true);
 }
 

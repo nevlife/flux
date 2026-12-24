@@ -646,6 +646,15 @@ public:
   {
     return held_ ? held_->v.stamp_ns() : std::nullopt;
   }
+  // 0 once released, as an empty flux::Frame's.
+  [[nodiscard]] auto ticket() const noexcept -> std::uint64_t
+  {
+    return held_ ? held_->v.ticket() : 0;
+  }
+  [[nodiscard]] auto publish_ns() const noexcept -> std::uint64_t
+  {
+    return held_ ? held_->v.publish_ns() : 0;
+  }
   [[nodiscard]] auto shape() const -> nb::tuple
   {
     nb::list l;
@@ -896,7 +905,7 @@ public:
   // src's bytes at byte `at` of the payload: a plain copy into host memory, or a copy on the
   // loan's stream into device memory, which the commit waits for. src is held until the commit or
   // abort, in case it is page-locked. False past the capacity, or when the copy was not queued.
-  auto copy_from(nb::handle src, std::size_t at) -> bool
+  auto copy_from(std::size_t at, nb::handle src) -> bool
   {
     idle();
     if (!w_) {
@@ -2180,6 +2189,8 @@ NB_MODULE(_flux, m)
     .def_prop_ro("valid", &Frame::valid)
     .def("__bool__", &Frame::valid)
     .def("stamp_ns", &Frame::stamp_ns)
+    .def("ticket", &Frame::ticket)
+    .def("publish_ns", &Frame::publish_ns)
     .def_prop_ro("shape", &Frame::shape)
     .def_prop_ro("dtype", &Frame::dtype)
     .def_prop_ro("nbytes", &Frame::nbytes)
@@ -2189,7 +2200,22 @@ NB_MODULE(_flux, m)
     .def_prop_ro("array", [](nb::handle self) { return nb::inst_ptr<Loan>(self)->array(self); })
     .def("commit", &Loan::commit, "nbytes"_a = nb::none())
     .def("resize", &Loan::resize, "nbytes"_a)
-    .def("copy_from", &Loan::copy_from, "src"_a, "at"_a = 0)
+    .def("copy_from", &Loan::copy_from, "at"_a, "src"_a)
+    // shortcut: the old order (src, at=0), kept with a DeprecationWarning; remove in the next
+    // release. Tried second, so a call by keyword, or with an index first, takes the one above.
+    .def(
+      "copy_from",
+      [](Loan & l, nb::handle src, std::size_t at) {
+        if (
+          PyErr_WarnEx(
+            PyExc_DeprecationWarning,
+            "flux: Loan.copy_from(src, at=0) is deprecated; call copy_from(at, src), as C++",
+            1) != 0) {
+          throw nb::python_error();
+        }
+        return l.copy_from(at, src);
+      },
+      "src"_a, "at"_a = 0, "Deprecated: copy_from(at, src).")
     .def("abort", &Loan::abort)
     .def_prop_ro("valid", &Loan::valid)
     .def("__bool__", &Loan::valid)
@@ -2270,7 +2296,28 @@ NB_MODULE(_flux, m)
           deferred ? flux::gpu::ReleaseMode::Deferred : flux::gpu::ReleaseMode::Wait);
       })
     .def_prop_ro("signpost_name", [](Subscription & s) { return s.core().signpost_name(); })
-    .def("_require_slots", [](Subscription & s, std::uint32_t n) { s.core().require_slots(n); });
+    .def_prop_ro(
+      "slot_size",
+      [](Subscription & s) {
+        const auto * ch = s.core().channel();
+        return ch != nullptr ? ch->slot_size() : 0;
+      })
+    .def_prop_ro(
+      "slot_count",
+      [](Subscription & s) {
+        const auto * ch = s.core().channel();
+        return ch != nullptr ? ch->slot_count() : 0;
+      })
+    .def_prop_ro(
+      "aux_size",
+      [](Subscription & s) {
+        const auto * ch = s.core().channel();
+        return ch != nullptr ? ch->aux_size() : 0;
+      })
+    .def_prop_ro("refusal", [](Subscription & s) { return s.core().refusal(); })
+    .def(
+      "require_publisher_slots",
+      [](Subscription & s, std::uint32_t n) { s.core().require_slots(n); }, "n"_a);
 
   nb::class_<RosMirror>(m, "_RosMirror")
     .def(

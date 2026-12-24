@@ -22,7 +22,7 @@
 * `record_flux`와 `play_flux`가 `ros2 bag record`, `ros2 bag play`의 옵션을 모두 받는다. 인자의 정의, 검사, 변환은 설치된 `ros2bag`의 것이다. bag 나누기(`-b`, `-d`), rosbag2 압축(`--compression-mode`, `--storage-preset-profile zstd_fast`), snapshot, 반복(`-l`), remap, `--start-offset`, `--playback-duration` 등이 flux 채널에도 적용된다. 옵션마다 flux 채널에 적용되는 방식은 [ros2_tools.md](../ros2_tools.md#flux_bag)에 있다
 * `ros2 bag convert_to_flux BAG -o OUT --topics ...`가 DDS로 녹화한 bag의 PointCloud2, Image, CompressedImage 토픽을 flux 채널로 바꾼다. `play_flux`로 재생하면 flux 구독자가 받는다([ros2_tools.md](../ros2_tools.md#ros-토픽을-flux-채널로-변환))
 * `flux_bag`이 `record_flux`의 `FluxFrame` 만들기를 라이브러리 `flux_bag::flux_bag_frames`(`flux_bag::FrameEncoder`)로 내보낸다. 다른 녹화기도 같은 형식의 bag을 쓴다
-* 발행자가 같은 이름의 ROS 2 토픽도 발행 가능하다(C++ `mirror_to_ros()`, Python `mirror_to_ros=True`). ROS 2 구독자가 있는 동안만 변환한다. `flux_bridge`는 다른 ROS 2 발행자가 있는 토픽을 중계하지 않고, `echo_flux`·`hz_flux`는 mirror만 있어도 동작한다
+* 발행자가 같은 이름의 ROS 2 토픽도 발행 가능하다(C++와 Python의 `mirror_to_ros()`). ROS 2 구독자가 있는 동안만 변환한다. `flux_bridge`는 다른 ROS 2 발행자가 있는 토픽을 중계하지 않고, `echo_flux`·`hz_flux`는 mirror만 있어도 동작한다
 * 발행자가 지금 구독하는 프로세스 수를 센다(C++ `subscriber_count()`, Python `subscriber_count`, C `flux_channel_subscriber_count`). 죽은 구독 프로세스는 세지 않는다
 * `ros2/flux_wrapper`: flux가 있든 없든 빌드되는 발행·구독 API. 빌드 시와 실행 시 `ENABLE_FLUX=1`이면 flux로, 아니면 ROS 2로 보낸다. flux 어댑터가 있는 모든 메시지 타입(직접 만든 메시지 포함)을 다룬다. `sensor_msgs/Image`와 `PointCloud2`는 필드마다 setter와 접근자가 있고, 다른 타입은 `Loan::set_from(msg)`로 쓰고 `View::without_data()`로 읽는다. 최상위 `uint8[]`·`byte[]` `data`는 두 경로 모두 그 자리에서 쓰고 읽는다
 * 슬롯마다 프레임과 함께 commit되는 호스트 메모리(aux)를 사용 가능하다. GPU 메모리 채널에서도 aux는 호스트 메모리라서 GPU 프레임과 stamp 같은 헤더를 한 채널로 보낸다
@@ -105,6 +105,7 @@
 * 동시성 프로토콜을 모델로 검사하는 하니스를 저장소 밖으로 이동했다
 * 기본값을 core 한 곳에서 정의하고 C++와 Python이 그 값을 사용한다. 값은 바뀌지 않았다
 * 슬롯 크기와 개수의 기본값과 정하는 규칙을 core 한 곳에 모았다. C ABI, C++, Python, `flux_wrapper`는 0을 그대로 넘긴다
+* C++ 인자 이름을 Python과 맞췄다: `create_subscription`과 `Subscription`의 `callback`, `message_filters::Subscriber`의 `queue_size`, `faulted(published)`, `gpu_fingerprint(fingerprint)`, `set_fence_timeout(timeout)`. 호출 코드는 바뀌지 않는다
 
 ### 작업 흐름
 
@@ -116,6 +117,7 @@
 * 지원 환경을 테스트한 범위(ROS 2 Jazzy와 Lyrical, JetPack 7.2)로 좁혀 적었다
 * `scripts/build_docs.sh`가 rustdoc, Doxygen, pdoc 레퍼런스를 만든다
 * 문서의 코드 예제를 테스트(`test_doc_examples`, `flux_wrapper`의 테스트)로 실행한다. pre-commit은 문서의 예제가 테스트의 예제와 같은지 확인한다(`scripts/check_doc_examples.py`)
+* `flux_py`의 `test_surface`가 설치된 C++ 헤더와 Python 모듈의 공개 API(이름, 인자 순서, 기본값, enum 값, 구조체 필드)를 비교한다. 허용한 차이는 이유와 함께 테스트 안의 목록에 두고, 목록에 없는 차이와 더는 없는 차이 모두 실패다. flux의 Python 테스트는 flux의 `DeprecationWarning`을 오류로 다룬다
 * CMake로 컴파일하는 flux 패키지는 `CMAKE_BUILD_TYPE`이 없으면 `RelWithDebInfo`로 빌드한다. cargo로 빌드하는 패키지는 전부터 release 빌드다. 그래서 옵션 없는 `colcon build`도 최적화된다
 
 ### 새 API
@@ -129,10 +131,11 @@
 * `flux::PartitionedExecutor::remove_node`, `flux::PartitionedExecutor::on_thread_start(ThreadStart)`
 * `flux::RosAdapter`, `flux_wrapper::View::without_data`, Python `flux_wrapper.View.without_data`, `flux_wrapper.Loan.set_from`. `Loan<Image>::set_from`, `Loan<PointCloud2>::set_from`이 공개되었다
 * `flux::ComponentManager`, `flux::run_component_container`
-* `flux::Publisher::mirror_to_ros`, Python `Publisher(mirror_to_ros=...)`
+* `flux::Publisher::mirror_to_ros`, Python `Publisher.mirror_to_ros`
 * aux: C++ `PublisherOptions::aux_size`와 `Publisher::aux_size()`, `Loan::aux`, `Loan::set_aux_len`, `Frame::aux`. Python `Publisher(aux_size=...)`, `Loan.aux`, `Loan.aux_len`, `flux.aux`. C `flux_loan_aux`, `flux_loan_set_aux_len`, `flux_view_aux`, `flux_channel_aux_size`, `FLUX_MAX_AUX_SIZE`
 * `flux_wrapper`: `Device`, `PublisherOptions::device`, `SubscriptionOptions::device`, `Buffer`, `Loan<Image>`와 `Loan<PointCloud2>`의 `alloc_buffer`, `View<Image>`와 `View<PointCloud2>`의 `on_device`·`device_ptr`·`size`·`stream`, `Publisher::uses_device`, `Subscription::uses_device`, `Subscription::rejected`. Python `Publisher(device=...)`, `Publisher.uses_device`, `Subscription(device=...)`, `Subscription.uses_device`, `Subscription.rejected`, `Loan.alloc_buffer`, `View.on_device`, `View.device_data`, `View.stream`
 * `flux::Subscription::require_publisher_slots`
+* C++와 같은 Python API: `Frame.ticket()`, `Frame.publish_ns()`, `Subscription`의 `slot_size`, `slot_count`, `aux_size`, `refusal`, `require_publisher_slots()`, `Publisher.set_fence_timeout()`, `Subscription.set_fence_timeout()`. `qos` 자리에 depth 정수를 받는다(C++ `QoS(depth)`와 같다). `flux.message_filters.Subscriber`는 `qos`를 순서로도 받는다. C++ `PublisherOptions::fence_timeout`, `SubscriptionOptions::fence_timeout`
 * 기본 슬롯 크기: C `FLUX_UNTYPED_SLOT_SIZE`, `FLUX_SLOT_STRING_BYTES`. Python `flux.UNTYPED_SLOT_SIZE`, `flux.SLOT_STRING_BYTES`. `flux_wrapper`: `PublisherOptions`의 `slot_size`, `max_slot_size`, `max_slot_count`, Python `Publisher(slot_size=...)`
 * GPU 메모리 채널: C++ `flux::gpu_fingerprint`, `Schemas::contains_gpu`, `Schemas::at_gpu`, `Schemas::Type::with_data`. Python `flux.gpu_fingerprint`. C `flux_gpu_fingerprint`, `flux_schemas_find_gpu`, `flux_schema_with_data`
 * `flux_wrapper`: `SubscriptionOptions::max_borrow`, `Subscription::HeldCallback`, `View::after`
@@ -197,7 +200,7 @@
    export FLUX_ARENA_BYTES=0
    ```
 
-7. C++에서 생성된 어댑터 헤더를 포함한 프로세스가 그 타입의 fingerprint로 `Device::Cuda`(또는 `gpu::Stream`)를 선언해 발행자를 만들면, 외장 GPU에서도 슬롯이 호스트 메모리다. 전에는 GPU 메모리 채널이었고, `Builder`는 사용 불가능했지만 원시 loan의 `device_ptr()`은 GPU 주소였다. 이제 그 loan의 `device_ptr()`은 0이다. 원시 GPU loan에는 `kNoSchema`나 생성 타입이 아닌 fingerprint를 쓴다. Python도 생성 모듈을 import한 프로세스에서 같다. 그 타입의 `device="cuda"` 발행자는 `device_backed`가 false이고 `mirror_to_ros=True`를 받는다. 전에는 `flux.Error`였다.
+7. C++에서 생성된 어댑터 헤더를 포함한 프로세스가 그 타입의 fingerprint로 `Device::Cuda`(또는 `gpu::Stream`)를 선언해 발행자를 만들면, 외장 GPU에서도 슬롯이 호스트 메모리다. 전에는 GPU 메모리 채널이었고, `Builder`는 사용 불가능했지만 원시 loan의 `device_ptr()`은 GPU 주소였다. 이제 그 loan의 `device_ptr()`은 0이다. 원시 GPU loan에는 `kNoSchema`나 생성 타입이 아닌 fingerprint를 쓴다. Python도 생성 모듈을 import한 프로세스에서 같다. 그 타입의 `device="cuda"` 발행자는 `device_backed`가 false이고 `mirror_to_ros()`를 받는다. 전에는 `flux.Error`였다.
 
 8. 발행자의 `slot_size` 기본값이 0이 되었다(`FLUX_DEFAULT_SLOT_SIZE`, `flux.DEFAULT_SLOT_SIZE`). 생성된 어댑터 타입의 발행자는 그 타입의 크기(고정 필드, 문자열 자리 4096 B, arena trailer를 4 KiB 단위로 올림)를 받는다. 예를 들어 `sensor_msgs/Image`는 8 KiB다. 타입이 없는 발행자는 전처럼 8 MiB(`FLUX_UNTYPED_SLOT_SIZE`)다. arena를 비활성화하고 생성된 어댑터 타입을 기본 슬롯 크기로 발행하던 코드는 배열이 들어가지 않으므로 `slot_size`를 지정한다.
 
@@ -249,7 +252,7 @@
       flux::create_subscription(*node, "image", flux::QoS(4), {}, {}, Image::kFingerprint);
     ```
 
-15. Python `flux.Publisher`는 `topic` 뒤의 인자를, `flux.Subscription`은 `callback` 뒤의 인자를 이름으로만 받는다. 순서대로 넘기던 코드는 `TypeError`가 난다.
+15. Python `flux.Publisher`는 `topic` 뒤의 인자를, `flux.Subscription`은 `(node, topic, qos, callback)` 뒤의 인자를 이름으로만 받는다. 순서대로 넘기던 코드는 `TypeError`가 난다.
 
     ```python
     # 전
@@ -281,8 +284,8 @@
 
 17. Python API를 다른 언어와 맞췄다.
     * flux가 던지는 예외의 부모가 `flux.Error`(`Exception`)다. 전에는 `RuntimeError`였다. 잘못된 인자는 `flux.InvalidArgument`(`ValueError`이기도 하다), 상태가 허락하지 않는 호출은 `flux.UsageError`(`RuntimeError`이기도 하다), 스키마가 맞지 않는 읽기와 쓰기는 `flux.WireError`(`ValueError`이기도 하다)다. `except RuntimeError`로 `flux.Error`를 받던 코드는 `except flux.Error`로 고친다.
-    * `Executor.stop()`과 `PartitionedExecutor.stop()`, `flux_wrapper.Executor.stop()`은 `cancel()`이 되었다. `take_blocking(timeout_ns=)`은 `take_blocking(timeout_sec=)`(초, `None`이면 무한)이 되었다.
-    * `flux.QoS`의 `replay`, `max_borrow`와 `flux.message_filters.Subscriber`의 `qos`는 이름으로만 받는다. `flux.MemoryPolicy`는 없어지고 `memory="default"|"precommit"|"lock"`이 되었다.
+    * `Executor.stop()`과 `PartitionedExecutor.stop()`, `flux_wrapper.Executor.stop()`은 `cancel()`이 되었다. `take_blocking(timeout_ns=)`은 `take_blocking(timeout=)`(`datetime.timedelta`, `None`이면 무한)이 되었다.
+    * `flux.QoS`의 `replay`, `max_borrow`는 이름으로만 받는다. `flux.MemoryPolicy`는 없어지고 `memory="default"|"precommit"|"lock"`이 되었다.
     * 생성된 `View`의 정수, 실수 필드는 numpy 스칼라 대신 Python `int`, `float`다. rclpy 메시지와 같다.
     * 생성된 `Builder`가 내준 배열은 `commit__()` 뒤 읽기 전용이다.
 
@@ -291,7 +294,7 @@
     frame = sub.take_blocking(100_000_000)
     ex.stop()
     # 후
-    frame = sub.take_blocking(0.1)
+    frame = sub.take_blocking(timedelta(milliseconds=100))
     ex.cancel()
     ```
 
@@ -333,3 +336,25 @@
     ```
 
 23. Linux 5.16 이상(`futex_waitv`)을 요구한다. 그보다 오래된 커널에서는 구독마다 대기 스레드를 두는 방식으로 동작했지만, 이제 executor 생성이 `Unsupported`(C `FLUX_UNSUPPORTED`, C++ `flux::Error`, Python `flux.Error`)로 실패하고 메시지가 "Linux 5.16 or later"를 적는다. 환경 변수 `FLUX_DISABLE_FUTEX_WAITV`도 읽지 않는다. 커널 5.15 이하인 JetPack 5와 6의 Jetson Orin은 지원하지 않는다. 커널을 5.16 이상으로 올린다(Jetson은 JetPack 7.2).
+
+24. Python API의 순서와 단위를 C++와 맞췄다. 아래의 옛 표기는 다음 릴리스까지 `DeprecationWarning`과 함께 받고, 경고는 새 표기를 적는다.
+    * `flux.Subscription(node, topic, callback, qos=...)`는 `flux.Subscription(node, topic, qos, callback)`이 되었다. `flux.create_subscription`과 같은 순서다. 세 번째 인자가 호출 가능한 값이거나, `None`을 `qos=`와 함께 넘긴 호출을 옛 순서로 읽는다.
+    * `take_blocking(timeout_sec=초)`은 `take_blocking(timeout=)`이 되었다. `fence_timeout`과 함께 `datetime.timedelta`를 받고, 초를 나타내는 숫자는 옛 표기로 받는다.
+    * `fence_timeout`의 0은 C++처럼 상한 없음이다. 전에는 0 이하가 `flux.InvalidArgument`였다.
+    * `flux.Publisher(mirror_to_ros=True, mirror_qos=q)`는 `pub.mirror_to_ros(q)`가 되었다.
+    * `Loan.copy_from(src, at=0)`은 C++와 C ABI의 순서인 `copy_from(at, src)`가 되었다. 첫 인자가 buffer인 호출을 옛 순서로 읽는다.
+    * `Subscription._require_slots(n)`은 `require_publisher_slots(n)`이 되었다.
+
+    ```python
+    # 전
+    sub = flux.Subscription(node, "image", on_image, qos=flux.QoS(4))
+    frame = sub.take_blocking(timeout_sec=0.1)
+    pub = flux.Publisher(node, "image", fingerprint=Image.FINGERPRINT__, mirror_to_ros=True)
+    loan.copy_from(pixels)
+    # 후
+    sub = flux.Subscription(node, "image", flux.QoS(4), on_image)
+    frame = sub.take_blocking(timedelta(milliseconds=100))
+    pub = flux.Publisher(node, "image", fingerprint=Image.FINGERPRINT__)
+    pub.mirror_to_ros()
+    loan.copy_from(0, pixels)
+    ```
