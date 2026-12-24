@@ -93,6 +93,7 @@ int main(void)
   CHECK(flux_executor_wait_for_work(ex, 0) == FLUX_OK);
   flux_executor_free(ex);
 
+  flux_trace_callback_input(id, 7);
   flux_trace_endpoint_init(
     &endpoint, "/ns/node", "/key", name, 0xF00D, FLUX_TRACE_ROLE_SUBSCRIPTION, FLUX_TRACE_LANG_CPP);
   flux_trace_py_gil(0);

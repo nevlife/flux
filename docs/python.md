@@ -318,17 +318,20 @@ ex.spin()
 ## Join
 
 ```python
-flux.Join(each, callback, *, latest=(), key=None, tolerance_sec=0, timeout_sec=None)
+from datetime import timedelta
+
+flux.Join(each, callback, options=None)
+flux.JoinOptions(latest=[], key=None, tolerance=timedelta(0), timeout=None)
 flux.stamp_of(adapter)
 
 # 영상마다 한 번, 그때의 가장 새 자세와 함께
-flux.Join(image, on_image_and_pose, latest=pose)
+flux.Join([image], on_image_and_pose, flux.JoinOptions(latest=[pose]))
 ```
 
-`flux.Join`은 콜백 없이 만든 구독 여러 개에 콜백 하나를 붙인다. `each`의 프레임이 언제 실행할지를 정하고, `latest`는 그때의 최신 값을 더한다. 둘 다 구독 하나나 구독의 목록을 받는다. 콜백은 프레임을 `each`의 순서로, 이어서 `latest`의 순서로 받는다.
+`flux.Join`은 콜백 없이 만든 구독 여러 개에 콜백 하나를 붙인다. `each`의 프레임이 언제 실행할지를 정하고, `JoinOptions`의 `latest`는 그때의 최신 값을 더한다. 둘 다 구독의 목록을 받는다. 콜백은 프레임의 목록 하나를 받는다. 목록에는 `each`의 순서로, 이어서 `latest`의 순서로 프레임이 들어 있다. 인자와 필드의 이름, 순서, 기본값은 C++의 `flux::Join`, `flux::JoinOptions`와 같다.
 
 - 실행 조건, `key`가 없으면 stamp를 비교하지 않는 것, 슬롯 점유, 빠른 `each` 입력의 프레임이 `lost`에 쌓이는 것, 콜백이 예외를 내면 그 프레임들을 사용한 것으로 보는 것은 C++와 같다([cpp.md](cpp.md#join)).
-- `tolerance_sec`이 음수이거나, `key` 없이 `tolerance_sec`이나 `timeout_sec`을 넘기거나, `key`를 `latest`와 함께 넘기면 `flux.InvalidArgument`다. `key`가 반환한 값이 범위 밖이거나 `stamp_of`의 어댑터에 header가 없으면 `TypeError`다.
+- `tolerance`가 음수이거나, `key` 없이 `tolerance`나 `timeout`을 넘기거나, `key`를 `latest`와 함께 넘기면 `flux.InvalidArgument`다. `key`가 반환한 값이 범위 밖이거나 `stamp_of`의 어댑터에 header가 없으면 `TypeError`다.
 - `latest` 입력에는 새 프레임이 올 때까지 같은 `Frame` 객체를 넘긴다.
 - 입력은 `each`와 `latest`를 합쳐 2개부터 16개까지다. 입력 수가 이 범위를 벗어나거나, `each`가 비어 있거나, 같은 구독이 두 번 있거나(`each`와 `latest`에 하나씩 있는 경우 포함), 콜백이 있는 구독이면 `flux.InvalidArgument`, `flux.Subscription`이 아닌 입력이나 호출할 수 없는 `callback`은 `TypeError`다.
 - `Executor.add(join, priority=0)`나 `PartitionedExecutor.add(join, group, priority=0)`로 넣고, 입력 구독을 따로 넣지 않는다.
@@ -337,35 +340,34 @@ flux.Join(image, on_image_and_pose, latest=pose)
 
 ### 번호로 짝짓기
 
-`key`를 지정해 두 영상을 stamp로 묶고, 한쪽이 오지 않으면 50 ms 뒤에 온 것만으로 실행하는 예다. 콜백은 빠진 입력의 자리에 `None`을 받는다.
+`JoinOptions`의 `key`를 지정해 두 영상을 stamp로 묶고, 한쪽이 오지 않으면 50 ms 뒤에 온 것만으로 실행하는 예다. 콜백이 받는 목록에는 빠진 입력의 자리에 `None`이 들어 있다.
 
 ```python doc:py_join_by_key
-def on_images(left, right):
-    for name, frame in (("left", left), ("right", right)):
+def on_images(frames):
+    for name, frame in zip(("left", "right"), frames, strict=True):
         print(name, "missing" if frame is None else Image.View(frame).width)
 
 left = flux.Subscription(node, "left/image", fingerprint=Image.FINGERPRINT__)
 right = flux.Subscription(node, "right/image", fingerprint=Image.FINGERPRINT__)
-join = flux.Join(
-    [left, right],
-    on_images,
+options = flux.JoinOptions(
     key=flux.stamp_of(Image),
-    tolerance_sec=0.01,
-    timeout_sec=0.05,
+    tolerance=timedelta(milliseconds=10),
+    timeout=timedelta(milliseconds=50),
 )
+join = flux.Join([left, right], on_images, options)
 
 ex = flux.Executor()
 ex.add(join)
 ex.spin()
 ```
 
-| 인자 | 기본값 | 뜻 |
+| 필드 | 기본값 | 뜻 |
 | --- | --- | --- |
 | `key` | `None` | 프레임의 번호를 0 이상의 `int`로 반환하는 함수. `None`을 반환하면 그 프레임을 버린다 |
-| `tolerance_sec` | 0 | 한 세트로 묶는 번호의 차이(초). 0이면 번호가 같은 프레임끼리만 묶는다 |
-| `timeout_sec` | `None` | 한 세트를 기다리는 시간(초). `None`이나 음수이면 제한이 없다 |
+| `tolerance` | `timedelta(0)` | 한 세트로 묶는 번호의 차이. 나노초로 바꾼 값을 번호와 비교한다. 0이면 번호가 같은 프레임끼리만 묶는다 |
+| `timeout` | `None` | 한 세트를 기다리는 시간. `None`이거나 음수이면 제한이 없다 |
 
-`flux.stamp_of(adapter)`는 header의 stamp를 나노초로 반환하는 `key`다. `tolerance_sec`은 입력 사이의 stamp 차이보다 크고 발행 주기의 절반보다 작게 둔다. 기다리지 않는 경우, 늦은 프레임, 발행자가 재시작했을 때의 동작은 C++와 같다([cpp.md](cpp.md#번호로-짝짓기)).
+`timedelta`의 단위는 마이크로초이므로 `tolerance`는 1000 ns의 배수다. `flux.stamp_of(adapter)`는 header의 stamp를 나노초로 반환하는 `key`다. `tolerance`는 입력 사이의 stamp 차이보다 크고 발행 주기의 절반보다 작게 둔다. 기다리지 않는 경우, 늦은 프레임, 발행자가 재시작했을 때의 동작은 C++와 같다([cpp.md](cpp.md#번호로-짝짓기)).
 
 순번으로 묶으려면 순번을 반환하는 함수를 `key`에 지정한다. 발행자가 aux에 8 bytes 순번을 쓴 경우의 예다.
 
@@ -375,7 +377,24 @@ def count_of(frame):
         return None
     return int(frame.aux.view(np.uint64)[0])
 
-join = flux.Join([left, right], on_frames, key=count_of, timeout_sec=0.05)
+options = flux.JoinOptions(key=count_of, timeout=timedelta(milliseconds=50))
+join = flux.Join([left, right], on_frames, options)
+```
+
+입력을 받았지만 결과를 만들지 못한 노드는 입력의 stamp만 채운 메시지를 발행한다. 그러면 `Join`이 `timeout`까지 기다리지 않는다. 주의할 점은 C++와 같다([cpp.md](cpp.md#결과가-없는-프레임-알리기)).
+
+```python doc:py_publish_no_result
+image = Image.View(frame)
+b = Image.build__(publisher)
+b.set__header__stamp(*image.header__stamp)
+b.commit__()
+```
+
+```python doc:py_join_no_result
+def state(frame):
+    if frame is None:
+        return "missing"
+    return "result" if len(Image.View(frame).data) else "no result"
 ```
 
 ## 오류

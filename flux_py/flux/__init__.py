@@ -8,6 +8,8 @@ max_borrow).
 
 import atexit
 import contextlib
+import dataclasses
+import datetime
 import functools
 import threading
 import weakref
@@ -62,6 +64,7 @@ __all__ = [
     "Frame",
     "InvalidArgument",
     "Join",
+    "JoinOptions",
     "Loan",
     "PartitionedExecutor",
     "Platform",
@@ -453,32 +456,51 @@ def stamp_of(adapter):
     return key
 
 
+@dataclasses.dataclass
+class JoinOptions:
+    """The fields and defaults of flux::JoinOptions.
+
+    A `latest` input gives each run its newest frame, which may come in several runs, and starts
+    none; the first run waits for it. With a `key` a Join pairs frames by number: key(frame) is an
+    int, a stamp in ns (stamp_of) or a count, growing on every input; None drops the frame. A set is
+    the frames up to `tolerance` past its smallest key. It runs once each input has sent its frame
+    or a later one or has no publisher, at the latest `timeout` (None: no limit) after its first
+    publish. A missing frame is None; a late one is dropped. Not both.
+    """
+
+    latest: list = dataclasses.field(default_factory=list)
+    key: object = None
+    tolerance: datetime.timedelta = datetime.timedelta(0)
+    timeout: datetime.timedelta | None = None
+
+
 class Join:
-    """One callback over several subscriptions made without a callback.
+    """One callback over several subscriptions made without a callback, as flux::Join.
 
-    callback(*frames) gets one frame of each: first those of `each`, then those of `latest`, in
-    their order. Both take one subscription or several. The frames of `each` decide when it runs,
-    once per set: of every one the oldest it has not run with. Of a `latest` input it gets the
-    newest, which may come in several runs and starts none; the first run waits for it.
-
-    Frames are paired in the order they came, so once an input misses one, every later set is off.
-    With `key` they are paired by number: key(frame) is an int, a stamp in ns (stamp_of) or a
-    count, growing on every input; None drops the frame. A set is the frames up to tolerance_sec
-    past its smallest key. It runs once each input has sent its frame or a later one or has no
-    publisher, at the latest timeout_sec (None or negative: no limit) after its first publish. The
-    callback gets None for a missing frame; a late one is dropped. Not with `latest`.
+    callback(frames) gets a list with one frame of each: first those of `each`, then those of
+    options.latest, in their order. The frames of `each` decide when it runs, once per set: of
+    every one the oldest it has not run with. Without a key, sets pair in the order frames came:
+    one missed frame puts every later set off.
 
     An executor serves all inputs on one thread: give the Join to Executor.add() or
     PartitionedExecutor.add(), and its subscriptions to nothing else.
     """
 
-    def __init__(self, each, callback, *, latest=(), key=None, tolerance_sec=0, timeout_sec=None):
-        each = _as_tuple(each)
-        subs = each + _as_tuple(latest)
-        if not each:
-            raise InvalidArgument("flux: a join needs an input that is not latest")
-        if not 2 <= len(subs) <= _flux.MAX_JOIN_INPUTS:
-            raise InvalidArgument(f"flux: a join has 2 to {_flux.MAX_JOIN_INPUTS} inputs")
+    def __init__(self, each, callback, options=None):
+        options = JoinOptions() if options is None else options
+        subs = (*each, *options.latest)
+        self._consumed = len(subs) - len(options.latest)
+        self._key = options.key
+        self._tolerance_ns = _ns(options.tolerance)
+        self._timeout_ns = -1 if options.timeout is None else _ns(options.timeout)
+        # In the order flux::Join checks.
+        _flux._check_join(
+            self._consumed,
+            len(options.latest),
+            self._key is not None,
+            self._tolerance_ns,
+            self._timeout_ns,
+        )
         if len({id(s) for s in subs}) != len(subs):
             raise InvalidArgument("flux: a join's input is given twice")
         for sub in subs:
@@ -490,22 +512,14 @@ class Join:
                 )
         if not callable(callback):
             raise TypeError("flux: callback must be callable")
-        if tolerance_sec < 0:
-            raise InvalidArgument("flux: a join's tolerance_sec is zero or more")
-        timed = timeout_sec is not None and timeout_sec >= 0
-        if key is None:
-            if timed or tolerance_sec > 0:
-                raise InvalidArgument("flux: a join's tolerance_sec and timeout_sec need a key")
-        elif not callable(key):
+        if self._key is not None and not callable(self._key):
             raise TypeError("flux: key must be callable")
-        elif len(each) != len(subs):
-            raise InvalidArgument("flux: a join by key has no latest input")
         self.subscriptions = subs
-        self._consumed = len(each)
         self.callback = callback
-        self._key = key
-        self._tolerance_ns = round(tolerance_sec * 1e9)
-        self._timeout_ns = round(timeout_sec * 1e9) if timed else -1
+
+
+def _ns(duration):
+    return duration // datetime.timedelta(microseconds=1) * 1000
 
 
 def create_publisher(node, topic, *, fingerprint=NO_SCHEMA, **options):
@@ -871,10 +885,6 @@ def _add_context(contexts, context):
 
 def _all_ok(contexts):
     return all((c := ref()) is not None and c.ok() for ref in contexts)
-
-
-def _as_tuple(subs):
-    return (subs,) if isinstance(subs, Subscription) else tuple(subs)
 
 
 def _subscription_of(source):

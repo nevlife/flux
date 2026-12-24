@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 import weakref
+from datetime import timedelta
 
 import numpy as np
 import pytest
@@ -634,7 +635,7 @@ def test_a_join_runs_once_every_input_has_a_frame_and_takes_the_oldest(node):
     b = flux.Subscription(node, pb.topic_name)
     runs = []
     ex = flux.Executor()
-    ex.add(flux.Join([a, b], lambda fa, fb: runs.append((bytes(fa), bytes(fb)))))
+    ex.add(flux.Join([a, b], lambda f: runs.append((bytes(f[0]), bytes(f[1])))))
     pa.publish(b"a1")
     pa.publish(b"a2")
     assert not spin_until(ex, lambda: runs, limit=0.1)
@@ -712,7 +713,8 @@ def test_a_join_with_a_latest_input_runs_on_every_frame_of_the_others(node):
     pose = flux.Subscription(node, pp.topic_name)
     runs = []
     ex = flux.Executor()
-    ex.add(flux.Join(a, lambda fa, fp: runs.append((bytes(fa), bytes(fp))), latest=pose))
+    options = flux.JoinOptions(latest=[pose])
+    ex.add(flux.Join([a], lambda f: runs.append((bytes(f[0]), bytes(f[1]))), options))
     pa.publish(b"a0")
     assert not spin_until(ex, lambda: runs, limit=0.1)
     pp.publish(b"p1")
@@ -731,7 +733,8 @@ def test_a_join_hands_its_latest_frames_after_the_others(node):
     a, b, p, q = (flux.Subscription(node, pub.topic_name) for pub in pubs)
     runs = []
     ex = flux.Executor()
-    ex.add(flux.Join([a, b], lambda *f: runs.append([bytes(x) for x in f]), latest=[p, q]))
+    options = flux.JoinOptions(latest=[p, q])
+    ex.add(flux.Join([a, b], lambda f: runs.append([bytes(x) for x in f]), options))
     for pub, data in zip(pubs, (b"a", b"b", b"p", b"q"), strict=True):
         pub.publish(data)
     assert spin_until(ex, lambda: runs)
@@ -742,28 +745,29 @@ def test_a_join_refuses_latest_inputs_alone_and_one_that_is_also_consumed(node):
     a = flux.Subscription(node, topic("joinl_r_a"))
     b = flux.Subscription(node, topic("joinl_r_b"))
     with pytest.raises(flux.InvalidArgument):
-        flux.Join([], print, latest=[a, b])
+        flux.Join([], print, flux.JoinOptions(latest=[a, b]))
     with pytest.raises(flux.InvalidArgument):
-        flux.Join([a, b], print, latest=[b])
+        flux.Join([a, b], print, flux.JoinOptions(latest=[b]))
     with pytest.raises(flux.InvalidArgument):
-        flux.Join(a, print)
+        flux.Join([a], print, flux.JoinOptions())
 
 
-def join_by_key(node, name, timeout_sec, runs, key=lambda f: int(bytes(f)), tolerance_sec=0):
+def join_by_key(node, name, timeout, runs, key=lambda f: int(bytes(f)), tolerance=timedelta(0)):
     pubs = [flux.Publisher(node, topic(f"{name}_{k}"), **SMALL) for k in "ab"]
     subs = [flux.Subscription(node, p.topic_name, qos=flux.QoS(depth=4)) for p in pubs]
     ex = flux.Executor()
 
-    def record(*frames):
+    def record(frames):
         runs.append(tuple(f if f is None else bytes(f) for f in frames))
 
-    ex.add(flux.Join(subs, record, key=key, tolerance_sec=tolerance_sec, timeout_sec=timeout_sec))
+    options = flux.JoinOptions(key=key, tolerance=tolerance, timeout=timeout)
+    ex.add(flux.Join(subs, record, options))
     return pubs, ex
 
 
 def test_a_join_by_key_stays_paired_past_a_missing_frame(node):
     runs = []
-    (pa, pb), ex = join_by_key(node, "joink", 60, runs)
+    (pa, pb), ex = join_by_key(node, "joink", timedelta(seconds=60), runs)
     for n in (b"1", b"2", b"3"):
         pa.publish(n)
     pb.publish(b"1")
@@ -775,7 +779,7 @@ def test_a_join_by_key_stays_paired_past_a_missing_frame(node):
 @pytest.mark.parametrize("with_node", [False, True])
 def test_a_join_by_key_runs_at_its_timeout_and_drops_the_late_frame(node, with_node):
     runs = []
-    (pa, pb), ex = join_by_key(node, f"joinkt{with_node:d}", 0.2, runs)
+    (pa, pb), ex = join_by_key(node, f"joinkt{with_node:d}", timedelta(seconds=0.2), runs)
     if with_node:
         ex.add_node(node)
     sent = time.monotonic()
@@ -791,7 +795,7 @@ def test_a_join_by_key_runs_at_its_timeout_and_drops_the_late_frame(node, with_n
 
 def test_a_join_by_key_does_not_wait_for_an_input_with_no_publisher(node):
     runs = []
-    pubs, ex = join_by_key(node, "joinkg", 60, runs)
+    pubs, ex = join_by_key(node, "joinkg", timedelta(seconds=60), runs)
     pubs[0].publish(b"1")
     pubs[1].publish(b"1")
     assert spin_until(ex, lambda: runs)
@@ -806,10 +810,11 @@ def test_a_join_by_key_pairs_within_the_tolerance_and_drops_a_frame_with_no_key(
     (pa, pb), ex = join_by_key(
         node,
         "joinkw",
-        60,
+        timedelta(seconds=60),
         runs,
-        key=lambda f: None if bytes(f) == b"?" else int(bytes(f)),
-        tolerance_sec=10e-9,
+        # In us: a timedelta tolerance is whole us.
+        key=lambda f: None if bytes(f) == b"?" else int(bytes(f)) * 1000,
+        tolerance=timedelta(microseconds=10),
     )
     pa.publish(b"?")
     pa.publish(b"100")
@@ -839,16 +844,16 @@ def test_stamp_of_needs_an_adapter_with_a_header():
 def test_a_join_by_key_refuses_what_it_cannot_pair_by(node):
     a, b, c = (flux.Subscription(node, topic(f"joink_r_{k}")) for k in "abc")
     with pytest.raises(flux.InvalidArgument):
-        flux.Join([a, b], print, tolerance_sec=1)
+        flux.Join([a, b], print, flux.JoinOptions(tolerance=timedelta(seconds=1)))
     with pytest.raises(flux.InvalidArgument):
-        flux.Join([a, b], print, timeout_sec=1)
+        flux.Join([a, b], print, flux.JoinOptions(timeout=timedelta(seconds=1)))
     with pytest.raises(flux.InvalidArgument):
-        flux.Join([a, b], print, key=int, tolerance_sec=-1)
+        flux.Join([a, b], print, flux.JoinOptions(key=int, tolerance=timedelta(seconds=-1)))
     with pytest.raises(flux.InvalidArgument):
-        flux.Join([a, b], print, latest=c, key=int, timeout_sec=1)
+        flux.Join([a, b], print, flux.JoinOptions([c], int, timeout=timedelta(seconds=1)))
     with pytest.raises(TypeError):
-        flux.Join([a, b], print, key=1, timeout_sec=1)
-    (pa, _), ex = join_by_key(node, "joink_neg", 1, [], key=lambda f: -1)
+        flux.Join([a, b], print, flux.JoinOptions(key=1, timeout=timedelta(seconds=1)))
+    (pa, _), ex = join_by_key(node, "joink_neg", timedelta(seconds=1), [], key=lambda f: -1)
     pa.publish(b"1")
     with pytest.raises(TypeError, match="key"):
         ex.spin()

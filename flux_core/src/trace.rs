@@ -292,6 +292,15 @@ pub extern "C" fn flux_trace_callback_end(
     emit!("callback_end", executor, entry, delivered, channel, segment);
 }
 
+/// From the bindings: the callback that runs next in this `callback_start` is given the frame
+/// `take` gave as `ticket`, which an earlier `callback_start` may have taken. Once per frame of a
+/// join, whose callback gets several; other callbacks get the one frame taken in theirs.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn flux_trace_callback_input(channel: *const c_void, ticket: u64) {
+    emit!("callback_input", channel, ticket);
+}
+
 /// From the bindings: an endpoint made on node `node` (its fully qualified name). `role` 0
 /// publisher, 1 subscription; `lang` 0 C++, 1 Python.
 #[unsafe(no_mangle)]

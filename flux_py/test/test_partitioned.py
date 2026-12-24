@@ -97,7 +97,7 @@ def test_a_join_in_a_group_runs_on_its_thread(node):
     runs = []
     ex = flux.PartitionedExecutor()
     group = MutuallyExclusiveCallbackGroup()
-    ex.add(flux.Join([a, b], lambda fa, fb: runs.append((bytes(fa), bytes(fb)))), group)
+    ex.add(flux.Join([a, b], lambda f: runs.append((bytes(f[0]), bytes(f[1])))), group)
     with pytest.raises(flux.InvalidArgument):
         ex.add(flux.Join([a, flux.Subscription(node, topic("join_c"))], print), group)
     s = Spinning(ex)

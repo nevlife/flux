@@ -1120,6 +1120,15 @@ impl ChannelShared {
                 .iter()
                 .take(self.seg.readers_in_use(Ordering::SeqCst)) // order: readers_high
                 .any(|w| w.load(Ordering::SeqCst) > 0); // order: waiters
+        // Before the wake: a subscriber on an idle CPU would take, and may even publish, first.
+        event!(flux_trace_commit(
+            self.trace_handle(),
+            ticket,
+            s,
+            meta.nbytes,
+            i32::from(woke),
+            self.stamp(s, meta.nbytes),
+        ));
         if woke {
             sys::futex_wake(&ctrl.wakeup);
             // A subscriber killed while parked never takes its count back, and then every
@@ -1129,14 +1138,6 @@ impl ChannelShared {
                 self.reclaim_dead();
             }
         }
-        event!(flux_trace_commit(
-            self.trace_handle(),
-            ticket,
-            s,
-            meta.nbytes,
-            i32::from(woke),
-            self.stamp(s, meta.nbytes),
-        ));
     }
 
     pub(super) fn abort(&self, s: u32) {

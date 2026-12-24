@@ -109,6 +109,7 @@ fn check(ev: &[(String, Vec<String>)], how: &str) {
         "wake",
         "callback_start",
         "callback_end",
+        "callback_input",
         "endpoint_init",
         "py_gil",
         "py_ready",
@@ -169,6 +170,11 @@ fn check(ev: &[(String, Vec<String>)], how: &str) {
     assert_eq!(endpoint[1..3], ["s:/ns/node", "s:/key"], "{how}");
     assert_eq!(&of("callback_start")[0][2], &endpoint[0], "{how}");
     assert_eq!(&of("callback_end")[0][3], subscriber, "{how}");
+    assert_eq!(
+        of("callback_input")[0][..],
+        [subscriber.clone(), "7".into()],
+        "{how}"
+    );
     assert_eq!(
         of("record_drop")[0][..3],
         [subscriber.clone(), "0".into(), "3".into()]

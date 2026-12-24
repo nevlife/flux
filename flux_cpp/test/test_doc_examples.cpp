@@ -455,6 +455,67 @@ TEST_F(Doc, JoinByCount)
   EXPECT_EQ(sets, (std::vector<std::string>{"1-", "22"}));
 }
 
+// The empty result completes its set at once: the join's timeout is longer than the wait here.
+TEST_F(Doc, JoinNoResult)
+{
+  const auto left_pub =
+    flux::create_publisher(*node, "left/image", flux::PublisherOptions(), Image::kFingerprint);
+  const auto pub =
+    flux::create_publisher(*node, "right/image", flux::PublisherOptions(), Image::kFingerprint);
+  flux::Subscription left(*node, "left/image", 4, nullptr, {}, Image::kFingerprint);
+  flux::Subscription right(*node, "right/image", 4, nullptr, {}, Image::kFingerprint);
+  {
+    Image::Builder b = Image::build__(*left_pub);
+    b.set__header__stamp(7, 8);
+    ASSERT_EQ(b.alloc__data(4).size(), 4U);
+    ASSERT_FALSE(flux::faulted(b.commit__()));
+  }
+  {
+    flux::Subscription in(
+      *node, "left/image", flux::QoS(1).transient_local(1), {}, {}, Image::kFingerprint);
+    const flux::Frame frame = in.take();
+    ASSERT_TRUE(frame);
+    // [doc:cpp_publish_no_result]
+    const Image::View input(frame);
+    Image::Builder b = Image::build__(*pub);
+    b.set__header__stamp(input.header__sec(), input.header__nanosec());
+    if (flux::faulted(b.commit__())) {
+      RCLCPP_ERROR(node->get_logger(), "image not published");
+    }
+    // [doc:/cpp_publish_no_result]
+  }
+
+  // [doc:cpp_join_no_result]
+  const auto state = [](const flux::Frame & frame) {
+    if (!frame) {
+      return "missing";
+    }
+    return Image::View(frame).data().empty() ? "no result" : "result";
+  };
+  // [doc:/cpp_join_no_result]
+
+  flux::JoinOptions options;
+  options.key = flux::stamp_of<Image>;
+  options.timeout = 60s;
+  std::vector<std::string> states;
+  flux::Executor ex;
+  flux::Join join(
+    {&left, &right},
+    [&](std::vector<flux::Frame> & frames) {
+      for (const flux::Frame & f : frames) {
+        states.emplace_back(state(f));
+      }
+      ex.cancel();
+    },
+    options);
+  ex.add(join);
+  const auto start = std::chrono::steady_clock::now();
+  ex.spin();
+  EXPECT_LT(std::chrono::steady_clock::now() - start, 10s);
+  EXPECT_EQ(states, (std::vector<std::string>{"result", "no result"}));
+  EXPECT_STREQ(state(flux::Frame()), "missing");
+}
+
 TEST_F(Doc, MessageFilters)
 {
   std::thread left_pub = feed("left/image", Image::kFingerprint);

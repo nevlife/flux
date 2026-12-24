@@ -189,7 +189,8 @@ def test_a_joins_latest_device_frame_is_valid_through_the_runs(node):
         with torch.cuda.stream(torch.cuda.ExternalStream(frame.stream)):
             return int(torch.from_dlpack(frame).max())
 
-    def cb(i, p):
+    def cb(given):
+        i, p = given
         runs.append((read(i), read(p)))
         frames.append((i, p))
         if len(runs) == 6:
@@ -199,7 +200,7 @@ def test_a_joins_latest_device_frame_is_valid_through_the_runs(node):
             publish(pose, 52)
         publish(image, len(runs) + 1)
 
-    ex.add(flux.Join(images, cb, latest=poses))
+    ex.add(flux.Join([images], cb, flux.JoinOptions(latest=[poses])))
     publish(pose, 51)
     publish(image, 1)
     ex.spin()

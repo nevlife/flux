@@ -124,6 +124,11 @@ void flux_trace_callback_end(
     segment);
 }
 
+void flux_trace_callback_input(const void * channel, uint64_t ticket)
+{
+  LOG("callback_input %" PRIu64 " %" PRIu64, P(channel), ticket);
+}
+
 void flux_trace_endpoint_init(
   const void * endpoint, const char * node, const char * key, const char * signpost,
   uint64_t fingerprint, int32_t role, int32_t lang)

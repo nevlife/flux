@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import timedelta
 
 import message_filters
 import numpy as np
@@ -227,19 +228,18 @@ def test_join_by_key(node, Image, capsys):  # noqa: N803
     publisher = feed(node, "left/image", Image)
 
     # [doc:py_join_by_key]
-    def on_images(left, right):
-        for name, frame in (("left", left), ("right", right)):
+    def on_images(frames):
+        for name, frame in zip(("left", "right"), frames, strict=True):
             print(name, "missing" if frame is None else Image.View(frame).width)
 
     left = flux.Subscription(node, "left/image", fingerprint=Image.FINGERPRINT__)
     right = flux.Subscription(node, "right/image", fingerprint=Image.FINGERPRINT__)
-    join = flux.Join(
-        [left, right],
-        on_images,
+    options = flux.JoinOptions(
         key=flux.stamp_of(Image),
-        tolerance_sec=0.01,
-        timeout_sec=0.05,
+        tolerance=timedelta(milliseconds=10),
+        timeout=timedelta(milliseconds=50),
     )
+    join = flux.Join([left, right], on_images, options)
 
     ex = flux.Executor()
     ex.add(join)
@@ -250,13 +250,60 @@ def test_join_by_key(node, Image, capsys):  # noqa: N803
     assert "left 640\nright missing" in capsys.readouterr().out
 
 
+def test_join_no_result(node, Image):  # noqa: N803
+    left_pub, publisher = (
+        flux.Publisher(node, topic, fingerprint=Image.FINGERPRINT__)
+        for topic in ("left/image", "right/image")
+    )
+    left, right, source = (
+        flux.Subscription(node, topic, fingerprint=Image.FINGERPRINT__)
+        for topic in ("left/image", "right/image", "left/image")
+    )
+    b = Image.build__(left_pub)
+    b.set__header__stamp(7, 8)
+    b.alloc__data(4)[:] = 1
+    b.commit__()
+    frame = source.take()
+
+    # [doc:py_publish_no_result]
+    image = Image.View(frame)
+    b = Image.build__(publisher)
+    b.set__header__stamp(*image.header__stamp)
+    b.commit__()
+    # [doc:/py_publish_no_result]
+
+    # [doc:py_join_no_result]
+    def state(frame):
+        if frame is None:
+            return "missing"
+        return "result" if len(Image.View(frame).data) else "no result"
+
+    # [doc:/py_join_no_result]
+
+    ex = flux.Executor()
+    states = []
+
+    def on_images(frames):
+        states.extend(state(f) for f in frames)
+        ex.cancel()
+
+    options = flux.JoinOptions(key=flux.stamp_of(Image), timeout=timedelta(seconds=60))
+    join = flux.Join([left, right], on_images, options)
+    ex.add(join)
+    start = time.monotonic()
+    ex.spin()
+    assert time.monotonic() - start < 10
+    assert states == ["result", "no result"]
+    assert state(None) == "missing"
+
+
 def test_join_by_count(node):
     pubs = [flux.Publisher(node, topic, aux_size=8) for topic in ("a", "b")]
     left, right = (flux.Subscription(node, topic) for topic in ("a", "b"))
     ex = flux.Executor()
     sets = []
 
-    def on_frames(*frames):
+    def on_frames(frames):
         sets.append([None if f is None else count_of(f) for f in frames])
         if len(sets) == 2:
             ex.cancel()
@@ -267,7 +314,8 @@ def test_join_by_count(node):
             return None
         return int(frame.aux.view(np.uint64)[0])
 
-    join = flux.Join([left, right], on_frames, key=count_of, timeout_sec=0.05)
+    options = flux.JoinOptions(key=count_of, timeout=timedelta(milliseconds=50))
+    join = flux.Join([left, right], on_frames, options)
     # [doc:/py_join_count]
 
     for pub, count in ((pubs[0], 1), (pubs[0], 2), (pubs[1], 2)):

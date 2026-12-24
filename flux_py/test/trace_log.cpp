@@ -46,6 +46,11 @@ void flux_trace_py_ready(const void * channel, std::uint64_t ticket)
   line("py_ready %p %" PRIu64 "\n", channel, ticket);
 }
 
+void flux_trace_callback_input(const void * channel, std::uint64_t ticket)
+{
+  line("callback_input %p %" PRIu64 "\n", channel, ticket);
+}
+
 void flux_trace_commit(
   const void * channel, std::uint64_t ticket, std::uint32_t, std::uint64_t, std::int32_t,
   std::int64_t stamp)

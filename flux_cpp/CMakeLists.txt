@@ -57,7 +57,7 @@ if(BUILD_TESTING)
   find_package(sensor_msgs REQUIRED)
   find_package(rclcpp_lifecycle REQUIRED)
   foreach(t test_channel test_executor test_ros test_partitioned test_message_filters test_gpu
-      test_arena)
+      test_arena test_join_sets)
     ament_add_gtest(${t} test/${t}.cpp TIMEOUT 120)
     target_link_libraries(${t} flux_cpp ${std_msgs_TARGETS} ${sensor_msgs_TARGETS})
     target_compile_options(${t} PRIVATE -Wall -Wextra -Werror)

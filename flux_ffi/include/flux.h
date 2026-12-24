@@ -4,7 +4,7 @@
  * its loan. timeout_ns < 0 waits forever. flux_last_error() is per thread. Callbacks must not
  * unwind. One call at a time per channel: others get *_IN_USE; getters are unchecked, must not
  * overlap; commits may. A struct with a `size` first is read up to that size. flux_watch_*,
- * _open_watched, _stamp_offset*, _layout_register, _arena_scope_*, flux_callback_* and
+ * _open_watched, _stamp_offset*, _layout_register, _arena_scope_*, flux_callback_*, flux_join_* and
  * _frame_trace_channel serve flux's own bindings, not a stable API. */
 
 #ifndef FLUX_H
@@ -208,6 +208,9 @@ typedef struct flux_executor flux_executor;
 
 // Stop, interrupt and wake from any thread. Outlives its executor: the calls then do nothing.
 typedef struct flux_handle flux_handle;
+
+// Which frames of a join go together; the caller holds the frames. One thread.
+typedef struct flux_join flux_join;
 
 typedef struct flux_schema flux_schema;
 
@@ -709,6 +712,38 @@ flux_status flux_gpu_probe(int32_t device, struct flux_gpu_platform *out);
 
 // The sticky `CUresult` after which every GPU channel refuses until a restart; 0 while none.
 int32_t flux_gpu_wedged(void);
+
+// Every join's arguments are checked here; only one by key calls the rest. A negative timeout is
+// none.
+flux_status flux_join_create(size_t each,
+                             size_t latest,
+                             bool by_key,
+                             int64_t tolerance_ns,
+                             int64_t timeout_ns,
+                             struct flux_join **out);
+
+void flux_join_free(struct flux_join *j);
+
+// Input `i` holds no frame, so its next one is to be taken and offered.
+bool flux_join_wants(const struct flux_join *j, size_t i);
+
+// False for a late frame, to be dropped: its set, or a later one, has run.
+bool flux_join_offer(struct flux_join *j, size_t i, uint64_t key, uint64_t publish_ns);
+
+// Whether a set is to run now. `up` says whether input `i` has a publisher, `probe` asking anew;
+// it does not call back into the join.
+bool flux_join_ready(struct flux_join *j, uint64_t now_ns, bool (*up)(void *ctx,
+                                                                      size_t i,
+                                                                      bool probe), void *ctx);
+
+// Input `i`'s frame is in the set `flux_join_ready` found.
+bool flux_join_in_set(const struct flux_join *j, size_t i);
+
+// The set's frames were moved out.
+void flux_join_ran(struct flux_join *j);
+
+// As `flux_source.due`.
+int64_t flux_join_due(const struct flux_join *j);
 
 // Lists this endpoint until freed. A failure costs visibility only.
 flux_status flux_announce(const struct flux_manifest_entry *entry, struct flux_announcement **out);

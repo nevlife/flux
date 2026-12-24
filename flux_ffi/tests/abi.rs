@@ -203,7 +203,7 @@ fn every_exported_symbol_is_declared() {
     );
 }
 
-const TRACE_EVENTS: [&str; 20] = [
+const TRACE_EVENTS: [&str; 21] = [
     "channel_init",
     "claim",
     "loan",
@@ -219,6 +219,7 @@ const TRACE_EVENTS: [&str; 20] = [
     "wake",
     "callback_start",
     "callback_end",
+    "callback_input",
     "endpoint_init",
     "py_gil",
     "py_ready",

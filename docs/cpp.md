@@ -487,9 +487,9 @@ ex.spin();
 
 ## Join
 
-`flux::Join`은 콜백 없이 만든 구독 여러 개에 콜백 하나를 붙이고, 입력마다 프레임 하나를 넘긴다. `each`의 프레임이 언제 실행할지를 정하고, `latest`는 그때의 최신 값을 더한다.
+`flux::Join`은 콜백 없이 만든 구독 여러 개에 콜백 하나를 붙이고, 입력마다 프레임 하나를 넘긴다. `each`의 프레임이 언제 실행할지를 정하고, `flux::JoinOptions`의 `latest`는 그때의 최신 값을 더한다.
 
-| 인자 | 넘기는 프레임 | 실행 조건 |
+| 입력 | 넘기는 프레임 | 실행 조건 |
 | --- | --- | --- |
 | `each` | 아직 콜백에 넘기지 않은 가장 오래된 프레임. 한 번만 넘긴다 | 그런 프레임이 있다 |
 | `latest` | 지금까지 받은 가장 새 프레임. 새것이 올 때까지 실행마다 같은 것을 넘긴다 | 첫 프레임을 받았다 |
@@ -498,13 +498,14 @@ ex.spin();
 using Callback = std::function<void(std::vector<flux::Frame> &)>;
 flux::Join(const std::vector<flux::Subscription *> & each, Callback callback,
            const flux::JoinOptions & options = {});
-flux::Join(const std::vector<flux::Subscription *> & each,
-           const std::vector<flux::Subscription *> & latest, Callback callback);
 
 // 영상마다 한 번, 그때의 가장 새 자세와 함께
-flux::Join join({&image}, {&pose}, on_image_and_pose);
+flux::JoinOptions options;
+options.latest = {&pose};
+flux::Join join({&image}, on_image_and_pose, options);
 ```
 
+- `JoinOptions`의 필드는 `latest`, `key`, `tolerance`, `timeout`이다. `key`, `tolerance`, `timeout`은 [번호로 짝짓기](#번호로-짝짓기)에 있다. Python의 `flux.Join`, `flux.JoinOptions`와 인자와 필드의 이름, 순서, 기본값이 같다.
 - 콜백은 프레임을 `each`의 순서로, 이어서 `latest`의 순서로 받는다.
 - 모든 입력이 실행 조건을 만족하면 콜백을 실행한다. `latest` 입력의 새 프레임만으로는 실행하지 않는다. `latest` 입력도 첫 프레임을 받기 전에는 실행하지 않고, 기다림에 시간 제한은 없다.
 - `JoinOptions`의 `key`가 없으면 stamp를 비교하지 않고, `each` 입력끼리 도착한 순서로 하나씩 짝을 짓는다. stamp나 순번으로 짝을 지으려면 [`key`](#번호로-짝짓기)를 지정한다.
@@ -550,7 +551,7 @@ ex.spin();
 | --- | --- | --- |
 | `key` | 없음 | 프레임의 번호를 반환하는 함수. `std::nullopt`를 반환하면 그 프레임을 버린다 |
 | `tolerance` | 0 | 한 세트로 묶는 번호의 차이. 0이면 번호가 같은 프레임끼리만 묶는다 |
-| `timeout` | -1 ns | 한 세트를 기다리는 시간. 음수이면 제한이 없다 |
+| `timeout` | `std::nullopt` | 한 세트를 기다리는 시간. `std::nullopt`이거나 음수이면 제한이 없다 |
 
 `flux::stamp_of<Adapter>`는 header의 stamp를 나노초로 반환하는 `key`다. 어댑터에 `std_msgs/Header header`가 있어야 한다. header를 읽지 못하거나 stamp가 음수인 프레임은 버린다. 번호는 입력마다 커져야 한다.
 
@@ -582,13 +583,43 @@ options.timeout = 50ms;
 
 - `tolerance`는 입력 사이의 stamp 차이보다 크고 발행 주기의 절반보다 작게 둔다. 더 크면 서로 다른 주기의 프레임이 한 세트가 되거나, 다음 주기의 프레임이 늦은 프레임으로 버려진다.
 - 이미 실행한 세트의 프레임이 늦게 오면 콜백에 넘기지 않고 버린다.
-- 기다리는 동안 발행자가 종료되면 `timeout`까지 기다린다. `timeout`이 없거나 길면 약 1 s 안에 종료를 알아채고 실행한다. 다음 세트부터는 기다리지 않는다.
+- 기다리는 동안 발행자가 종료되면 `Join`은 종료를 알아챌 때까지 기다린다. 알아채기까지 200 ms 정도 걸리고, 그 전에 `timeout`이 지나면 `timeout`에 실행한다. 다음 세트부터는 기다리지 않는다.
 - 모든 입력의 번호가 작은 값으로 돌아가면(bag 반복 재생 등) 새 번호로 짝을 짓는다. 그 전환에서 먼저 온 프레임 몇 개는 늦은 프레임으로 처리되어 버려진다.
 - 기다리는 동안 온 프레임은 링에서 기다린다. 입력 구독의 QoS depth를 `timeout`을 발행 주기로 나눈 값보다 크게 둔다.
 - `key`가 버린 프레임과 늦어서 버린 프레임은 `lost()`에 더하지 않는다.
-- `latest` 입력과 함께 쓸 수 없다. `tolerance`가 음수이거나, `key` 없이 `tolerance`나 `timeout`을 지정하면 생성자가 `flux::Error`(`Status::InvalidArgument`)를 던진다.
+- `key`는 `latest`와 함께 쓸 수 없다. 함께 지정하거나, `tolerance`가 음수이거나, `key` 없이 `tolerance`나 `timeout`을 지정하면 생성자가 `flux::Error`(`Status::InvalidArgument`)를 던진다.
 
 > **주의:** 발행자가 순번을 0부터 세면, 그 발행자만 재시작했을 때 짝이 맞지 않는다. 다른 입력의 번호를 따라잡을 때까지 그 입력의 프레임은 버려지고, 세트마다 `timeout`까지 기다린다. 발행자가 따로 재시작할 수 있으면 stamp로 묶거나 재시작해도 이어지는 번호를 쓴다.
+>
+> **주의:** 번호가 다시 시작할 수 있으면(bag 반복 재생 등) `timeout`을 지정한다. 한 입력의 새 번호가 온 뒤에 다른 입력의 이전 번호 프레임이 오면, `timeout`이 없는 `Join`은 이전 번호의 짝을 계속 기다려 더 실행되지 않는다.
+
+### 결과가 없는 프레임 알리기
+
+입력을 받았지만 결과를 만들지 못한 노드(계산 실패, 시간 부족)가 아무것도 발행하지 않으면, `Join`은 그 이유를 알 수 없어 `timeout`까지 기다린다. 그 노드가 입력의 stamp만 채운 메시지를 발행하면 기다리지 않고 바로 실행한다.
+
+```cpp doc:cpp_publish_no_result
+const Image::View input(frame);
+Image::Builder b = Image::build__(*pub);
+b.set__header__stamp(input.header__sec(), input.header__nanosec());
+if (flux::faulted(b.commit__())) {
+  RCLCPP_ERROR(node->get_logger(), "image not published");
+}
+```
+
+콜백은 빈 `Frame`과 내용이 없는 메시지를 구분한다.
+
+```cpp doc:cpp_join_no_result
+const auto state = [](const flux::Frame & frame) {
+  if (!frame) {
+    return "missing";
+  }
+  return Image::View(frame).data().empty() ? "no result" : "result";
+};
+```
+
+- 그 토픽의 다른 구독자도 이 메시지를 받으므로, 내용이 없는 메시지를 처리해야 한다.
+- 물체 목록처럼 비어 있는 것이 정상인 결과는 이 방법으로 구분되지 않는다. 메시지에 성공 여부를 적는 필드를 둔다.
+- 콜백이 예외를 던져 끝나는 노드는 이 메시지를 발행하지 못한다. 예외를 콜백 안에서 잡고 발행한다. `commit_after_callback`을 켠 발행자는 예외가 콜백 밖으로 나가면 그 콜백의 발행을 버린다.
 
 ## 오류
 

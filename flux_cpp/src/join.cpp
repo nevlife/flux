@@ -1,6 +1,7 @@
 #include "flux/join.hpp"
 
 #include "flux/detail/group_member.hpp"
+#include "flux/trace.h"
 #include "on_exit.hpp"
 
 #include <algorithm>
@@ -12,38 +13,31 @@
 
 namespace flux
 {
-
-Join::Join(const std::vector<Subscription *> & each, Callback cb, const JoinOptions & options)
-: Join(each, std::vector<Subscription *>{}, std::move(cb))
+namespace
 {
-  const bool timed = options.timeout.count() >= 0;
-  if (options.tolerance.count() < 0 || (!options.key && (timed || options.tolerance.count() > 0))) {
-    throw Error(
-      Status::InvalidArgument,
-      "flux: a join's tolerance and timeout need a key, and the tolerance is zero or more");
-  }
-  if (options.key) {
-    key_ = options.key;
-    sets_.emplace(each.size(), options.tolerance, options.timeout);
-    set_.resize(each.size());
+
+void trace_inputs(const std::vector<Frame> & frames)
+{
+  for (const Frame & f : frames) {
+    if (f) {
+      flux_trace_callback_input(f.trace_channel(), f.ticket());
+    }
   }
 }
 
-Join::Join(
-  const std::vector<Subscription *> & each, const std::vector<Subscription *> & latest, Callback cb)
-: frames_(each.size(), latest.size()), cb_(std::move(cb))
+}  // namespace
+
+Join::Join(const std::vector<Subscription *> & each, Callback callback, const JoinOptions & options)
+: frames_(each.size(), options.latest.size()),
+  key_(options.key),
+  sets_(
+    each.size(), options.latest.size(), by_key(), options.tolerance,
+    options.timeout.value_or(std::chrono::nanoseconds(-1))),
+  set_(each.size()),
+  cb_(std::move(callback))
 {
-  if (each.empty()) {
-    throw Error(
-      Status::InvalidArgument,
-      "flux: a join needs an input that is not latest: those start no run");
-  }
+  const std::vector<Subscription *> & latest = options.latest;
   const std::size_t n = each.size() + latest.size();
-  if (n < 2 || n > detail::kMaxJoinInputs) {
-    throw Error(
-      Status::InvalidArgument,
-      ("flux: a join has 2 to " + std::to_string(detail::kMaxJoinInputs) + " inputs").c_str());
-  }
   for (std::size_t i = 0; i < n; ++i) {
     Subscription * s = i < each.size() ? each[i] : latest[i - each.size()];
     if (s == nullptr || std::find(subs_.begin(), subs_.end(), s) != subs_.end()) {
@@ -97,7 +91,7 @@ auto Join::take(Subscription & sub) -> Frame
 
 auto Join::run() -> bool
 {
-  if (sets_) {
+  if (by_key()) {
     return run_set();
   }
   if (!frames_.fill([this](std::size_t i) { return take(*subs_[i]); })) {
@@ -105,6 +99,7 @@ auto Join::run() -> bool
   }
   // A callback that throws used its frames too: the next run starts from the next ones.
   try {
+    trace_inputs(frames_.frames());
     cb_(frames_.frames());
   } catch (...) {
     frames_.clear();
@@ -117,34 +112,35 @@ auto Join::run() -> bool
 auto Join::run_set() -> bool
 {
   std::vector<Frame> & held = frames_.frames();
-  sets_->fill([&](std::size_t i) {
+  sets_.fill([&](std::size_t i) {
     Frame f = take(*subs_[i]);
     if (!f) {
       return false;
     }
     const std::optional<std::uint64_t> key = key_(f);
-    if (key && sets_->offer(i, *key, f.publish_ns())) {
+    if (key && sets_.offer(i, *key, f.publish_ns())) {
       held[i] = std::move(f);
     }
     return true;
   });
   const auto now = std::chrono::steady_clock::now().time_since_epoch();
-  const bool ready = sets_->ready(
+  const bool ready = sets_.ready(
     static_cast<std::uint64_t>(std::chrono::nanoseconds(now).count()),
     [this](std::size_t i, bool probe) { return subs_[i]->sub_.publisher_up(probe); });
   if (!ready) {
     return false;
   }
   for (std::size_t i = 0; i < held.size(); ++i) {
-    set_[i] = sets_->in_set(i) ? std::move(held[i]) : Frame();
+    set_[i] = sets_.in_set(i) ? std::move(held[i]) : Frame();
   }
   // Before the callback: one that throws used its frames too.
-  sets_->ran();
+  sets_.ran();
   const detail::OnExit release([this] {
     for (Frame & f : set_) {
       f = Frame();
     }
   });
+  trace_inputs(set_);
   cb_(set_);
   return true;
 }

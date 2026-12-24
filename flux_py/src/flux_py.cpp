@@ -1442,13 +1442,13 @@ public:
   : subs_(std::move(subs)),
     frames_(consumed, subs_.size() - consumed),
     kept_(subs_.size()),
+    traced_(subs_.size()),
     cb_(std::move(cb)),
-    key_(std::move(key))
+    key_(std::move(key)),
+    sets_(
+      consumed, subs_.size() - consumed, by_key(), std::chrono::nanoseconds(tolerance_ns),
+      std::chrono::nanoseconds(timeout_ns))
   {
-    if (!key_.is_none()) {
-      sets_.emplace(
-        subs_.size(), std::chrono::nanoseconds(tolerance_ns), std::chrono::nanoseconds(timeout_ns));
-    }
     for (const nb::object & s : subs_) {
       cores_.push_back(&nb::cast<Subscription &>(s).core());
     }
@@ -1461,14 +1461,12 @@ public:
   }
   [[nodiscard]] auto sub(std::size_t i) const noexcept -> const nb::object & { return subs_[i]; }
 
-  [[nodiscard]] auto sets() const noexcept -> const std::optional<flux::detail::JoinSets> &
-  {
-    return sets_;
-  }
+  [[nodiscard]] auto by_key() const noexcept -> bool { return !key_.is_none(); }
+  [[nodiscard]] auto due() const noexcept -> std::int64_t { return sets_.due(); }
 
   auto run() -> bool
   {
-    if (sets_) {
+    if (by_key()) {
       return run_set();
     }
     if (!frames_.fill([this](std::size_t i) { return take(i); })) {
@@ -1478,6 +1476,9 @@ public:
     nb::list args;
     for (std::size_t i = 0; i < cores_.size(); ++i) {
       flux::Frame & f = frames_.frames()[i];
+      if (f) {
+        traced_[i] = {f.trace_channel(), f.ticket()};
+      }
       if (!frames_.latest(i)) {
         args.append(callback_frame(std::move(f), *cores_[i]));
         continue;
@@ -1514,22 +1515,24 @@ private:
 
   auto run_set() -> bool
   {
-    sets_->fill([this](std::size_t i) {
+    sets_.fill([this](std::size_t i) {
       flux::Frame f = take(i);
       if (!f) {
         return false;
       }
       const std::uint64_t publish_ns = f.publish_ns();
+      const Traced traced{f.trace_channel(), f.ticket()};
       const Held held;
       nb::object frame = callback_frame(std::move(f), *cores_[i]);
       const std::optional<std::uint64_t> key = key_of(frame);
-      if (key && sets_->offer(i, *key, publish_ns)) {
+      if (key && sets_.offer(i, *key, publish_ns)) {
         kept_[i] = std::move(frame);
+        traced_[i] = traced;
       }
       return true;
     });
     const auto now = std::chrono::steady_clock::now().time_since_epoch();
-    const bool ready = sets_->ready(
+    const bool ready = sets_.ready(
       static_cast<std::uint64_t>(std::chrono::nanoseconds(now).count()),
       [this](std::size_t i, bool probe) { return cores_[i]->publisher_up(probe); });
     if (!ready) {
@@ -1538,10 +1541,10 @@ private:
     const Held held;
     nb::list args;
     for (std::size_t i = 0; i < cores_.size(); ++i) {
-      args.append(sets_->in_set(i) ? std::exchange(kept_[i], nb::object()) : nb::none());
+      args.append(sets_.in_set(i) ? std::exchange(kept_[i], nb::object()) : nb::none());
     }
     // Before the callback: one that raises used its frames too.
-    sets_->ran();
+    sets_.ran();
     call(args);
     return true;
   }
@@ -1561,8 +1564,10 @@ private:
 
   // The callback is a device frame's scope, as for a single subscription; a latest input's frame
   // stays held for the next runs.
-  void call(const nb::list & args)
+  void call(const nb::list & given)
   {
+    // The callback may change the list it is given.
+    const nb::tuple args(given);
     const auto release = [&] {
       for (std::size_t i = 0; i < cores_.size(); ++i) {
         if (!frames_.latest(i) && cores_[i]->stream().declared() && !args[i].is_none()) {
@@ -1570,8 +1575,13 @@ private:
         }
       }
     };
+    for (std::size_t i = 0; i < cores_.size(); ++i) {
+      if (!args[i].is_none()) {
+        flux_trace_callback_input(traced_[i].channel, traced_[i].ticket);
+      }
+    }
     try {
-      cb_(*args);
+      cb_(given);
     } catch (...) {
       release();
       throw;
@@ -1584,9 +1594,16 @@ private:
   flux::detail::JoinFrames frames_;
   // What a latest input handed last or, by key, what each input holds for the sets to come.
   std::vector<nb::object> kept_;
+  // The frame each input hands next, as trace events name it.
+  struct Traced
+  {
+    const void * channel = nullptr;
+    std::uint64_t ticket = 0;
+  };
+  std::vector<Traced> traced_;
   nb::callable cb_;
   nb::object key_;
-  std::optional<flux::detail::JoinSets> sets_;
+  flux::detail::JoinSets sets_;
 };
 
 class JoinInput final : public PySource
@@ -1613,8 +1630,8 @@ public:
   {
     return &nb::cast<Subscription &>(join_->sub(i_));
   }
-  [[nodiscard]] auto timed() const -> bool override { return join_->sets().has_value(); }
-  [[nodiscard]] auto due() const -> std::int64_t override { return join_->sets()->due(); }
+  [[nodiscard]] auto timed() const -> bool override { return join_->by_key(); }
+  [[nodiscard]] auto due() const -> std::int64_t override { return join_->due(); }
   // The state's references are walked once, by its first input.
   auto traverse(visitproc visit, void * arg) const -> int override
   {
@@ -1905,7 +1922,6 @@ NB_MODULE(_flux, m)
   m.attr("DEFAULT_MAX_SUBSCRIBERS") = FLUX_DEFAULT_MAX_SUBSCRIBERS;
   m.attr("DEFAULT_TICK_NS") = FLUX_DEFAULT_TICK_NS;
   m.attr("DEFAULT_TURN_NS") = FLUX_DEFAULT_TURN_NS;
-  m.attr("MAX_JOIN_INPUTS") = flux::detail::kMaxJoinInputs;
 
   // Every error flux raises is a flux.Error, with its status; the subclasses are also the Python
   // exceptions code expects for a bad argument and a call the state does not allow.
@@ -2227,6 +2243,15 @@ NB_MODULE(_flux, m)
     "fingerprint"_a);
 
   bind_wire(m, error);
+  // Throws what the join would when it is served, at the line that makes it.
+  m.def(
+    "_check_join", [](
+                     std::size_t each, std::size_t latest, bool by_key, std::int64_t tolerance_ns,
+                     std::int64_t timeout_ns) {
+      const flux::detail::JoinSets checked(
+        each, latest, by_key, std::chrono::nanoseconds(tolerance_ns),
+        std::chrono::nanoseconds(timeout_ns));
+    });
   m.def("_callback_begin", &flux_callback_begin);
   // Without the GIL: dropping what a failed callback held may wait for its GPU work.
   m.def("_callback_end", [](bool completed) {

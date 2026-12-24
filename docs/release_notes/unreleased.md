@@ -52,8 +52,10 @@
 * `flux_wrapper`의 발행자가 `alloc`을 받는다(C++ `PublisherOptions::alloc`, Python `alloc="slot"`). `flux_wrapper::create_publisher`, `flux_wrapper::create_subscription`을 더했다
 * 콜백이 끝난 뒤 발행: C++ `PublisherOptions::commit_after_callback`, Python `Publisher(commit_after_callback=True)`를 켜면 flux executor가 실행하는 콜백 안의 발행을 그 콜백이 반환할 때 만든 순서대로 발행하고, 콜백이 예외를 던지면 발행하지 않는다. 슬롯이 모자라면 그 콜백이 붙잡은 가장 오래된 프레임을 버린다. flux가 실행하지 않는 콜백은 C++ `flux::CallbackScope`, Python `flux.callback_scope`로 범위를 연다([cpp.md](../cpp.md#콜백이-끝난-뒤-발행))
 * trace 이벤트 `commit_held`, `held_drop`을 더했다. 콜백이 끝날 때까지 붙잡은 commit과, 콜백이 실패했거나 슬롯이 모자라 버린 프레임을 알린다. 계약 번호는 3 그대로다([api.md](../api.md#trace))
-* `Join`: 콜백 없이 만든 구독 여러 개에 콜백 하나를 붙여, 모든 입력에 프레임이 있을 때 입력마다 하나씩 넘긴다. `latest`로 따로 준 입력은 소비하지 않고 가장 새 프레임을 넘긴다. stamp는 비교하지 않는다([cpp.md](../cpp.md#join), [python.md](../python.md#join))
-* `Join`이 stamp나 순번이 가까운 프레임끼리 짝을 짓는다(C++ `flux::JoinOptions`, Python `key`, `tolerance_sec`, `timeout_sec`). 빠진 프레임은 시간 제한까지만 기다리고, 발행자가 없는 입력은 기다리지 않으며, 온 프레임만으로 콜백을 실행한다([cpp.md](../cpp.md#번호로-짝짓기))
+* trace 이벤트 `commit`을 구독자를 깨우기 전에 낸다. 전에는 깨운 뒤에 내서 구독자의 `take`가 `commit`보다 먼저 기록될 수 있었다
+* trace 이벤트 `callback_input`을 더했다. `Join`이 콜백에 넘기는 프레임을 하나씩 알린다. 계약 번호는 3 그대로다([api.md](../api.md#trace))
+* `Join`: 콜백 없이 만든 구독 여러 개에 콜백 하나를 붙여, 모든 입력에 프레임이 있을 때 입력마다 하나씩 넘긴다. `JoinOptions`의 `latest`로 따로 준 입력은 소비하지 않고 가장 새 프레임을 넘긴다. stamp는 비교하지 않는다. C++ `flux::Join(each, callback, options)`와 Python `flux.Join(each, callback, options)`는 인자, `JoinOptions`의 필드, 기본값이 같고, 콜백은 프레임의 목록 하나를 받는다([cpp.md](../cpp.md#join), [python.md](../python.md#join))
+* `Join`이 stamp나 순번이 가까운 프레임끼리 짝을 짓는다(`JoinOptions`의 `key`, `tolerance`, `timeout`). 빠진 프레임은 시간 제한까지만 기다리고, 발행자가 없는 입력은 기다리지 않으며, 온 프레임만으로 콜백을 실행한다([cpp.md](../cpp.md#번호로-짝짓기))
 * C ABI의 `flux_source`에 선택 항목 `due`가 있다. 프레임이 없어도 `deliver_one`을 호출할 시각이다
 * 한 브랜치가 ROS 2 Jazzy와 Lyrical을 같은 기능으로 지원한다. Lyrical의 C++ 메시지에서 `uint8[]`은 `rosidl::Buffer`이고, `flux_wrapper`는 이것을 CPU 바이트 배열로만 다룬다([ros2_tools.md](../ros2_tools.md#메시지-타입)). `record_flux`, `play_flux`의 옵션은 설치된 rosbag2의 것이라 배포판마다 다르다([ros2_tools.md](../ros2_tools.md#flux_bag))
 
@@ -138,7 +140,7 @@
 * 소비자 스트림을 frame의 스트림 뒤에 세우기: C `flux_frame_before`, C++ `Frame::before`
 * `flux_wrapper::message_filters::Subscriber`와 `Stamped`(C++), `flux_wrapper.message_filters`(Python): flux 경로와 ROS 경로에서 같은 코드로 `message_filters`의 synchronizer에 토픽을 넣는다. Python `flux_wrapper.Subscription(max_borrow=...)`
 * Python 생성 `View.copy__()`. C++ `Schemas::Type::inline_arena`가 Frame 대신 프레임 바이트와 arena를 받는 형태
-* 콜백이 끝난 뒤 발행: C++ `PublisherOptions::commit_after_callback`, Python `Publisher(commit_after_callback=...)`, C `flux_channel_set_commit_after_callback`. C++ `flux::CallbackScope`, Python `flux.callback_scope`. Join: C++ `flux::Join`, `flux::Executor::add(Join &)`, `flux::PartitionedExecutor::add(Join &, group)`, Python `flux.Join(each, callback, latest=...)`. 번호로 짝짓기: C++ `flux::JoinOptions`, `flux::stamp_of`, `flux::Join(each, callback, options)`, Python `flux.Join(each, callback, key=..., tolerance_sec=..., timeout_sec=...)`, `flux.stamp_of`. C `flux_source.due`
+* 콜백이 끝난 뒤 발행: C++ `PublisherOptions::commit_after_callback`, Python `Publisher(commit_after_callback=...)`, C `flux_channel_set_commit_after_callback`. C++ `flux::CallbackScope`, Python `flux.callback_scope`. Join: C++ `flux::Join`, `flux::Executor::add(Join &)`, `flux::PartitionedExecutor::add(Join &, group)`, Python `flux.Join(each, callback, options)`, `flux.JoinOptions`. 번호로 짝짓기: C++ `flux::JoinOptions`, `flux::stamp_of`, Python `flux.stamp_of`. C `flux_join_*`(바인딩용). C `flux_source.due`
 
 ### 호환이 깨지는 변경
 

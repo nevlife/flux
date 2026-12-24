@@ -1079,17 +1079,22 @@ TEST_F(Gpu, AJoinKeepsItsLatestDeviceFrameThroughTheRuns)
   };
   flux::Executor ex;
   std::vector<std::array<int, 2>> runs;
-  flux::Join join({&images}, {&maps}, [&](std::vector<flux::Frame> & f) {
-    runs.push_back({read_back(f[0].device_ptr(), 64)[0], read_back(f[1].device_ptr(), 64)[63]});
-    if (runs.size() == 6) {
-      ex.cancel();
-      return;
-    }
-    if (runs.size() == 3) {
-      publish(map, 0x52);
-    }
-    publish(image, static_cast<unsigned char>(runs.size() + 1));
-  });
+  flux::JoinOptions options;
+  options.latest = {&maps};
+  flux::Join join(
+    {&images},
+    [&](std::vector<flux::Frame> & f) {
+      runs.push_back({read_back(f[0].device_ptr(), 64)[0], read_back(f[1].device_ptr(), 64)[63]});
+      if (runs.size() == 6) {
+        ex.cancel();
+        return;
+      }
+      if (runs.size() == 3) {
+        publish(map, 0x52);
+      }
+      publish(image, static_cast<unsigned char>(runs.size() + 1));
+    },
+    options);
   ex.add(join);
   publish(map, 0x50);
   publish(map, 0x51);

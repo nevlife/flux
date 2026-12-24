@@ -56,6 +56,19 @@ extern "C" void flux_trace_endpoint_init(
   endpoint_inits().push_back({endpoint, node, key, signpost, fingerprint, role, lang});
 }
 
+// The frames traced as a join callback's inputs on this thread, since last asked.
+using Inputs = std::vector<std::pair<const void *, std::uint64_t>>;
+auto callback_inputs() -> Inputs &
+{
+  thread_local Inputs v;
+  return v;
+}
+
+extern "C" void flux_trace_callback_input(const void * channel, std::uint64_t ticket)
+{
+  callback_inputs().emplace_back(channel, ticket);
+}
+
 namespace
 {
 
@@ -112,6 +125,7 @@ protected:
 
   void SetUp() override
   {
+    callback_inputs().clear();
     node_ = std::make_shared<rclcpp::Node>("flux_test");
     ex_.emplace();
   }
@@ -789,6 +803,18 @@ TEST_F(Ros, AnExplicitScopeInsideAFluxCallbackJoinsItsScope)
   EXPECT_EQ(take_all(seen), std::vector<std::string>{"a"});
 }
 
+// In a join's callback: its inputs were traced as the frames it got, and nothing else was.
+void expect_traced(const std::vector<flux::Frame> & frames)
+{
+  Inputs got;
+  for (const flux::Frame & f : frames) {
+    if (f) {
+      got.emplace_back(f.trace_channel(), f.ticket());
+    }
+  }
+  EXPECT_EQ(std::exchange(callback_inputs(), {}), got);
+}
+
 // Records each run's frames as text, under a lock: the test reads them on its own thread.
 struct Runs
 {
@@ -798,6 +824,7 @@ struct Runs
   auto callback() -> flux::Join::Callback
   {
     return [this](std::vector<flux::Frame> & frames) {
+      expect_traced(frames);
       std::vector<std::string> run;
       run.reserve(frames.size());
       for (const flux::Frame & f : frames) {
@@ -909,6 +936,13 @@ TEST_F(Ros, AJoinWhoseCallbackThrowsStartsFromTheNextFrames)
 
 // A pose at 100 Hz beside a camera at 30 Hz: each image runs once, with the newest pose, which may
 // come again; nothing runs before the pose has a first frame.
+auto with_latest(std::vector<flux::Subscription *> latest) -> flux::JoinOptions
+{
+  flux::JoinOptions o;
+  o.latest = std::move(latest);
+  return o;
+}
+
 TEST_F(Ros, AJoinWithALatestInputRunsOnEveryFrameOfTheOthers)
 {
   flux::Publisher pa(*node_, topic("joinl_a"), slots(kSlot, kSlots));
@@ -916,7 +950,7 @@ TEST_F(Ros, AJoinWithALatestInputRunsOnEveryFrameOfTheOthers)
   flux::Subscription a(*node_, topic("joinl_a"), 4, nullptr, {});
   flux::Subscription pose(*node_, topic("joinl_p"), 4, nullptr, {});
   Runs runs;
-  flux::Join join({&a}, {&pose}, runs.callback());
+  flux::Join join({&a}, runs.callback(), with_latest({&pose}));
   ex_->add(join);
   const Spinning spin{*ex_};
   ASSERT_EQ(pa.publish("a0", 2), flux::Published::Ok);
@@ -956,9 +990,9 @@ TEST_F(Ros, AJoinRefusesInputsItCannotServe)
   EXPECT_THROW(flux::Join({&a, &a}, none), flux::Error);
   EXPECT_THROW(flux::Join({&a, nullptr}, none), flux::Error);
   EXPECT_THROW(flux::Join({&a, &with_cb}, none), flux::Error);
-  EXPECT_THROW(flux::Join({}, {&a, &b}, none), flux::Error);
-  EXPECT_THROW(flux::Join({&a, &b}, {&b}, none), flux::Error);
-  EXPECT_THROW(flux::Join({&a}, {&with_cb}, none), flux::Error);
+  EXPECT_THROW(flux::Join({}, none, with_latest({&a, &b})), flux::Error);
+  EXPECT_THROW(flux::Join({&a, &b}, none, with_latest({&b})), flux::Error);
+  EXPECT_THROW(flux::Join({&a}, none, with_latest({&with_cb})), flux::Error);
   EXPECT_NO_THROW(flux::Join({&a, &b}, none));
   const auto key = [](const flux::Frame &) { return std::uint64_t{0}; };
   EXPECT_THROW(flux::Join({&a}, none, paired(key, 1ms)), flux::Error);
@@ -1014,6 +1048,7 @@ protected:
     join_ = std::make_unique<flux::Join>(
       std::vector<flux::Subscription *>{a_.get(), b_.get()},
       [this](std::vector<flux::Frame> & frames) {
+        expect_traced(frames);
         const std::lock_guard<std::mutex> l(m_);
         runs_.push_back({name_of(frames[0]), name_of(frames[1])});
         at_.push_back(std::chrono::steady_clock::now());
@@ -1131,19 +1166,22 @@ TEST_F(JoinByKey, DoesNotWaitForAnInputWithNoPublisher)
   EXPECT_EQ(runs(), (Pairs{{"1", "1"}, {"2", "-"}, {"3", "3"}}));
 }
 
-// Both start over: the frame that comes while the other input is still ahead is taken as late.
+// Both start over: frames that come while the other input is still ahead are taken as late.
 TEST_F(JoinByKey, FollowsNumbersThatStartOver)
 {
   join("jk5", 200ms);
   const Spinning spin{*ex_};
-  send(pa_, "5");
-  send(pb_, "5");
+  send(pa_, "1000000");
+  send(pb_, "1000000");
   ASSERT_TRUE(ran(1));
-  for (const char * n : {"1", "2", "3"}) {
-    send(pa_, n);
-    send(pb_, n);
-  }
-  ASSERT_TRUE(eventually([&] { return runs().back() == (std::vector<std::string>{"3", "3"}); }));
+  int n = 0;
+  ASSERT_TRUE(eventually([&] {
+    ++n;
+    send(pa_, std::to_string(n));
+    send(pb_, std::to_string(n));
+    const Pairs r = runs();
+    return r.size() > 1 && r.back()[0] == r.back()[1];
+  }));
 }
 
 // Sets are 100 apart and the inputs up to 10: b first, a first, one side missing, then a frame
