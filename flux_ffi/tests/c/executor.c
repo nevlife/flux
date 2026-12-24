@@ -40,7 +40,8 @@ static void drop_ctx(void * ctx)
 
 static flux_source source(source_ctx * s)
 {
-  flux_source src = {sizeof(flux_source), s, attach, deliver_one, channel, drop_ctx, NULL, NULL};
+  flux_source src = {
+    sizeof(flux_source), s, attach, deliver_one, channel, drop_ctx, NULL, NULL, NULL};
   return src;
 }
 
@@ -117,6 +118,13 @@ static void a_failing_attach_ends_the_spin(void)
   flux_executor_free(ex);
 }
 
+static int64_t never_called(void * ctx)
+{
+  (void)ctx;
+  CHECK(false);
+  return -1;
+}
+
 // A source is read up to its size: a newer header's unknown bytes must be zero, and a refusal
 // drops it once its size reaches drop.
 static void a_source_is_read_up_to_its_size(void)
@@ -136,12 +144,53 @@ static void a_source_is_read_up_to_its_size(void)
   big.newer = 1;
   CHECK(flux_executor_add(ex, &big.src, 0) == FLUX_UNSUPPORTED);
   CHECK(s.dropped == 1);
+  // A caller built before `due` ends there, and what lies past its struct is not read.
+  flux_source older = source(&s);
+  older.due = never_called;
+  older.size = offsetof(flux_source, due);
+  size_t n = 0;
+  CHECK(flux_executor_add(ex, &older, 0) == FLUX_OK);
+  CHECK(flux_executor_dispatch(ex, &n) == FLUX_OK);
   flux_source small = source(&s);
   small.size = 4;
   CHECK(flux_executor_add(ex, &small, 0) == FLUX_UNSUPPORTED);
   CHECK(s.dropped == 1);  // too small to reach its drop
   flux_executor_free(ex);
   flux_channel_free(s.ch);
+}
+
+static int64_t due_at = -1;
+
+static int64_t due(void * ctx)
+{
+  (void)ctx;
+  return due_at;
+}
+
+static int32_t deliver_due(void * ctx)
+{
+  (void)ctx;
+  due_at = -1;
+  return 1;
+}
+
+// A negative time is none; a time past runs the source with no frame and no channel.
+static void a_due_source_runs_without_a_frame(void)
+{
+  flux_executor * ex = test_executor();
+  source_ctx s = {NULL, 0, 0, 0};
+  flux_source src = source(&s);
+  src.due = due;
+  src.deliver_one = deliver_due;
+  CHECK(test_add(ex, src, 0) == FLUX_OK);
+  size_t n = 1;
+  CHECK(flux_executor_dispatch(ex, &n) == FLUX_OK && n == 0);
+  due_at = 0;
+  CHECK(flux_executor_ready(ex));
+  CHECK(flux_executor_wait_for_work(ex, -1) == FLUX_OK);
+  CHECK(flux_executor_dispatch(ex, &n) == FLUX_OK && n == 1);
+  CHECK(!flux_executor_ready(ex));
+  flux_executor_free(ex);
 }
 
 typedef struct
@@ -209,6 +258,7 @@ int main(void)
   a_failing_attach_ends_the_spin();
   a_failed_add_drops_the_source();
   a_source_is_read_up_to_its_size();
+  a_due_source_runs_without_a_frame();
   a_commit_after_callback_waits_for_its_callback();
   printf("ok\n");
   return 0;

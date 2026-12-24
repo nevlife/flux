@@ -50,6 +50,11 @@ pub trait Source: Send {
     fn watch(&self) -> Option<&PublisherWatch> {
         None
     }
+    /// `CLOCK_MONOTONIC` ns at which `deliver_one` is called even with no frame ready: the wait
+    /// ends then, and a time already past asks for a call now. None for no such time.
+    fn due(&self) -> Option<u64> {
+        None
+    }
     /// The endpoint handle trace events name this source by (`flux_trace_endpoint_init`).
     fn endpoint(&self) -> *const c_void {
         ptr::null()
@@ -346,6 +351,8 @@ struct Entry<'a> {
     seq: u32,
     probed: bool,
     blocked: bool,
+    /// The last visit of this pass delivered nothing: a time still past does not ask again.
+    idle: bool,
     /// When `attach` was last asked while no publisher had ever come up.
     asked_ns: Option<u64>,
 }
@@ -397,6 +404,10 @@ fn park_target(e: &Entry<'_>) -> Option<(Arc<dyn Parked>, u32)> {
             unattached_watch(e).map(|w| (Arc::clone(w.signpost()) as Arc<dyn Parked>, w.armed()))
         }
     }
+}
+
+fn overdue(e: &Entry<'_>) -> bool {
+    e.src.due().is_some_and(|t| t <= sys::monotonic_ns())
 }
 
 fn detach(e: &mut Entry<'_>) {
@@ -471,6 +482,7 @@ impl<'a> Executor<'a> {
             seq: 0,
             probed: false,
             blocked: false,
+            idle: false,
             asked_ns: None,
         });
         self.order = (0..self.entries.len()).collect();
@@ -499,7 +511,7 @@ impl<'a> Executor<'a> {
     }
 
     /// Work a `wait_for_work(0)` would find, read without a syscall: a frame or an attach since the
-    /// last pass sampled, or a pass that ran out of budget.
+    /// last pass sampled, a source past its `due`, or a pass that ran out of budget.
     pub fn ready(&self) -> bool {
         self.more
             || self.a_source_moved()
@@ -507,6 +519,7 @@ impl<'a> Executor<'a> {
                 Some(b) => b.sh.wake_word().load(Ordering::Acquire) != e.seq, // order: wakeup
                 None => unattached_watch(e).is_some_and(|w| w.epoch() != w.armed()),
             })
+            || self.entries.iter().any(overdue)
     }
 
     /// The last pass ran out of budget, not of frames: skip the next wait.
@@ -539,6 +552,7 @@ impl<'a> Executor<'a> {
         for e in &mut self.entries {
             e.probed = false;
             e.blocked = false;
+            e.idle = false;
             if e.src.channel().is_none() {
                 detach(e);
                 // With no publisher ever up, only another layout's could change the answer, and an
@@ -593,6 +607,7 @@ impl<'a> Executor<'a> {
                 (c.trace_handle(), c.trace_segment())
             }));
             dispatched += usize::from(delivered);
+            e.idle = !delivered;
             // Read after delivery: a re-attach inside deliver_one replaces the channel.
             match e.src.channel() {
                 None => {
@@ -632,6 +647,7 @@ impl<'a> Executor<'a> {
             let e = &self.entries[i];
             // An unprobed entry goes without asking: only take notices a replaced segment.
             !e.blocked && e.src.channel().is_some_and(|ch| !e.probed || ch.ready())
+                || !e.idle && overdue(e)
         })
     }
 
@@ -645,10 +661,27 @@ impl<'a> Executor<'a> {
         })
     }
 
+    /// `timeout_ns` (negative: none) cut to the earliest `due`.
+    fn until_due(&self, timeout_ns: i64) -> i64 {
+        let Some(due) = self.entries.iter().filter_map(|e| e.src.due()).min() else {
+            return timeout_ns;
+        };
+        let left = i64::try_from(due.saturating_sub(sys::monotonic_ns())).unwrap_or(i64::MAX);
+        if timeout_ns < 0 {
+            left
+        } else {
+            left.min(timeout_ns)
+        }
+    }
+
     /// Waits on every bound word at the seq the last pass sampled, so a frame that came after the
     /// sample ends the wait at once. Must never overlap `dispatch`. `timeout_ns` < 0 waits forever.
     pub fn wait_for_work(&mut self, timeout_ns: i64) -> Result<()> {
-        let timeout_ns = if self.a_source_moved() { 0 } else { timeout_ns };
+        let timeout_ns = if self.a_source_moved() {
+            0
+        } else {
+            self.until_due(timeout_ns)
+        };
         let id = Arc::as_ptr(&self.ctl).cast::<c_void>();
         let woke = if self.parked {
             let sources = self.park()?;

@@ -654,6 +654,8 @@ def test_a_join_refuses_inputs_it_cannot_serve(node):
         flux.Join([a, a], print)
     with pytest.raises(flux.InvalidArgument):
         flux.Join([a, with_cb], print)
+    with pytest.raises(flux.InvalidArgument, match="2 to 16"):
+        flux.Join([flux.Subscription(node, topic(f"join_r_{i}")) for i in range(17)], print)
     with pytest.raises(TypeError):
         flux.Join([a, b], None)
 
@@ -745,3 +747,108 @@ def test_a_join_refuses_latest_inputs_alone_and_one_that_is_also_consumed(node):
         flux.Join([a, b], print, latest=[b])
     with pytest.raises(flux.InvalidArgument):
         flux.Join(a, print)
+
+
+def join_by_key(node, name, timeout_sec, runs, key=lambda f: int(bytes(f)), tolerance_sec=0):
+    pubs = [flux.Publisher(node, topic(f"{name}_{k}"), **SMALL) for k in "ab"]
+    subs = [flux.Subscription(node, p.topic_name, qos=flux.QoS(depth=4)) for p in pubs]
+    ex = flux.Executor()
+
+    def record(*frames):
+        runs.append(tuple(f if f is None else bytes(f) for f in frames))
+
+    ex.add(flux.Join(subs, record, key=key, tolerance_sec=tolerance_sec, timeout_sec=timeout_sec))
+    return pubs, ex
+
+
+def test_a_join_by_key_stays_paired_past_a_missing_frame(node):
+    runs = []
+    (pa, pb), ex = join_by_key(node, "joink", 60, runs)
+    for n in (b"1", b"2", b"3"):
+        pa.publish(n)
+    pb.publish(b"1")
+    pb.publish(b"3")
+    assert spin_until(ex, lambda: len(runs) == 3)
+    assert runs == [(b"1", b"1"), (b"2", None), (b"3", b"3")]
+
+
+@pytest.mark.parametrize("with_node", [False, True])
+def test_a_join_by_key_runs_at_its_timeout_and_drops_the_late_frame(node, with_node):
+    runs = []
+    (pa, pb), ex = join_by_key(node, f"joinkt{with_node:d}", 0.2, runs)
+    if with_node:
+        ex.add_node(node)
+    sent = time.monotonic()
+    pa.publish(b"1")
+    assert spin_until(ex, lambda: runs)
+    assert 0.2 <= time.monotonic() - sent < 1
+    pb.publish(b"1")
+    pa.publish(b"2")
+    pb.publish(b"2")
+    assert spin_until(ex, lambda: len(runs) == 2)
+    assert runs == [(b"1", None), (b"2", b"2")]
+
+
+def test_a_join_by_key_does_not_wait_for_an_input_with_no_publisher(node):
+    runs = []
+    pubs, ex = join_by_key(node, "joinkg", 60, runs)
+    pubs[0].publish(b"1")
+    pubs[1].publish(b"1")
+    assert spin_until(ex, lambda: runs)
+    del pubs[1]
+    pubs[0].publish(b"2")
+    assert spin_until(ex, lambda: len(runs) == 2)
+    assert runs[1] == (b"2", None)
+
+
+def test_a_join_by_key_pairs_within_the_tolerance_and_drops_a_frame_with_no_key(node):
+    runs = []
+    (pa, pb), ex = join_by_key(
+        node,
+        "joinkw",
+        60,
+        runs,
+        key=lambda f: None if bytes(f) == b"?" else int(bytes(f)),
+        tolerance_sec=10e-9,
+    )
+    pa.publish(b"?")
+    pa.publish(b"100")
+    pb.publish(b"93")
+    pa.publish(b"200")
+    pb.publish(b"211")
+    pa.publish(b"300")
+    assert spin_until(ex, lambda: len(runs) == 3)
+    assert runs == [(b"100", b"93"), (b"200", None), (None, b"211")]
+
+
+def test_a_join_by_key_with_no_timeout_waits_for_a_live_publisher(node):
+    runs = []
+    pubs, ex = join_by_key(node, "joinkn", None, runs)
+    pubs[0].publish(b"1")
+    assert not spin_until(ex, lambda: runs, limit=0.3)
+    del pubs[1]
+    assert spin_until(ex, lambda: runs)
+    assert runs == [(b"1", None)]
+
+
+def test_stamp_of_needs_an_adapter_with_a_header():
+    with pytest.raises(TypeError, match="header"):
+        flux.stamp_of(type("Bare", (), {"View": object}))
+
+
+def test_a_join_by_key_refuses_what_it_cannot_pair_by(node):
+    a, b, c = (flux.Subscription(node, topic(f"joink_r_{k}")) for k in "abc")
+    with pytest.raises(flux.InvalidArgument):
+        flux.Join([a, b], print, tolerance_sec=1)
+    with pytest.raises(flux.InvalidArgument):
+        flux.Join([a, b], print, timeout_sec=1)
+    with pytest.raises(flux.InvalidArgument):
+        flux.Join([a, b], print, key=int, tolerance_sec=-1)
+    with pytest.raises(flux.InvalidArgument):
+        flux.Join([a, b], print, latest=c, key=int, timeout_sec=1)
+    with pytest.raises(TypeError):
+        flux.Join([a, b], print, key=1, timeout_sec=1)
+    (pa, _), ex = join_by_key(node, "joink_neg", 1, [], key=lambda f: -1)
+    pa.publish(b"1")
+    with pytest.raises(TypeError, match="key"):
+        ex.spin()

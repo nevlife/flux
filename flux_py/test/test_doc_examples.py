@@ -223,6 +223,63 @@ def test_partitioned(node, capsys):
     assert "camera 64 bytes" in capsys.readouterr().out
 
 
+def test_join_by_key(node, Image, capsys):  # noqa: N803
+    publisher = feed(node, "left/image", Image)
+
+    # [doc:py_join_by_key]
+    def on_images(left, right):
+        for name, frame in (("left", left), ("right", right)):
+            print(name, "missing" if frame is None else Image.View(frame).width)
+
+    left = flux.Subscription(node, "left/image", fingerprint=Image.FINGERPRINT__)
+    right = flux.Subscription(node, "right/image", fingerprint=Image.FINGERPRINT__)
+    join = flux.Join(
+        [left, right],
+        on_images,
+        key=flux.stamp_of(Image),
+        tolerance_sec=0.01,
+        timeout_sec=0.05,
+    )
+
+    ex = flux.Executor()
+    ex.add(join)
+    ex.spin()
+    # [doc:/py_join_by_key]
+
+    publisher.join()
+    assert "left 640\nright missing" in capsys.readouterr().out
+
+
+def test_join_by_count(node):
+    pubs = [flux.Publisher(node, topic, aux_size=8) for topic in ("a", "b")]
+    left, right = (flux.Subscription(node, topic) for topic in ("a", "b"))
+    ex = flux.Executor()
+    sets = []
+
+    def on_frames(*frames):
+        sets.append([None if f is None else count_of(f) for f in frames])
+        if len(sets) == 2:
+            ex.cancel()
+
+    # [doc:py_join_count]
+    def count_of(frame):
+        if frame.aux.nbytes != 8:
+            return None
+        return int(frame.aux.view(np.uint64)[0])
+
+    join = flux.Join([left, right], on_frames, key=count_of, timeout_sec=0.05)
+    # [doc:/py_join_count]
+
+    for pub, count in ((pubs[0], 1), (pubs[0], 2), (pubs[1], 2)):
+        loan = pub.loan((1,), "uint8")
+        loan.aux.view(np.uint64)[0] = count
+        loan.aux_len = 8
+        assert loan.commit()
+    ex.add(join)
+    ex.spin()
+    assert sets == [[1, None], [2, 2]]
+
+
 def test_message_filters(node, Image, capsys):  # noqa: N803
     publishers = [feed(node, "left/image", Image), feed(node, "right/image", Image)]
 

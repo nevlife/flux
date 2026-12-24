@@ -87,6 +87,7 @@ __all__ = [
     "read_channel_stats",
     "gpu_fingerprint",
     "ros_type_of",
+    "stamp_of",
 ]
 
 # 0: the slot of the fingerprint's generated type (its scalar block, SLOT_STRING_BYTES for its
@@ -436,24 +437,48 @@ class Subscription(_flux._Subscription):
         )
 
 
+def stamp_of(adapter):
+    """A Join key: the header stamp, in ns, of a frame of `adapter`, a flux_gen adapter with a
+    header. None when it does not read or is negative."""
+    if not hasattr(adapter.View, "header__stamp"):
+        raise TypeError("flux: stamp_of needs an adapter with a std_msgs/Header `header`")
+
+    def key(frame):
+        try:
+            sec, nanosec = adapter.View(frame).header__stamp
+        except ValueError:
+            return None
+        return None if sec < 0 else sec * 1_000_000_000 + nanosec
+
+    return key
+
+
 class Join:
     """One callback over several subscriptions made without a callback.
 
     callback(*frames) gets one frame of each: first those of `each`, then those of `latest`, in
     their order. Both take one subscription or several. The frames of `each` decide when it runs,
     once per set: of every one the oldest it has not run with. Of a `latest` input it gets the
-    newest, which may come in several runs and starts none; the first run waits for it. No stamps
-    are compared. An executor serves all inputs on one thread: give the Join to Executor.add() or
+    newest, which may come in several runs and starts none; the first run waits for it.
+
+    Frames are paired in the order they came, so once an input misses one, every later set is off.
+    With `key` they are paired by number: key(frame) is an int, a stamp in ns (stamp_of) or a
+    count, growing on every input; None drops the frame. A set is the frames up to tolerance_sec
+    past its smallest key. It runs once each input has sent its frame or a later one or has no
+    publisher, at the latest timeout_sec (None or negative: no limit) after its first publish. The
+    callback gets None for a missing frame; a late one is dropped. Not with `latest`.
+
+    An executor serves all inputs on one thread: give the Join to Executor.add() or
     PartitionedExecutor.add(), and its subscriptions to nothing else.
     """
 
-    def __init__(self, each, callback, *, latest=()):
+    def __init__(self, each, callback, *, latest=(), key=None, tolerance_sec=0, timeout_sec=None):
         each = _as_tuple(each)
         subs = each + _as_tuple(latest)
         if not each:
             raise InvalidArgument("flux: a join needs an input that is not latest")
-        if len(subs) < 2:
-            raise InvalidArgument("flux: a join has at least two inputs")
+        if not 2 <= len(subs) <= _flux.MAX_JOIN_INPUTS:
+            raise InvalidArgument(f"flux: a join has 2 to {_flux.MAX_JOIN_INPUTS} inputs")
         if len({id(s) for s in subs}) != len(subs):
             raise InvalidArgument("flux: a join's input is given twice")
         for sub in subs:
@@ -465,9 +490,22 @@ class Join:
                 )
         if not callable(callback):
             raise TypeError("flux: callback must be callable")
+        if tolerance_sec < 0:
+            raise InvalidArgument("flux: a join's tolerance_sec is zero or more")
+        timed = timeout_sec is not None and timeout_sec >= 0
+        if key is None:
+            if timed or tolerance_sec > 0:
+                raise InvalidArgument("flux: a join's tolerance_sec and timeout_sec need a key")
+        elif not callable(key):
+            raise TypeError("flux: key must be callable")
+        elif len(each) != len(subs):
+            raise InvalidArgument("flux: a join by key has no latest input")
         self.subscriptions = subs
         self._consumed = len(each)
         self.callback = callback
+        self._key = key
+        self._tolerance_ns = round(tolerance_sec * 1e9)
+        self._timeout_ns = round(timeout_sec * 1e9) if timed else -1
 
 
 def create_publisher(node, topic, *, fingerprint=NO_SCHEMA, **options):
@@ -854,7 +892,15 @@ def _inputs(source):
 
 def _add_to(ex, source, priority):
     if isinstance(source, Join):
-        ex.add_join(list(source.subscriptions), source._consumed, source.callback, priority)
+        ex.add_join(
+            list(source.subscriptions),
+            source._consumed,
+            source.callback,
+            source._key,
+            source._tolerance_ns,
+            source._timeout_ns,
+            priority,
+        )
     else:
         ex.add(source, source.callback, priority)
 

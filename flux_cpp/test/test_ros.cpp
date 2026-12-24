@@ -935,6 +935,17 @@ TEST_F(Ros, AJoinWithALatestInputRunsOnEveryFrameOfTheOthers)
   EXPECT_EQ(runs.get(), (Pairs{{"a0", "p1"}, {"a1", "p3"}, {"a2", "p3"}}));
 }
 
+auto paired(
+  decltype(flux::JoinOptions::key) key, std::chrono::nanoseconds timeout,
+  std::chrono::nanoseconds tolerance = 0ns) -> flux::JoinOptions
+{
+  flux::JoinOptions o;
+  o.key = std::move(key);
+  o.tolerance = tolerance;
+  o.timeout = timeout;
+  return o;
+}
+
 TEST_F(Ros, AJoinRefusesInputsItCannotServe)
 {
   flux::Subscription a(*node_, topic("join5_a"), 4, nullptr, {});
@@ -949,6 +960,255 @@ TEST_F(Ros, AJoinRefusesInputsItCannotServe)
   EXPECT_THROW(flux::Join({&a, &b}, {&b}, none), flux::Error);
   EXPECT_THROW(flux::Join({&a}, {&with_cb}, none), flux::Error);
   EXPECT_NO_THROW(flux::Join({&a, &b}, none));
+  const auto key = [](const flux::Frame &) { return std::uint64_t{0}; };
+  EXPECT_THROW(flux::Join({&a}, none, paired(key, 1ms)), flux::Error);
+  EXPECT_THROW(flux::Join({&a, &b}, none, paired(nullptr, 1ms)), flux::Error);
+  EXPECT_THROW(flux::Join({&a, &b}, none, paired(nullptr, -1ms, 1ms)), flux::Error);
+  EXPECT_THROW(flux::Join({&a, &b}, none, paired(key, 1ms, -1ms)), flux::Error);
+  EXPECT_NO_THROW(flux::Join({&a, &b}, none, paired(key, 0ms)));
+}
+
+// As many inputs as a join takes, one of them silent; one more is refused.
+TEST_F(Ros, AJoinTakesSixteenInputs)
+{
+  std::vector<std::unique_ptr<flux::Publisher>> pubs;
+  std::vector<std::unique_ptr<flux::Subscription>> subs;
+  std::vector<flux::Subscription *> each;
+  for (std::size_t i = 0; i < 17; ++i) {
+    const std::string t = topic(("join16_" + std::to_string(i)).c_str());
+    pubs.push_back(std::make_unique<flux::Publisher>(*node_, t, slots(kSlot, kSlots)));
+    subs.push_back(
+      std::make_unique<flux::Subscription>(*node_, t, 4, nullptr, flux::SubscriptionOptions{}));
+    each.push_back(subs.back().get());
+  }
+  const flux::JoinOptions by = paired([](const flux::Frame &) { return std::uint64_t{1}; }, 30ms);
+  Runs runs;
+  EXPECT_THROW(flux::Join(each, runs.callback()), flux::Error);
+  EXPECT_THROW(flux::Join(each, runs.callback(), by), flux::Error);
+  each.pop_back();
+  flux::Join join(each, runs.callback(), by);
+  ex_->add(join);
+  const Spinning spin{*ex_};
+  std::vector<std::string> sent(16);
+  for (std::size_t i = 0; i < 15; ++i) {
+    sent[i] = std::to_string(i);
+    ASSERT_EQ(pubs[i]->publish(sent[i].data(), sent[i].size()), flux::Published::Ok);
+  }
+  ASSERT_TRUE(eventually([&] { return runs.count() == 1; }));
+  EXPECT_EQ(runs.get(), Pairs{sent});
+}
+
+// Two inputs whose frames are a number, paired by it; a missing frame records as "-".
+class JoinByKey : public Ros
+{
+protected:
+  void join(
+    const char * name, std::chrono::milliseconds timeout, std::chrono::nanoseconds tolerance = 0ns)
+  {
+    const std::string a = topic((std::string(name) + "_a").c_str());
+    const std::string b = topic((std::string(name) + "_b").c_str());
+    pa_ = std::make_unique<flux::Publisher>(*node_, a, slots(kSlot, 8));
+    pb_ = std::make_unique<flux::Publisher>(*node_, b, slots(kSlot, 8));
+    a_ = std::make_unique<flux::Subscription>(*node_, a, 4, nullptr, flux::SubscriptionOptions{});
+    b_ = std::make_unique<flux::Subscription>(*node_, b, 4, nullptr, flux::SubscriptionOptions{});
+    join_ = std::make_unique<flux::Join>(
+      std::vector<flux::Subscription *>{a_.get(), b_.get()},
+      [this](std::vector<flux::Frame> & frames) {
+        const std::lock_guard<std::mutex> l(m_);
+        runs_.push_back({name_of(frames[0]), name_of(frames[1])});
+        at_.push_back(std::chrono::steady_clock::now());
+        if (runs_.back()[0] == throw_on_) {
+          throw std::logic_error("callback");
+        }
+      },
+      paired(
+        [](const flux::Frame & f) -> std::optional<std::uint64_t> {
+          const std::string t = text(f);
+          return t == "?" ? std::nullopt : std::optional<std::uint64_t>(std::stoull(t));
+        },
+        timeout, tolerance));
+    ex_->add(*join_);
+  }
+  void TearDown() override { ex_.reset(); }
+
+  static auto name_of(const flux::Frame & f) -> std::string { return f ? text(f) : "-"; }
+  static void send(const std::unique_ptr<flux::Publisher> & p, const std::string & n)
+  {
+    ASSERT_EQ(p->publish(n.data(), n.size()), flux::Published::Ok);
+  }
+  auto runs() -> Pairs
+  {
+    const std::lock_guard<std::mutex> l(m_);
+    return runs_;
+  }
+  auto ran(std::size_t n, std::chrono::milliseconds limit = 2000ms) -> bool
+  {
+    return eventually([&] { return runs().size() >= n; }, limit);
+  }
+
+  std::unique_ptr<flux::Publisher> pa_, pb_;
+  std::unique_ptr<flux::Subscription> a_, b_;
+  std::unique_ptr<flux::Join> join_;
+  std::mutex m_;
+  Pairs runs_;
+  std::vector<std::chrono::steady_clock::time_point> at_;
+  std::string throw_on_;
+  // The executor looks again every 100 ms: a run in less was woken for.
+  static constexpr auto kNoRescan = 80ms;
+};
+
+// b never sends 2: its 3 says so, long before the timeout.
+TEST_F(JoinByKey, StaysPairedPastAMissingFrame)
+{
+  join("jk1", 60s);
+  const Spinning spin{*ex_};
+  for (const char * n : {"1", "2", "3"}) {
+    send(pa_, n);
+  }
+  send(pb_, "1");
+  send(pb_, "3");
+  ASSERT_TRUE(ran(3));
+  EXPECT_EQ(runs(), (Pairs{{"1", "1"}, {"2", "-"}, {"3", "3"}}));
+}
+
+TEST_F(JoinByKey, RunsWithWhatCameAtTheTimeoutAndDropsTheLateFrame)
+{
+  join("jk2", 30ms);
+  const Spinning spin{*ex_};
+  const auto sent = std::chrono::steady_clock::now();
+  send(pa_, "1");
+  ASSERT_TRUE(ran(1));
+  EXPECT_GE(at_[0] - sent, 30ms);
+  EXPECT_LT(at_[0] - sent, kNoRescan);
+  send(pb_, "1");
+  send(pa_, "2");
+  send(pb_, "2");
+  ASSERT_TRUE(ran(2));
+  EXPECT_EQ(runs(), (Pairs{{"1", "-"}, {"2", "2"}}));
+}
+
+// b's 3 completes the set of 2 and is then itself what waits, with no publish left to wake for.
+TEST_F(JoinByKey, TheFrameThatPassedASetIsTimedNext)
+{
+  join("jk7", 30ms);
+  send(pa_, "1");
+  send(pa_, "2");
+  send(pb_, "1");
+  send(pb_, "3");
+  const Spinning spin{*ex_};
+  ASSERT_TRUE(ran(3));
+  EXPECT_LT(at_[2] - at_[0], kNoRescan);
+  EXPECT_EQ(runs(), (Pairs{{"1", "1"}, {"2", "-"}, {"-", "3"}}));
+}
+
+// The timeout counts from the publish, so sets that waited together are not timed one by one.
+TEST_F(JoinByKey, FramesAlreadyPastTheTimeoutRunAtOnce)
+{
+  join("jk3", 500ms);
+  for (const char * n : {"1", "2", "3", "4"}) {
+    send(pa_, n);
+  }
+  std::this_thread::sleep_for(500ms);
+  const Spinning spin{*ex_};
+  EXPECT_TRUE(ran(4, 400ms));
+}
+
+TEST_F(JoinByKey, DoesNotWaitForAnInputWithNoPublisher)
+{
+  join("jk4", 60s);
+  const Spinning spin{*ex_};
+  send(pa_, "1");
+  send(pb_, "1");
+  ASSERT_TRUE(ran(1));
+  pb_.reset();
+  send(pa_, "2");
+  ASSERT_TRUE(ran(2, kNoRescan));
+  pb_ = std::make_unique<flux::Publisher>(*node_, b_->topic_name(), slots(kSlot, 8));
+  ASSERT_TRUE(eventually([&] { return pb_->subscriber_count() == 1; }));
+  send(pb_, "3");
+  send(pa_, "3");
+  ASSERT_TRUE(ran(3));
+  EXPECT_EQ(runs(), (Pairs{{"1", "1"}, {"2", "-"}, {"3", "3"}}));
+}
+
+// Both start over: the frame that comes while the other input is still ahead is taken as late.
+TEST_F(JoinByKey, FollowsNumbersThatStartOver)
+{
+  join("jk5", 200ms);
+  const Spinning spin{*ex_};
+  send(pa_, "5");
+  send(pb_, "5");
+  ASSERT_TRUE(ran(1));
+  for (const char * n : {"1", "2", "3"}) {
+    send(pa_, n);
+    send(pb_, n);
+  }
+  ASSERT_TRUE(eventually([&] { return runs().back() == (std::vector<std::string>{"3", "3"}); }));
+}
+
+// Sets are 100 apart and the inputs up to 10: b first, a first, one side missing, then a frame
+// late for the set its key is near.
+TEST_F(JoinByKey, PairsKeysWithinTheTolerance)
+{
+  join("jk8", 30ms, 10ns);
+  const Spinning spin{*ex_};
+  send(pa_, "100");
+  send(pb_, "93");
+  ASSERT_TRUE(ran(1));
+  send(pa_, "200");
+  send(pb_, "210");
+  ASSERT_TRUE(ran(2));
+  send(pa_, "300");
+  send(pb_, "311");
+  ASSERT_TRUE(ran(4));
+  send(pa_, "400");
+  ASSERT_TRUE(ran(5));
+  send(pb_, "408");
+  send(pa_, "500");
+  send(pb_, "500");
+  ASSERT_TRUE(ran(6));
+  EXPECT_EQ(
+    runs(),
+    (Pairs{
+      {"100", "93"}, {"200", "210"}, {"300", "-"}, {"-", "311"}, {"400", "-"}, {"500", "500"}}));
+}
+
+TEST_F(JoinByKey, AFrameWithNoKeyIsDropped)
+{
+  join("jk9", 60s);
+  const Spinning spin{*ex_};
+  send(pa_, "?");
+  send(pa_, "1");
+  send(pb_, "1");
+  ASSERT_TRUE(ran(1));
+  EXPECT_EQ(runs(), (Pairs{{"1", "1"}}));
+}
+
+// With no timeout a set waits for a live input, and not for one whose publisher goes meanwhile.
+TEST_F(JoinByKey, WithNoTimeoutItWaitsAsLongAsThePublisherIsThere)
+{
+  join("jk10", -1ms);
+  const Spinning spin{*ex_};
+  send(pa_, "1");
+  std::this_thread::sleep_for(300ms);
+  EXPECT_TRUE(runs().empty());
+  pb_.reset();
+  ASSERT_TRUE(ran(1));
+  EXPECT_EQ(runs(), (Pairs{{"1", "-"}}));
+}
+
+TEST_F(JoinByKey, ACallbackThatThrowsUsedItsFrames)
+{
+  join("jk6", 60s);
+  throw_on_ = "1";
+  send(pa_, "1");
+  send(pb_, "1");
+  EXPECT_THROW(ex_->spin(), std::logic_error);
+  send(pa_, "2");
+  send(pb_, "2");
+  const Spinning spin{*ex_};
+  ASSERT_TRUE(ran(2));
+  EXPECT_EQ(runs(), (Pairs{{"1", "1"}, {"2", "2"}}));
 }
 
 TEST_F(Ros, FutureCompletionServesFluxAndSpinOnceIsRefused)

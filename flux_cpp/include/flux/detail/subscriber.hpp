@@ -231,6 +231,12 @@ public:
   {
     return ch_ || !watch_ ? nullptr : &*watch_;
   }
+  // Only from the thread that takes. `probe` also asks whether the attached publisher still runs,
+  // which costs syscalls: a dead one stays attached until a take notices.
+  [[nodiscard]] auto publisher_up(bool probe) const -> bool
+  {
+    return ch_ && (!probe || publisher_epoch() != 0);
+  }
   // A publisher's ring of fewer slots is refused, now and at every attach: frames queued in a
   // message_filters input would hold every slot and stall it for good.
   void require_slots(std::uint32_t n)

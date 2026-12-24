@@ -7,9 +7,12 @@
 #include "flux/node_ref.hpp"
 #include "flux/subscription.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <utility>
 #include <vector>
 
 namespace rclcpp
@@ -27,23 +30,49 @@ class GroupMember;
 class Executor;
 class PartitionedExecutor;
 
+// With a `key` a Join pairs frames by number: a stamp in ns or a count, growing on every input;
+// none drops the frame. A set is the frames up to `tolerance` past its smallest key. It runs once
+// each input has sent its frame or a later one or has no publisher, at the latest `timeout`
+// (negative: no limit) after its first publish. A missing frame is empty; a late one is dropped.
+struct JoinOptions
+{
+  std::function<std::optional<std::uint64_t>(const Frame &)> key;
+  std::chrono::nanoseconds tolerance{0};
+  std::chrono::nanoseconds timeout{-1};
+};
+
+// A key: the header stamp of a frame of `Adapter`, none when it does not read or is negative.
+template <class Adapter>
+auto stamp_of(const Frame & f) -> std::optional<std::uint64_t>
+{
+  const typename Adapter::View v(f);
+  const std::int64_t sec = v.header__sec();
+  const std::uint64_t nanosec = v.header__nanosec();
+  if (!v.ok__() || sec < 0) {
+    return std::nullopt;
+  }
+  return static_cast<std::uint64_t>(sec) * 1'000'000'000U + nanosec;
+}
+
 // One callback over several subscriptions, given one frame of each: first those of `each`, then
 // those of `latest`, in their order. The frames of `each` decide when it runs, once per set: of
 // every one the oldest it has not run with. Of a `latest` input it gets the newest, which may come
 // in several runs and starts none; the first run waits for it. A frame moved out keeps its slot; a
-// `latest` frame moved out is given up, and that input waits for its next. No stamps are compared.
-// The inputs are subscriptions made without a callback, all served by one executor thread: add
-// them together with Executor::add(Join &), PartitionedExecutor::add(Join &, group) or
-// add_to_callback_group(), and to nothing else. Every input and the callback outlive that
-// executor.
+// `latest` frame moved out is given up, and that input waits for its next. Without a key, sets pair
+// in the order frames came: one missed frame puts every later set off. The inputs have no callback
+// and are served by one executor thread: add them together with an executor's add(Join &) or
+// add_to_callback_group(), and to nothing else. They and the callback outlive that executor.
 class Join
 {
 public:
   using Callback = std::function<void(std::vector<Frame> &)>;
 
-  // Throws Error with Status::InvalidArgument for fewer than two inputs, an empty `each`, an input
-  // given twice, or one with a callback of its own.
-  Join(const std::vector<Subscription *> & each, Callback cb);
+  // Throws Error, Status::InvalidArgument, for under 2 or over 16 inputs, an empty `each`, one
+  // given twice or with a callback of its own, a tolerance or timeout without a key, a negative
+  // tolerance.
+  Join(
+    const std::vector<Subscription *> & each, Callback cb,
+    const JoinOptions & options = JoinOptions());
   Join(
     const std::vector<Subscription *> & each, const std::vector<Subscription *> & latest,
     Callback cb);
@@ -77,6 +106,8 @@ private:
     }
     [[nodiscard]] auto watch() const -> const detail::Watch * override { return join_.watch(sub_); }
     [[nodiscard]] auto endpoint() const -> const void * override { return &sub_; }
+    [[nodiscard]] auto timed() const -> bool override { return join_.sets_.has_value(); }
+    [[nodiscard]] auto due() const -> std::int64_t override { return join_.sets_->due(); }
 
     Join & join_;
     Subscription & sub_;
@@ -85,11 +116,16 @@ private:
   static auto attach(Subscription & sub) -> bool;
   static auto channel(const Subscription & sub) -> const detail::Channel *;
   static auto watch(const Subscription & sub) -> const detail::Watch *;
+  static auto take(Subscription & sub) -> Frame;
   auto run() -> bool;
+  auto run_set() -> bool;
 
   std::vector<Subscription *> subs_;
   std::vector<std::unique_ptr<Input>> inputs_;
   detail::JoinFrames frames_;
+  std::function<std::optional<std::uint64_t>(const Frame &)> key_;
+  std::optional<detail::JoinSets> sets_;
+  std::vector<Frame> set_;  // what a run by key is given; frames_ holds what waits
   Callback cb_;
   // Last, so they leave their group first.
   std::vector<std::shared_ptr<detail::GroupMember>> members_;

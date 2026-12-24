@@ -2,6 +2,7 @@
 // scripts/check_doc_examples.py holds every docs/ fence tagged doc:<id> equal to its region.
 #include "flux/channel.hpp"
 #include "flux/executor.hpp"
+#include "flux/join.hpp"
 #include "flux/message_filters/subscriber.hpp"
 #include "flux/partitioned_executor.hpp"
 #include "flux/publisher.hpp"
@@ -25,9 +26,11 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -359,6 +362,97 @@ TEST_F(Doc, AComponentsSubscriptionIsServedThroughItsGroup)
   ex.spin();
   publisher.join();
   EXPECT_NE(testing::internal::GetCapturedStdout().find("camera: 64 bytes"), std::string::npos);
+}
+
+TEST_F(Doc, JoinByKey)
+{
+  std::thread left_pub = feed("left/image", Image::kFingerprint);
+  testing::internal::CaptureStdout();
+
+  // [doc:cpp_join_by_key]
+  flux::Subscription left(*node, "left/image", 4, nullptr, {}, Image::kFingerprint);
+  flux::Subscription right(*node, "right/image", 4, nullptr, {}, Image::kFingerprint);
+  const auto print = [](const char * name, const flux::Frame & frame) {
+    if (frame) {
+      std::cout << name << ": width " << Image::View(frame).width() << '\n';
+    } else {
+      std::cout << name << ": missing\n";
+    }
+  };
+  const auto on_images = [&print](std::vector<flux::Frame> & frames) {
+    print("left", frames[0]);
+    print("right", frames[1]);
+  };
+
+  flux::JoinOptions options;
+  options.key = flux::stamp_of<Image>;
+  options.tolerance = 10ms;
+  options.timeout = 50ms;
+  flux::Join join({&left, &right}, on_images, options);
+
+  flux::Executor ex;
+  ex.add(join);
+  ex.spin();
+  // [doc:/cpp_join_by_key]
+
+  left_pub.join();
+  EXPECT_NE(
+    testing::internal::GetCapturedStdout().find("left: width 640\nright: missing"),
+    std::string::npos);
+}
+
+TEST_F(Doc, JoinByCount)
+{
+  // [doc:cpp_join_count]
+  const auto count_of = [](const flux::Frame & frame) -> std::optional<std::uint64_t> {
+    std::uint64_t count = 0;
+    if (frame.aux().size() != sizeof(count)) {
+      return std::nullopt;
+    }
+    std::memcpy(&count, frame.aux().data(), sizeof(count));
+    return count;
+  };
+
+  flux::JoinOptions options;
+  options.key = count_of;
+  options.timeout = 50ms;
+  // [doc:/cpp_join_count]
+
+  flux::PublisherOptions with_aux;
+  with_aux.aux_size = sizeof(std::uint64_t);
+  const auto pub = flux::create_publisher(*node, "count", with_aux);
+  const auto other = flux::create_publisher(*node, "other", with_aux);
+  flux::Subscription sub(*node, "count", 4, nullptr, {}, flux::kNoSchema);
+  flux::Subscription other_sub(*node, "other", 4, nullptr, {}, flux::kNoSchema);
+  const auto send = [](flux::Publisher & p, std::uint64_t count) {
+    flux::Loan slot = p.loan({1}, flux::DType::U8);
+    ASSERT_TRUE(slot);
+    std::memcpy(slot.aux().data(), &count, sizeof(count));
+    slot.set_aux_len(sizeof(count));
+    ASSERT_FALSE(flux::faulted(slot.commit()));
+  };
+  send(*pub, 1);
+  send(*pub, 2);
+  send(*other, 2);
+
+  std::vector<std::string> sets;
+  flux::Executor ex;
+  flux::Join join(
+    {&sub, &other_sub},
+    [&](std::vector<flux::Frame> & frames) {
+      std::string set;
+      for (const flux::Frame & f : frames) {
+        set += f ? std::to_string(*count_of(f)) : "-";
+      }
+      sets.push_back(set);
+      if (sets.size() == 2) {
+        ex.cancel();
+      }
+    },
+    options);
+  ex.add(join);
+  ex.spin();
+  EXPECT_EQ(sets, (std::vector<std::string>{"1-", "22"}));
 }
 
 TEST_F(Doc, MessageFilters)

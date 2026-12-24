@@ -11,15 +11,14 @@ use crate::status::{flux_status, status};
 /// 0 is success; anything else ends the spin with `FLUX_CALLBACK`.
 pub type flux_hook = Option<unsafe extern "C" fn(ctx: *mut c_void) -> i32>;
 
-/// `attach`, `deliver_one`, `channel` required; `drop` runs once, on release or on a failed add.
+/// `attach`, `deliver_one`, `channel` required; the first two return 1 for attached or delivered,
+/// 0 for not, negative for failed. `drop` runs once, on release or on a failed add.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct flux_source {
     pub size: u32,
     pub ctx: *mut c_void,
-    /// 1 attached, 0 nothing to attach to yet, negative failed.
     pub attach: Option<unsafe extern "C" fn(ctx: *mut c_void) -> i32>,
-    /// 1 delivered a frame, 0 found none, negative failed.
     pub deliver_one: Option<unsafe extern "C" fn(ctx: *mut c_void) -> i32>,
     /// NULL until attached and after an orphaned channel is dropped. Valid until the next call.
     pub channel: Option<unsafe extern "C" fn(ctx: *mut c_void) -> *const flux_channel>,
@@ -28,6 +27,8 @@ pub struct flux_source {
     pub watch: Option<unsafe extern "C" fn(ctx: *mut c_void) -> *const flux_watch>,
     /// The handle `flux_trace_endpoint_init` named this source's endpoint by, or NULL.
     pub endpoint: *const c_void,
+    /// Optional: `CLOCK_MONOTONIC` ns to call `deliver_one` at, frame or not; negative for none.
+    pub due: Option<unsafe extern "C" fn(ctx: *mut c_void) -> i64>,
 }
 
 pub struct flux_executor {
@@ -87,6 +88,12 @@ impl Source for CSource {
         (!p.is_null()).then(|| unsafe { crate::channel::watch_ref(p) })
     }
 
+    fn due(&self) -> Option<u64> {
+        let f = self.s.due?;
+        // SAFETY: as above.
+        u64::try_from(unsafe { f(self.s.ctx) }).ok()
+    }
+
     fn endpoint(&self) -> *const c_void {
         self.s.endpoint
     }
@@ -133,7 +140,7 @@ unsafe fn exec<'a>(p: *mut flux_executor) -> &'a mut Executor<'static> {
 }
 
 /// The size at ABI 6, the first with `size`; a later field leaves it.
-const SOURCE_SIZE_V6: usize = size_of::<flux_source>();
+const SOURCE_SIZE_V6: usize = std::mem::offset_of!(flux_source, due);
 
 /// `src` up to its `size`, over zeroes; bytes past what this library knows must be zero. A
 /// refused one is dropped, as a failed add drops it.

@@ -325,13 +325,12 @@ typedef struct flux_fence_wait {
   uint64_t release_max_ns;
 } flux_fence_wait;
 
-// `attach`, `deliver_one`, `channel` required; `drop` runs once, on release or on a failed add.
+// `attach`, `deliver_one`, `channel` required; the first two return 1 for attached or delivered,
+// 0 for not, negative for failed. `drop` runs once, on release or on a failed add.
 typedef struct flux_source {
   uint32_t size;
   void *ctx;
-  // 1 attached, 0 nothing to attach to yet, negative failed.
   int32_t (*attach)(void *ctx);
-  // 1 delivered a frame, 0 found none, negative failed.
   int32_t (*deliver_one)(void *ctx);
   // NULL until attached and after an orphaned channel is dropped. Valid until the next call.
   const struct flux_channel *(*channel)(void *ctx);
@@ -340,6 +339,8 @@ typedef struct flux_source {
   const struct flux_watch *(*watch)(void *ctx);
   // The handle `flux_trace_endpoint_init` named this source's endpoint by, or NULL.
   const void *endpoint;
+  // Optional: `CLOCK_MONOTONIC` ns to call `deliver_one` at, frame or not; negative for none.
+  int64_t (*due)(void *ctx);
 } flux_source;
 
 // 0 is success; anything else ends the spin with `FLUX_CALLBACK`.

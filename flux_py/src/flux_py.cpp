@@ -1434,13 +1434,21 @@ private:
 class JoinState
 {
 public:
-  // The first `consumed` of `subs` are consumed, the rest are latest inputs.
-  JoinState(std::vector<nb::object> subs, std::size_t consumed, nb::callable cb)
+  // The first `consumed` of `subs` are consumed, the rest are latest inputs. A `key` that is not
+  // None makes it a join by key (flux::JoinOptions).
+  JoinState(
+    std::vector<nb::object> subs, std::size_t consumed, nb::callable cb, nb::object key,
+    std::int64_t tolerance_ns, std::int64_t timeout_ns)
   : subs_(std::move(subs)),
     frames_(consumed, subs_.size() - consumed),
     kept_(subs_.size()),
-    cb_(std::move(cb))
+    cb_(std::move(cb)),
+    key_(std::move(key))
   {
+    if (!key_.is_none()) {
+      sets_.emplace(
+        subs_.size(), std::chrono::nanoseconds(tolerance_ns), std::chrono::nanoseconds(timeout_ns));
+    }
     for (const nb::object & s : subs_) {
       cores_.push_back(&nb::cast<Subscription &>(s).core());
     }
@@ -1453,14 +1461,17 @@ public:
   }
   [[nodiscard]] auto sub(std::size_t i) const noexcept -> const nb::object & { return subs_[i]; }
 
+  [[nodiscard]] auto sets() const noexcept -> const std::optional<flux::detail::JoinSets> &
+  {
+    return sets_;
+  }
+
   auto run() -> bool
   {
-    const bool all = frames_.fill([this](std::size_t i) {
-      flux::Frame f = cores_[i]->take_for_executor();
-      report_refusal(*cores_[i], subs_[i]);
-      return f;
-    });
-    if (!all) {
+    if (sets_) {
+      return run_set();
+    }
+    if (!frames_.fill([this](std::size_t i) { return take(i); })) {
       return false;
     }
     const Held held;
@@ -1479,11 +1490,82 @@ public:
       args.append(kept_[i]);
     }
     frames_.clear();
-    // The callback is a device frame's scope, as for a single subscription; a latest input's
-    // frame stays held for the next runs.
+    call(args);
+    return true;
+  }
+
+  auto traverse(visitproc visit, void * arg) const -> int
+  {
+    for (const nb::object & s : subs_) {
+      Py_VISIT(s.ptr());
+    }
+    Py_VISIT(cb_.ptr());
+    Py_VISIT(key_.ptr());
+    return 0;
+  }
+
+private:
+  auto take(std::size_t i) -> flux::Frame
+  {
+    flux::Frame f = cores_[i]->take_for_executor();
+    report_refusal(*cores_[i], subs_[i]);
+    return f;
+  }
+
+  auto run_set() -> bool
+  {
+    sets_->fill([this](std::size_t i) {
+      flux::Frame f = take(i);
+      if (!f) {
+        return false;
+      }
+      const std::uint64_t publish_ns = f.publish_ns();
+      const Held held;
+      nb::object frame = callback_frame(std::move(f), *cores_[i]);
+      const std::optional<std::uint64_t> key = key_of(frame);
+      if (key && sets_->offer(i, *key, publish_ns)) {
+        kept_[i] = std::move(frame);
+      }
+      return true;
+    });
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    const bool ready = sets_->ready(
+      static_cast<std::uint64_t>(std::chrono::nanoseconds(now).count()),
+      [this](std::size_t i, bool probe) { return cores_[i]->publisher_up(probe); });
+    if (!ready) {
+      return false;
+    }
+    const Held held;
+    nb::list args;
+    for (std::size_t i = 0; i < cores_.size(); ++i) {
+      args.append(sets_->in_set(i) ? std::exchange(kept_[i], nb::object()) : nb::none());
+    }
+    // Before the callback: one that raises used its frames too.
+    sets_->ran();
+    call(args);
+    return true;
+  }
+
+  [[nodiscard]] auto key_of(const nb::object & frame) const -> std::optional<std::uint64_t>
+  {
+    const nb::object got = key_(frame);
+    std::uint64_t key = 0;
+    if (got.is_none()) {
+      return std::nullopt;
+    }
+    if (!nb::try_cast(got, key)) {
+      throw nb::type_error("flux: a join's key returns an int from 0 to 2**64 - 1, or None");
+    }
+    return key;
+  }
+
+  // The callback is a device frame's scope, as for a single subscription; a latest input's frame
+  // stays held for the next runs.
+  void call(const nb::list & args)
+  {
     const auto release = [&] {
       for (std::size_t i = 0; i < cores_.size(); ++i) {
-        if (!frames_.latest(i) && cores_[i]->stream().declared()) {
+        if (!frames_.latest(i) && cores_[i]->stream().declared() && !args[i].is_none()) {
           nb::cast<Frame &>(args[i]).release();
         }
       }
@@ -1495,24 +1577,16 @@ public:
       throw;
     }
     release();
-    return true;
   }
 
-  auto traverse(visitproc visit, void * arg) const -> int
-  {
-    for (const nb::object & s : subs_) {
-      Py_VISIT(s.ptr());
-    }
-    Py_VISIT(cb_.ptr());
-    return 0;
-  }
-
-private:
   std::vector<nb::object> subs_;
   std::vector<flux::detail::Subscriber *> cores_;
   flux::detail::JoinFrames frames_;
+  // What a latest input handed last or, by key, what each input holds for the sets to come.
   std::vector<nb::object> kept_;
   nb::callable cb_;
+  nb::object key_;
+  std::optional<flux::detail::JoinSets> sets_;
 };
 
 class JoinInput final : public PySource
@@ -1539,6 +1613,8 @@ public:
   {
     return &nb::cast<Subscription &>(join_->sub(i_));
   }
+  [[nodiscard]] auto timed() const -> bool override { return join_->sets().has_value(); }
+  [[nodiscard]] auto due() const -> std::int64_t override { return join_->sets()->due(); }
   // The state's references are walked once, by its first input.
   auto traverse(visitproc visit, void * arg) const -> int override
   {
@@ -1568,9 +1644,11 @@ public:
   }
 
   void add_join(
-    std::vector<nb::object> subs, std::size_t consumed, nb::callable cb, std::int32_t priority)
+    std::vector<nb::object> subs, std::size_t consumed, nb::callable cb, nb::object key,
+    std::int64_t tolerance_ns, std::int64_t timeout_ns, std::int32_t priority)
   {
-    auto join = std::make_shared<JoinState>(std::move(subs), consumed, std::move(cb));
+    auto join = std::make_shared<JoinState>(
+      std::move(subs), consumed, std::move(cb), std::move(key), tolerance_ns, timeout_ns);
     for (std::size_t i = 0; i < join->size(); ++i) {
       auto src = std::make_unique<JoinInput>(join, i);
       core_->add(*src, priority);
@@ -1827,6 +1905,7 @@ NB_MODULE(_flux, m)
   m.attr("DEFAULT_MAX_SUBSCRIBERS") = FLUX_DEFAULT_MAX_SUBSCRIBERS;
   m.attr("DEFAULT_TICK_NS") = FLUX_DEFAULT_TICK_NS;
   m.attr("DEFAULT_TURN_NS") = FLUX_DEFAULT_TURN_NS;
+  m.attr("MAX_JOIN_INPUTS") = flux::detail::kMaxJoinInputs;
 
   // Every error flux raises is a flux.Error, with its status; the subclasses are also the Python
   // exceptions code expects for a bad argument and a call the state does not allow.
@@ -2092,7 +2171,9 @@ NB_MODULE(_flux, m)
   nb::class_<Executor>(m, "_Executor", nb::type_slots(executor_slots.data()))
     .def(nb::init<>())
     .def("add", &Executor::add, "sub"_a, "callback"_a, "priority"_a = 0)
-    .def("add_join", &Executor::add_join, "subs"_a, "consumed"_a, "callback"_a, "priority"_a = 0)
+    .def(
+      "add_join", &Executor::add_join, "subs"_a, "consumed"_a, "callback"_a, "key"_a.none(),
+      "tolerance_ns"_a, "timeout_ns"_a, "priority"_a = 0)
     .def("cancel", &Executor::stop)
     .def("serve", &Executor::serve, "running"_a = nb::none())
     .def("open_bridge", &Executor::open_bridge)

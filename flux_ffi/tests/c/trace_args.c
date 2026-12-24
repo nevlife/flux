@@ -85,8 +85,8 @@ int main(void)
   flux_callback_end(false);
 
   flux_executor * ex = test_executor();
-  const flux_source src = {
-    sizeof(flux_source), NULL, attach, deliver_one, channel, NULL, NULL, &endpoint};
+  const flux_source src = {sizeof(flux_source), NULL, attach, deliver_one, channel, NULL, NULL,
+                           &endpoint,           NULL};
   CHECK(test_add(ex, src, 0) == FLUX_OK);
   size_t n = 0;
   CHECK(flux_executor_dispatch(ex, &n) == FLUX_OK && n == 1);

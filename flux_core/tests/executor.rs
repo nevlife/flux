@@ -1309,3 +1309,93 @@ fn the_wait_takes_the_path_the_environment_chose() {
     ex.wait_for_work(0).unwrap();
     assert_eq!(!parker_threads().is_empty(), forced_fallback());
 }
+
+/// Runs at a time, with or without a channel, as a join whose wait for an input is bounded does.
+struct Timed {
+    ch: Option<Channel>,
+    due: Option<Instant>,
+    runs: Arc<Mutex<Vec<Instant>>>,
+    /// Times still past after a call that delivered nothing.
+    stuck: bool,
+    calls: Arc<AtomicU32>,
+}
+
+impl Timed {
+    fn new(ch: Option<Channel>, after: Duration) -> Timed {
+        Timed {
+            ch,
+            due: Some(Instant::now() + after),
+            runs: Arc::default(),
+            stuck: false,
+            calls: Arc::default(),
+        }
+    }
+}
+
+impl Source for Timed {
+    fn attach(&mut self) -> Result<bool> {
+        Ok(self.ch.is_some())
+    }
+    fn deliver_one(&mut self) -> Result<bool> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let now = Instant::now();
+        if self.stuck || self.due.is_none_or(|t| now < t) {
+            return Ok(false);
+        }
+        self.due = None;
+        lock(&self.runs).push(now);
+        Ok(true)
+    }
+    fn channel(&self) -> Option<&Channel> {
+        self.ch.as_ref()
+    }
+    fn due(&self) -> Option<u64> {
+        let left = self.due?.saturating_duration_since(Instant::now());
+        Some(monotonic_ns() + u64::try_from(left.as_nanos()).unwrap())
+    }
+}
+
+fn monotonic_ns() -> u64 {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: a valid timespec.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut t) };
+    u64::try_from(t.tv_sec).unwrap() * 1_000_000_000 + u64::try_from(t.tv_nsec).unwrap()
+}
+
+#[test]
+fn a_due_time_ends_the_wait_and_runs_the_source_with_no_frame() {
+    let after = Duration::from_millis(30);
+    for ch in [None, Some(Channel::new(16, 4).unwrap())] {
+        let attached = ch.is_some();
+        let src = Timed::new(ch, after);
+        let (due, runs) = (src.due.unwrap(), Arc::clone(&src.runs));
+        let mut ex = executor();
+        ex.add(src, 0).unwrap();
+        assert_eq!(ex.dispatch().unwrap(), 0, "ran early");
+        assert!(!ex.ready());
+        assert_eq!(spin_once(&mut ex, 5_000_000_000), 1, "attached: {attached}");
+        let late = lock(&runs)[0].saturating_duration_since(due);
+        assert!(late < Duration::from_secs(1), "{late:?} after the time");
+        let t0 = Instant::now();
+        ex.wait_for_work(20_000_000).unwrap();
+        assert!(
+            ms_since(t0) >= 19,
+            "a time that is gone still ends the wait"
+        );
+    }
+}
+
+#[test]
+fn a_time_still_past_after_a_call_does_not_hold_the_pass() {
+    let mut src = Timed::new(None, Duration::ZERO);
+    src.stuck = true;
+    let calls = Arc::clone(&src.calls);
+    let mut ex = executor();
+    ex.add(src, 0).unwrap();
+    assert_eq!(ex.dispatch().unwrap(), 0);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert!(ex.ready());
+}

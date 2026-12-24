@@ -36,7 +36,7 @@ Jetson은 CPU와 GPU가 메모리를 공유한다. flux는 공유 메모리 슬�
 
 ### 그 밖
 
-발행자가 재시작하면 구독은 새 발행자에 재연결된다. 구독 프로세스가 죽으면 발행자는 그 프로세스가 점유하던 슬롯을 회수한다([concepts.md](docs/concepts.md)). rosbag 녹화와 재생, DDS로 재발행하는 bridge, rviz2 디스플레이를 지원한다([ros2_tools.md](docs/ros2_tools.md)).
+발행자가 재시작하면 구독은 새 발행자에 재연결된다. 구독 프로세스가 죽으면 발행자는 그 프로세스가 점유하던 슬롯을 회수한다([concepts.md](docs/concepts.md)). `Join`은 여러 토픽의 프레임을 stamp나 순번으로 묶어 콜백 하나에 넘긴다([C++](docs/cpp.md#여러-토픽-묶기), [Python](docs/python.md#여러-토픽-묶기)). rosbag 녹화와 재생, DDS로 재발행하는 bridge, rviz2 디스플레이를 지원한다([ros2_tools.md](docs/ros2_tools.md)).
 
 ## 지원 환경
 

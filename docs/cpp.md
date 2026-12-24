@@ -27,7 +27,7 @@ target_include_directories(camera_node PRIVATE ${flux_std_adapters_INCLUDE_DIRS}
 | `flux/executor.hpp` | `flux::Executor` |
 | `flux/partitioned_executor.hpp` | `flux::PartitionedExecutor` |
 | `flux/callback_scope.hpp` | `flux::CallbackScope`([콜백이 끝난 뒤 발행](#콜백이-끝난-뒤-발행)) |
-| `flux/join.hpp` | `flux::Join`([Join](#join)) |
+| `flux/join.hpp` | `flux::Join`, `flux::JoinOptions`, `flux::stamp_of`([Join](#join)) |
 | `flux/component_manager.hpp` | `flux::ComponentManager`, `flux::run_component_container`(패키지 `flux_components`) |
 | `flux/message_filters/subscriber.hpp` | `flux::message_filters::Subscriber` |
 | `flux/topics.hpp` | `enumerate_topics`, `read_channel_stats` |
@@ -443,6 +443,18 @@ add_executable(my_container src/my_container.cpp)
 target_link_libraries(my_container flux_components::flux_components)
 ```
 
+## 여러 토픽 묶기
+
+여러 토픽의 프레임을 콜백 하나로 받는 방법은 두 가지다.
+
+| 필요한 동작 | 사용할 것 |
+| --- | --- |
+| stamp로 묶고, 한쪽이 오지 않으면 온 것만으로 실행한다 | [`Join`과 `key`](#번호로-짝짓기) |
+| stamp가 아닌 순번으로 묶는다 | [`Join`과 `key`](#번호로-짝짓기) |
+| 한 토픽의 프레임마다 다른 토픽의 최신 값을 함께 받는다 | [`Join`의 `latest`](#join) |
+| 모든 토픽의 프레임이 모인 세트만 받는다 | [message_filters](#message_filters) |
+| flux 토픽과 ROS 토픽을 함께 묶는다 | [message_filters](#message_filters) |
+
 ## message_filters
 
 flux 토픽을 message_filters의 입력으로 사용한다. flux 토픽끼리 묶는 것도, flux 토픽과 ROS 토픽을 섞는 것도 가능하다.
@@ -484,7 +496,8 @@ ex.spin();
 
 ```cpp
 using Callback = std::function<void(std::vector<flux::Frame> &)>;
-flux::Join(const std::vector<flux::Subscription *> & each, Callback callback);
+flux::Join(const std::vector<flux::Subscription *> & each, Callback callback,
+           const flux::JoinOptions & options = {});
 flux::Join(const std::vector<flux::Subscription *> & each,
            const std::vector<flux::Subscription *> & latest, Callback callback);
 
@@ -494,12 +507,88 @@ flux::Join join({&image}, {&pose}, on_image_and_pose);
 
 - 콜백은 프레임을 `each`의 순서로, 이어서 `latest`의 순서로 받는다.
 - 모든 입력이 실행 조건을 만족하면 콜백을 실행한다. `latest` 입력의 새 프레임만으로는 실행하지 않는다. `latest` 입력도 첫 프레임을 받기 전에는 실행하지 않고, 기다림에 시간 제한은 없다.
-- stamp를 비교하지 않는다. `each` 입력끼리는 도착한 순서로 하나씩 짝을 짓는다. stamp로 짝을 지으려면 [message_filters](#message_filters)를 쓴다. message_filters는 프레임을 큐에 받아 두고 stamp가 맞는 조합을 고른다.
+- `JoinOptions`의 `key`가 없으면 stamp를 비교하지 않고, `each` 입력끼리 도착한 순서로 하나씩 짝을 짓는다. stamp나 순번으로 짝을 지으려면 [`key`](#번호로-짝짓기)를 지정한다.
 - `each` 입력은 다른 입력을 기다리는 동안 프레임 하나를 받아 두고(슬롯 하나 점유), 그 뒤의 프레임은 링에서 기다린다. take는 그 구독의 QoS depth만큼 가장 새 프레임만 남기고, 더 오래된 것은 건너뛰어 `lost()`에 더한다. 그래서 빠른 입력(100 Hz 자세)과 느린 입력(30 Hz 영상)을 둘 다 `each`에 두면, 빠른 입력의 밀린 프레임이 depth에 닿은 뒤로는 실행마다 depth 주기만큼 묵은 프레임이 짝지어지고 나머지는 `lost()`에 쌓인다. 빠른 입력은 `latest`에 둔다.
 - `latest` 입력은 슬롯 하나를 계속 점유하고, 새 프레임으로 바꾸는 순간에는 둘을 점유한다. 콜백에서 `latest` 프레임을 move하면 그 입력은 다음 프레임을 기다린다.
 - 콜백에서 move한 프레임은 계속 슬롯을 점유한다. 나머지는 콜백이 반환하면 반납된다. 콜백이 예외를 던지면 그 프레임들은 사용한 것으로 보고, 다음 실행은 그다음 프레임으로 한다.
-- 입력이 둘보다 적거나, `each`가 비어 있거나, 같은 구독이 두 번 있거나, 콜백이 있는 구독이면 생성자가 `flux::Error`(`Status::InvalidArgument`)를 던진다.
+- 입력은 `each`와 `latest`를 합쳐 2개부터 16개까지다. 입력 수가 이 범위를 벗어나거나, `each`가 비어 있거나, 같은 구독이 두 번 있거나, 콜백이 있는 구독이면 생성자가 `flux::Error`(`Status::InvalidArgument`)를 던진다.
 - 입력들은 한 스레드에서 처리되어야 한다. `flux::Executor::add(join, priority)`, `PartitionedExecutor::add(join, group, priority)`, `join.add_to_callback_group(node, group, priority)` 중 하나로 한 번에 넣고, 입력 구독을 따로 넣지 않는다. 입력 구독과 `Join`은 그것을 실행하는 executor보다 오래 살아야 한다.
+
+> **주의:** `key` 없이 `each`에 입력을 둘 이상 두면, 한 입력에서 프레임이 하나 빠진 뒤로는 서로 다른 시점의 프레임이 계속 짝지어진다. 프레임이 빠질 수 있으면 `key`를 지정한다.
+
+### 번호로 짝짓기
+
+`flux::JoinOptions`에 `key`를 지정하면 `Join`이 번호(stamp나 순번)가 가까운 프레임끼리 한 세트로 묶는다. 두 영상을 stamp로 묶고, 한쪽이 오지 않으면 50 ms 뒤에 온 것만으로 실행하는 예다.
+
+```cpp doc:cpp_join_by_key
+flux::Subscription left(*node, "left/image", 4, nullptr, {}, Image::kFingerprint);
+flux::Subscription right(*node, "right/image", 4, nullptr, {}, Image::kFingerprint);
+const auto print = [](const char * name, const flux::Frame & frame) {
+  if (frame) {
+    std::cout << name << ": width " << Image::View(frame).width() << '\n';
+  } else {
+    std::cout << name << ": missing\n";
+  }
+};
+const auto on_images = [&print](std::vector<flux::Frame> & frames) {
+  print("left", frames[0]);
+  print("right", frames[1]);
+};
+
+flux::JoinOptions options;
+options.key = flux::stamp_of<Image>;
+options.tolerance = 10ms;
+options.timeout = 50ms;
+flux::Join join({&left, &right}, on_images, options);
+
+flux::Executor ex;
+ex.add(join);
+ex.spin();
+```
+
+| 필드 | 기본값 | 뜻 |
+| --- | --- | --- |
+| `key` | 없음 | 프레임의 번호를 반환하는 함수. `std::nullopt`를 반환하면 그 프레임을 버린다 |
+| `tolerance` | 0 | 한 세트로 묶는 번호의 차이. 0이면 번호가 같은 프레임끼리만 묶는다 |
+| `timeout` | -1 ns | 한 세트를 기다리는 시간. 음수이면 제한이 없다 |
+
+`flux::stamp_of<Adapter>`는 header의 stamp를 나노초로 반환하는 `key`다. 어댑터에 `std_msgs/Header header`가 있어야 한다. header를 읽지 못하거나 stamp가 음수인 프레임은 버린다. 번호는 입력마다 커져야 한다.
+
+순번으로 묶으려면 순번을 반환하는 함수를 `key`에 지정한다. 발행자가 aux에 8 bytes 순번을 쓴 경우의 예다.
+
+```cpp doc:cpp_join_count
+const auto count_of = [](const flux::Frame & frame) -> std::optional<std::uint64_t> {
+  std::uint64_t count = 0;
+  if (frame.aux().size() != sizeof(count)) {
+    return std::nullopt;
+  }
+  std::memcpy(&count, frame.aux().data(), sizeof(count));
+  return count;
+};
+
+flux::JoinOptions options;
+options.key = count_of;
+options.timeout = 50ms;
+```
+
+한 세트는 가장 작은 번호부터 `tolerance`까지의 프레임이다. 모든 입력이 아래 중 하나가 되면 콜백을 실행하고, 빠진 입력의 자리에는 빈 `Frame`을 넘긴다.
+
+| 입력의 상태 | 처리 |
+| --- | --- |
+| 세트에 드는 프레임이 왔다 | 콜백에 넘긴다 |
+| 세트보다 큰 번호의 프레임이 왔다 | 빠진 것으로 보고 기다리지 않는다. 받은 프레임은 다음 세트에 쓴다 |
+| 발행자가 없거나 종료됐다(강제 종료 포함) | 기다리지 않는다 |
+| 아무것도 오지 않았다 | 세트의 첫 프레임이 발행된 시점부터 `timeout`까지 기다린다 |
+
+- `tolerance`는 입력 사이의 stamp 차이보다 크고 발행 주기의 절반보다 작게 둔다. 더 크면 서로 다른 주기의 프레임이 한 세트가 되거나, 다음 주기의 프레임이 늦은 프레임으로 버려진다.
+- 이미 실행한 세트의 프레임이 늦게 오면 콜백에 넘기지 않고 버린다.
+- 기다리는 동안 발행자가 종료되면 `timeout`까지 기다린다. `timeout`이 없거나 길면 약 1 s 안에 종료를 알아채고 실행한다. 다음 세트부터는 기다리지 않는다.
+- 모든 입력의 번호가 작은 값으로 돌아가면(bag 반복 재생 등) 새 번호로 짝을 짓는다. 그 전환에서 먼저 온 프레임 몇 개는 늦은 프레임으로 처리되어 버려진다.
+- 기다리는 동안 온 프레임은 링에서 기다린다. 입력 구독의 QoS depth를 `timeout`을 발행 주기로 나눈 값보다 크게 둔다.
+- `key`가 버린 프레임과 늦어서 버린 프레임은 `lost()`에 더하지 않는다.
+- `latest` 입력과 함께 쓸 수 없다. `tolerance`가 음수이거나, `key` 없이 `tolerance`나 `timeout`을 지정하면 생성자가 `flux::Error`(`Status::InvalidArgument`)를 던진다.
+
+> **주의:** 발행자가 순번을 0부터 세면, 그 발행자만 재시작했을 때 짝이 맞지 않는다. 다른 입력의 번호를 따라잡을 때까지 그 입력의 프레임은 버려지고, 세트마다 `timeout`까지 기다린다. 발행자가 따로 재시작할 수 있으면 stamp로 묶거나 재시작해도 이어지는 번호를 쓴다.
 
 ## 오류
 

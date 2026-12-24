@@ -40,6 +40,10 @@ public:
   [[nodiscard]] virtual auto watch() const -> const Watch * { return nullptr; }
   // The endpoint flux_trace_endpoint_init named, for trace events.
   [[nodiscard]] virtual auto endpoint() const -> const void * { return nullptr; }
+  // True when due() is to be asked; fixed before the source is added.
+  [[nodiscard]] virtual auto timed() const -> bool { return false; }
+  // CLOCK_MONOTONIC ns at which deliver_one is called even with no frame ready; negative: none.
+  [[nodiscard]] virtual auto due() const -> std::int64_t { return -1; }
 };
 
 // Stop, interrupt and wake from any thread.
@@ -93,7 +97,8 @@ public:
       &channel_cb,
       nullptr,
       &watch_cb,
-      src.endpoint()};
+      src.endpoint(),
+      src.timed() ? &due_cb : nullptr};
     check(flux_executor_add(ex_, &s, priority));
   }
   [[nodiscard]] auto size() const noexcept -> std::size_t { return flux_executor_size(ex_); }
@@ -203,6 +208,10 @@ private:
       e->st->error = std::current_exception();
       return nullptr;
     }
+  }
+  static auto due_cb(void * ctx) noexcept -> std::int64_t
+  {
+    return static_cast<Entry *>(ctx)->src->due();
   }
   static auto on_pass_cb(void * ctx) noexcept -> std::int32_t
   {
