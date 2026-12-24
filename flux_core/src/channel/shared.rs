@@ -662,6 +662,7 @@ impl ChannelShared {
                     ready,
                     seg.payload_readonly(),
                     stream.device(),
+                    seg.image_devices(),
                 )
                 .map(DevicePayload::Registered)
             })

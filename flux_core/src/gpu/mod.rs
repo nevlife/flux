@@ -38,7 +38,7 @@ use driver::{
 #[cfg(test)]
 pub(crate) use fd::bind_name;
 pub(crate) use fd::remove_dead_endpoint;
-pub(crate) use image::{IMAGE_SLOT_ALIGN, ImageExport, ImageImport};
+pub(crate) use image::{IMAGE_SLOT_ALIGN, ImageExport, ImageImport, SlotDevices};
 pub(crate) use vmm::{
     DeviceAlloc, DeviceBuffer, DeviceImport, device_for_uuid, device_uuid, endpoint,
 };
@@ -734,7 +734,8 @@ pub(crate) struct HostRegistration {
     base: usize,
     bytes: usize,
     device_base: DevicePtr,
-    ctx: usize,
+    /// None when `device_base` is the driver's own allocation's, and nothing was registered.
+    ctx: Option<usize>,
     born: u32,
 }
 
@@ -782,10 +783,22 @@ impl HostRegistration {
                 base: base as usize,
                 bytes,
                 device_base,
-                ctx: ctx as usize,
+                ctx: Some(ctx as usize),
                 born: sys::fork_gen(),
             })
         })
+    }
+
+    /// `[base, base + bytes)` maps a page-locked allocation whose device address is
+    /// `device_base`.
+    fn allocated(base: *mut u8, bytes: usize, device_base: DevicePtr) -> Self {
+        HostRegistration {
+            base: base as usize,
+            bytes,
+            device_base,
+            ctx: None,
+            born: sys::fork_gen(),
+        }
     }
 
     pub(crate) fn device_base(&self) -> DevicePtr {
@@ -795,6 +808,9 @@ impl HostRegistration {
 
 impl Drop for HostRegistration {
     fn drop(&mut self) {
+        let Some(ctx) = self.ctx else {
+            return;
+        };
         if sys::fork_gen() != self.born {
             return;
         }
@@ -806,7 +822,7 @@ impl Drop for HostRegistration {
         #[cfg(test)]
         tests::note_unregister(self.base);
         ledger::undone(ledger::Held::Registration(self.base), self.bytes);
-        core.with_context(self.ctx as *mut c_void, || {
+        core.with_context(ctx as *mut c_void, || {
             // SAFETY: registered in new(), unregistered once, before the mapping goes.
             unsafe { (reg.unregister)(self.base as *mut c_void) };
         });
@@ -910,6 +926,9 @@ pub(crate) struct SlotRegistrations {
     read_only: bool,
     device: i32,
     slots: Box<[OnceLock<HostRegistration>]>,
+    /// A publisher's image slots: their allocations' addresses serve a slot whose mapping, a
+    /// dmabuf's, the driver refuses to register (Thor: `CUDA_ERROR_INVALID_VALUE`).
+    allocated: Option<SlotDevices>,
     making: PiMutex<()>,
 }
 
@@ -922,6 +941,7 @@ impl SlotRegistrations {
         ready: u32,
         read_only: bool,
         device: i32,
+        allocated: Option<SlotDevices>,
     ) -> Result<SlotRegistrations> {
         let r = SlotRegistrations {
             payload: payload as usize,
@@ -929,6 +949,7 @@ impl SlotRegistrations {
             read_only,
             device,
             slots: (0..count).map(|_| OnceLock::new()).collect(),
+            allocated,
             making: PiMutex::new(()),
         };
         for s in 0..ready.min(count) {
@@ -951,7 +972,16 @@ impl SlotRegistrations {
             return Ok(r);
         }
         let base = (self.payload + s as usize * self.stride) as *mut u8;
-        let r = HostRegistration::new(base, self.stride, self.read_only, self.device)?;
+        let r = match HostRegistration::new(base, self.stride, self.read_only, self.device) {
+            Ok(r) => r,
+            Err(e) => {
+                let allocated = self.allocated.as_ref();
+                let Some(&dev) = allocated.and_then(|a| a.get(s as usize)?.get()) else {
+                    return Err(e);
+                };
+                HostRegistration::allocated(base, self.stride, dev)
+            }
+        };
         Ok(cell.get_or_init(|| r))
     }
 

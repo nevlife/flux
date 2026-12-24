@@ -1308,6 +1308,13 @@ impl Channel {
     pub(crate) fn device_copy_backed(&self) -> usize {
         self.sh.device_copy_backed()
     }
+    /// Slot `s`'s mapping here and its registration, made now if not yet.
+    #[cfg(test)]
+    pub(crate) fn register_slot(&self, s: u32) -> (*const u8, Option<Result<u64>>) {
+        let r = self.sh.seg.registrations();
+        let reg = r.map(|r| r.slot(s).map(crate::gpu::HostRegistration::device_base));
+        (self.sh.seg.payload(s), reg)
+    }
     #[cfg(test)]
     pub(crate) fn registered_slots(&self) -> usize {
         self.sh

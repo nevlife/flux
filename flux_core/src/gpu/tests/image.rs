@@ -1,6 +1,6 @@
 //! Image slots on the integrated GPU this host has; every test returns at once elsewhere.
 
-use super::{gpu, read_back};
+use super::{fill, gpu, read_back};
 use crate::channel::{Alloc, PublisherConfig, soon};
 use crate::gpu::{Stream, probe};
 use crate::layout::NO_SCHEMA;
@@ -89,9 +89,54 @@ fn a_gpu_subscriber_reads_an_image_slot_through_its_registration() {
         let mut slot = publisher.loan().unwrap();
         slot.data_mut()[..4096].fill(k + 10);
         assert_eq!(slot.commit_len(4096), Published::Ok);
-        let view = sub.take().unwrap();
+        let view = sub.take();
+        if view.is_none() && k == 0 && sub.refused().fence > 0 {
+            let (at, reg) = sub.register_slot(0);
+            let dmabuf = mapping_at(at).is_some_and(|m| m.contains("dmabuf"));
+            if let Some(Err(Error::Unsupported(why))) = &reg
+                && dmabuf
+                && why.starts_with("cuMemHostRegister refused")
+            {
+                eprintln!("skipped: the driver refuses to register a subscriber's dmabuf mapping");
+                return;
+            }
+        }
+        let view = view.unwrap();
         assert_ne!(view.device_ptr(), 0);
         assert_eq!(read_back(copy, view.device_ptr(), 4096), vec![k + 10; 4096]);
+    }
+}
+
+/// On Thor the driver refuses to register the publisher's dmabuf mapping of a slot, and the
+/// slot's allocation gives its device address instead.
+#[test]
+fn a_publisher_with_a_stream_reaches_its_image_slots_on_the_device() {
+    if !integrated() {
+        return;
+    }
+    let Some((memset, copy)) = gpu() else {
+        return;
+    };
+    let name = super::channel::topic("img_pub_gpu");
+    let stream = Stream::create().unwrap();
+    let mut publisher = image_publisher(&name, 2, 3, stream.clone()).unwrap();
+    let mut sub = subscriber(&name, Stream::default(), 3);
+    let mut held = Vec::new();
+    for k in 0..3u8 {
+        if k == 2 {
+            assert!(publisher.loan().is_none(), "both slots are held");
+            assert!(soon(|| publisher.slots_ready() == 3));
+        }
+        let mut slot = publisher.loan().unwrap();
+        slot.data_mut()[..4096].fill(k + 10);
+        let at = slot.device_ptr();
+        assert_ne!(at, 0, "slot {k}");
+        assert_eq!(read_back(copy, at, 4096), vec![k + 10; 4096], "slot {k}");
+        fill(memset, at, k + 20, 4096, &stream);
+        assert!(stream.wait());
+        assert_eq!(slot.commit_len(4096), Published::Ok);
+        held.push(sub.take().unwrap());
+        assert_eq!(held[k as usize].data(), &[k + 20; 4096][..], "slot {k}");
     }
 }
 

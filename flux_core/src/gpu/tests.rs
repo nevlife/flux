@@ -291,8 +291,9 @@ fn an_allocation_comes_apart_after_the_context_current_at_its_making_is_destroye
     }
     // The device memory this process uses, which the device's free memory is not: the other tests
     // of this process and other processes move that. So the test runs alone in a child. On an
-    // integrated GPU the allocation does not lower free memory and the process's anonymous pages
-    // hold it.
+    // integrated GPU the allocation does not lower free memory: nvidia-smi's figure is used where
+    // it lists the process (Thor, whose anonymous pages do not hold the allocation), else the
+    // anonymous pages, which hold it on Orin.
     let integrated = probe(0).integrated;
     if std::env::var_os(ENV).is_none() {
         let name = "gpu::tests::an_allocation_comes_apart_after_the_context_current_at_its_making_is_destroyed";
@@ -315,30 +316,30 @@ fn an_allocation_comes_apart_after_the_context_current_at_its_making_is_destroye
     // SAFETY: cuCtxDestroy_v2's C signature.
     let destroy: CtxDestroy = unsafe { drv.extra(c"cuCtxDestroy_v2") }.unwrap();
     let pid = std::process::id().to_string();
-    let used = || {
-        if integrated {
-            let status = std::fs::read_to_string("/proc/self/status").unwrap();
-            let kib: usize = status
-                .lines()
-                .find_map(|l| l.strip_prefix("RssAnon:"))
-                .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
-                .unwrap();
-            return kib << 10;
-        }
+    let smi = || {
         let out = std::process::Command::new("nvidia-smi")
             .args([
                 "--query-compute-apps=pid,used_memory",
                 "--format=csv,noheader,nounits",
             ])
             .output()
-            .expect("nvidia-smi reports a process's device memory");
-        let mib: usize = String::from_utf8_lossy(&out.stdout)
+            .ok()?;
+        let mib: Vec<usize> = String::from_utf8_lossy(&out.stdout)
             .lines()
             .filter_map(|l| l.split_once(','))
             .filter(|(p, _)| p.trim() == pid)
             .map(|(_, m)| m.trim().parse::<usize>().unwrap())
-            .sum();
-        mib << 20
+            .collect();
+        (!mib.is_empty()).then(|| mib.iter().sum::<usize>() << 20)
+    };
+    let rss_anon = || {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let kib: usize = status
+            .lines()
+            .find_map(|l| l.strip_prefix("RssAnon:"))
+            .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+            .unwrap();
+        kib << 10
     };
     let _primary = Stream::create().unwrap();
     let core = super::core().unwrap();
@@ -354,6 +355,14 @@ fn an_allocation_comes_apart_after_the_context_current_at_its_making_is_destroye
     let import = DeviceImport::open(&endpoint, n, n, n, 0).unwrap();
     // SAFETY: created above; destroying it pops it and leaves the primary context current.
     assert_eq!(unsafe { destroy(ctx) }, SUCCESS);
+    let by_smi = !integrated || smi().is_some();
+    let used = || {
+        if by_smi {
+            smi().unwrap_or(0)
+        } else {
+            rss_anon()
+        }
+    };
     let held = used();
     drop(import);
     drop(alloc);

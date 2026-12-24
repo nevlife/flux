@@ -405,6 +405,14 @@ impl Segment {
         let _ = self.image.set(ImagePayload::Export(e));
     }
 
+    /// The device addresses of the publisher's image slot allocations; None elsewhere.
+    pub(crate) fn image_devices(&self) -> Option<crate::gpu::SlotDevices> {
+        match self.image.get()? {
+            ImagePayload::Export(e) => Some(e.devices()),
+            ImagePayload::Import(_) => None,
+        }
+    }
+
     /// An image segment's frame layout, if its publisher declared a format a slot holds.
     pub(crate) fn image_layout(&self) -> Option<crate::image_format::ImageLayout> {
         if !self.header.image_payload() {

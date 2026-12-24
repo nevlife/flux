@@ -510,6 +510,7 @@ fn give_payload(seg: &Segment, payload: SegmentPayload, ready: u32) -> Result<()
                 seg.payload(0),
                 layout.payload_stride(),
                 ready,
+                layout.slot_count,
                 ordinal,
             )?;
             seg.set_image_export(e);

@@ -21,7 +21,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -98,6 +100,65 @@ private:
   }
   std::atomic<bool> open_{false};
 };
+
+// The driver's error when it refuses to register the dmabuf mapping that holds `p` as flux
+// registers a subscriber's slot (portable, device-mapped, read-only where the device supports it).
+// None when the mapping is not a dmabuf's or registers.
+auto dmabuf_registration_refused(const void * p) -> std::optional<int>
+{
+  std::ifstream maps("/proc/self/maps");
+  std::uintptr_t lo = 0;
+  std::uintptr_t hi = 0;
+  bool found = false;
+  std::string line;
+  while (!found && std::getline(maps, line)) {
+    std::size_t end = 0;
+    lo = std::stoull(line, &end, 16);
+    hi = std::stoull(line.substr(end + 1), nullptr, 16);
+    found = lo <= addr(p) && addr(p) < hi && line.find("dmabuf") != std::string::npos;
+  }
+  void * lib = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+  if (!found || lib == nullptr) {
+    return std::nullopt;
+  }
+  using DeviceGet = int (*)(int *, int);
+  using Attribute = int (*)(int *, int, int);
+  using Retain = int (*)(void **, int);
+  using Release = int (*)(int);
+  using Push = int (*)(void *);
+  using Pop = int (*)(void **);
+  using Register = int (*)(void *, std::size_t, unsigned);
+  using Unregister = int (*)(void *);
+  // NOLINTBEGIN(*-reinterpret-cast): dlsym hands back an untyped address.
+  const auto device_get = reinterpret_cast<DeviceGet>(dlsym(lib, "cuDeviceGet"));
+  const auto attribute = reinterpret_cast<Attribute>(dlsym(lib, "cuDeviceGetAttribute"));
+  const auto retain = reinterpret_cast<Retain>(dlsym(lib, "cuDevicePrimaryCtxRetain"));
+  const auto release = reinterpret_cast<Release>(dlsym(lib, "cuDevicePrimaryCtxRelease_v2"));
+  const auto push = reinterpret_cast<Push>(dlsym(lib, "cuCtxPushCurrent_v2"));
+  const auto pop = reinterpret_cast<Pop>(dlsym(lib, "cuCtxPopCurrent_v2"));
+  const auto reg = reinterpret_cast<Register>(dlsym(lib, "cuMemHostRegister_v2"));
+  const auto unreg = reinterpret_cast<Unregister>(dlsym(lib, "cuMemHostUnregister"));
+  auto * base = reinterpret_cast<void *>(lo);
+  // NOLINTEND(*-reinterpret-cast)
+  int dev = 0;
+  void * ctx = nullptr;
+  if (device_get(&dev, 0) != 0 || retain(&ctx, dev) != 0) {
+    return std::nullopt;
+  }
+  int read_only = 0;
+  // CU_DEVICE_ATTRIBUTE_READ_ONLY_HOST_REGISTER_SUPPORTED
+  EXPECT_EQ(attribute(&read_only, 113, dev), 0);
+  // CU_MEMHOSTREGISTER_PORTABLE | DEVICEMAP, and READ_ONLY
+  const unsigned flags = 0x1U | 0x2U | (read_only != 0 ? 0x8U : 0U);
+  EXPECT_EQ(push(ctx), 0);
+  const int rc = reg(base, hi - lo, flags);
+  if (rc == 0) {
+    EXPECT_EQ(unreg(base), 0);
+  }
+  EXPECT_EQ(pop(&ctx), 0);
+  EXPECT_EQ(release(dev), 0);
+  return rc != 0 ? std::optional<int>(rc) : std::nullopt;
+}
 
 auto all(const std::vector<unsigned char> & v, unsigned char b) -> bool
 {
@@ -724,10 +785,18 @@ TEST_F(Gpu, AnImageSlotReachesACpuAndAGpuSubscriber)
   flux::Frame v = cpu.take();
   ASSERT_TRUE(v);
   EXPECT_EQ(static_cast<const unsigned char *>(v.data())[4095], 0x5c);
+  const void * mapped = v.data();
   v.release();
   auto dev =
     flux::detail::Channel::open(watch, flux::kNoSchema, q, {}, flux::gpu::Stream::create());
   v = dev.take();
+  if (!v && dev.refused().fence > 0) {
+    if (const auto rc = dmabuf_registration_refused(mapped)) {
+      GTEST_SKIP() << "the driver refuses to register a subscriber's dmabuf mapping of an image "
+                      "slot (CUDA error "
+                   << *rc << ")";
+    }
+  }
   ASSERT_TRUE(v);
   ASSERT_NE(v.device_ptr(), nullptr);
   EXPECT_TRUE(all(read_back(v.device_ptr(), 4096), 0x5c));

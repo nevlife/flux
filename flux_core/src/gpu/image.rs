@@ -15,9 +15,11 @@
 use std::ffi::{c_int, c_void};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use super::driver::{Driver, MEM_HOST_ALLOC_DEVICEMAP, MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD, SUCCESS};
+use super::driver::{
+    DevicePtr, Driver, MEM_HOST_ALLOC_DEVICEMAP, MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD, SUCCESS,
+};
 use super::fd::{FdServer, Mailbox, Share};
 use crate::error::{Error, Result};
 use crate::sys::{self, PiMutex};
@@ -66,6 +68,9 @@ fn overlay(fd: c_int, at: usize, n: usize, prot: c_int) -> Result<()> {
     Ok(())
 }
 
+/// The device address of each slot's allocation, set as the slot gets its memory.
+pub(crate) type SlotDevices = Arc<[OnceLock<DevicePtr>]>;
+
 /// The publisher's image slots: slot `s` is an allocation of `stride` bytes, mapped at
 /// `base + s * stride`, its dmabuf handed out in order by the endpoint.
 pub(crate) struct ImageExport {
@@ -75,16 +80,18 @@ pub(crate) struct ImageExport {
     stride: usize,
     ctx: usize,
     allocs: Mutex<Vec<usize>>,
+    devices: SlotDevices,
     born: u32,
 }
 
 impl ImageExport {
-    /// The first `ready` slots get their memory now; `base` is slot 0's payload.
+    /// The first `ready` of `count` slots get their memory now; `base` is slot 0's payload.
     pub(crate) fn create(
         endpoint: &str,
         base: *mut u8,
         stride: usize,
         ready: u32,
+        count: u32,
         ordinal: i32,
     ) -> Result<ImageExport> {
         if stride < IMAGE_SLOT_ALIGN || !stride.is_multiple_of(IMAGE_SLOT_ALIGN) {
@@ -112,6 +119,7 @@ impl ImageExport {
             stride,
             ctx: ctx as usize,
             allocs: Mutex::new(Vec::new()),
+            devices: (0..count).map(|_| OnceLock::new()).collect(),
             born: sys::fork_gen(),
         };
         for s in 0..ready {
@@ -137,7 +145,8 @@ impl ImageExport {
             ));
         };
         let n = self.stride;
-        let made = core.with_context(self.ctx as *mut c_void, || -> Result<(usize, OwnedFd)> {
+        let ctx = self.ctx as *mut c_void;
+        let made = core.with_context(ctx, || -> Result<(usize, DevicePtr, OwnedFd)> {
             let mut p: *mut c_void = std::ptr::null_mut();
             // SAFETY: valid out-pointer.
             if unsafe { (he.alloc)(&raw mut p, n, MEM_HOST_ALLOC_DEVICEMAP) } != SUCCESS {
@@ -174,10 +183,13 @@ impl ImageExport {
             let fd = unsafe { OwnedFd::from_raw_fd(raw) };
             // SAFETY: fcntl on a descriptor this process owns.
             unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
-            Ok((p as usize, fd))
+            Ok((p as usize, dev, fd))
         })?;
-        let (p, fd) = made;
+        let (p, dev, fd) = made;
         allocs.push(p);
+        if let Some(d) = self.devices.get(slot as usize) {
+            let _ = d.set(dev);
+        }
         overlay(
             fd.as_raw_fd(),
             self.base + slot as usize * n,
@@ -193,6 +205,10 @@ impl ImageExport {
     /// Slot `slot`'s dmabuf, held for as long as the export.
     pub(crate) fn fd(&self, slot: u32) -> Option<c_int> {
         self.share.fd(slot)
+    }
+
+    pub(crate) fn devices(&self) -> SlotDevices {
+        Arc::clone(&self.devices)
     }
 }
 

@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 #include <nvbufsurftransform.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -13,9 +14,11 @@
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <set>
 #include <string>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace
@@ -163,16 +166,22 @@ TEST_F(NvBuf, TwoCachesOfOneSlotBothHandItToVic)
   EXPECT_EQ(vic_rgba(from_view, 848, 480), kRgba) << "the other import outlives the first";
 }
 
-// The dmabufs this process has open: the slots its channels map, and each surface's dup.
+// The dmabufs this process holds open: the slots its channels map or a surface holds. Counted by
+// file, not fd: a surface holds one fd of its slot on Orin and two on Thor.
 auto dmabufs_open() -> int
 {
-  int n = 0;
+  std::set<std::pair<dev_t, ino_t>> files;
   for (const auto & e : std::filesystem::directory_iterator("/proc/self/fd")) {
     std::error_code ec;
     const auto to = std::filesystem::read_symlink(e.path(), ec).string();
-    n += static_cast<int>(!ec && to.find("dmabuf") != std::string::npos);
+    struct stat st
+    {
+    };
+    if (!ec && to.find("dmabuf") != std::string::npos && ::stat(e.path().c_str(), &st) == 0) {
+      files.emplace(st.st_dev, st.st_ino);
+    }
   }
-  return n;
+  return static_cast<int>(files.size());
 }
 
 // Up to 2 s for the replaced channel's mapping to go, which the reaper thread lets go.
