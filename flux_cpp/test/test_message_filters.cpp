@@ -22,6 +22,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -171,12 +172,32 @@ TEST_F(Filters, AFrameWhoseHeaderDoesNotReadIsCountedNotForwarded)
   auto pa = pub("bad");
   In a(*node_, topic("bad"), 4, qos());
   ASSERT_EQ(pa.publish("abc", 3), flux::Published::Ok);
-  EXPECT_TRUE(static_cast<flux::detail::Source &>(a).deliver_one());
+  EXPECT_TRUE(static_cast<flux::detail::Source &>(a).deliver_one({}));
   EXPECT_EQ(a.unreadable(), 1U);
   EXPECT_EQ(a.forwarded(), 0U);
   ASSERT_EQ(send(pa, 1, 1), flux::Published::Ok);
-  EXPECT_TRUE(static_cast<flux::detail::Source &>(a).deliver_one());
+  EXPECT_TRUE(static_cast<flux::detail::Source &>(a).deliver_one({}));
   EXPECT_EQ(a.forwarded(), 1U);
+}
+
+// An input's forwarding is its callback: a hook is given its frame and forwards it with run().
+TEST_F(Filters, ACallbackHookIsGivenTheInputsFrame)
+{
+  auto pa = pub("hooked");
+  In a(*node_, topic("hooked"), 4, qos());
+  std::vector<std::uint8_t> forwarded;
+  a.registerCallback(std::function<void(const MsgPtr &)>(
+    [&](const MsgPtr & msg) { forwarded.push_back(msg->view().payload()); }));
+  std::vector<std::optional<std::uint64_t>> stamps;
+  const flux::CallbackHook hook = [&](const flux::Frame * f, std::size_t n, const auto & run) {
+    ASSERT_EQ(n, 1U);
+    stamps.push_back(f->stamp_ns());
+    run();
+  };
+  ASSERT_EQ(send(pa, 3, 7), flux::Published::Ok);
+  ASSERT_TRUE(static_cast<flux::detail::Source &>(a).deliver_one(hook));
+  EXPECT_EQ(stamps, (std::vector<std::optional<std::uint64_t>>{3'000'000'000U}));
+  EXPECT_EQ(forwarded, std::vector<std::uint8_t>{7});
 }
 
 // tf2_ros::MessageFilter drops every message whose header names no frame.
@@ -191,7 +212,7 @@ TEST_F(Filters, TheHeaderCarriesTheFrameId)
   b.set__header__stamp(1, 0);
   b.set__header__frame_id("camera");
   ASSERT_EQ(b.commit__(), flux::Published::Ok);
-  ASSERT_TRUE(static_cast<flux::detail::Source &>(a).deliver_one());
+  ASSERT_TRUE(static_cast<flux::detail::Source &>(a).deliver_one({}));
   EXPECT_EQ(frame_id, "camera");
 }
 
@@ -202,10 +223,10 @@ TEST_F(Filters, ANegativeStampIsCountedNotForwarded)
   In a(*node_, topic("neg"), 4, qos());
   ::message_filters::Cache<Msg> cache(a, 4);
   ASSERT_EQ(send(pa, -1, 1), flux::Published::Ok);
-  EXPECT_TRUE(static_cast<flux::detail::Source &>(a).deliver_one());
+  EXPECT_TRUE(static_cast<flux::detail::Source &>(a).deliver_one({}));
   EXPECT_EQ(a.unreadable(), 1U);
   ASSERT_EQ(send(pa, 2, 2), flux::Published::Ok);
-  EXPECT_TRUE(static_cast<flux::detail::Source &>(a).deliver_one());
+  EXPECT_TRUE(static_cast<flux::detail::Source &>(a).deliver_one({}));
   EXPECT_EQ(a.forwarded(), 1U);
   EXPECT_EQ(cache.getLatestTime().seconds(), 2.0);
 }
@@ -223,7 +244,7 @@ TEST_F(Filters, AQueuedFrameOutlivesTheDeliveryThatQueuedIt)
     }));
   for (std::uint8_t i = 0; i < 20; ++i) {
     ASSERT_EQ(send(pa, i, i), flux::Published::Ok);
-    ASSERT_TRUE(static_cast<flux::detail::Source &>(a).deliver_one());
+    ASSERT_TRUE(static_cast<flux::detail::Source &>(a).deliver_one({}));
   }
   ASSERT_EQ(kept.size(), 3U);
   for (std::uint8_t i = 0; i < 3; ++i) {
@@ -238,7 +259,7 @@ TEST_F(Filters, ACacheWithTheDefaultQoSKeepsUp)
   ::message_filters::Cache<Msg> cache(a, 10);
   for (std::uint8_t i = 0; i < 30; ++i) {
     ASSERT_EQ(send(pa, i, i), flux::Published::Ok);
-    ASSERT_TRUE(static_cast<flux::detail::Source &>(a).deliver_one())
+    ASSERT_TRUE(static_cast<flux::detail::Source &>(a).deliver_one({}))
       << "stalled at frame " << int{i};
   }
   EXPECT_EQ(cache.getLatestTime().seconds(), 29.0);

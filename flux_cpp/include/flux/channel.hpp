@@ -519,6 +519,13 @@ public:
   {
     return flux_frame_trace_channel(raw());
   }
+  // The header's stamp in ns. None for a type without a top-level std_msgs/Header, a frame too
+  // short to hold it or in device memory, a negative stamp, and an empty Frame.
+  [[nodiscard]] auto stamp_ns() const noexcept -> std::optional<std::uint64_t>
+  {
+    std::uint64_t ns = 0;
+    return flux_frame_stamp_ns(raw(), &ns) ? std::optional<std::uint64_t>(ns) : std::nullopt;
+  }
   // CLOCK_MONOTONIC at commit.
   [[nodiscard]] auto publish_ns() const noexcept -> std::uint64_t
   {

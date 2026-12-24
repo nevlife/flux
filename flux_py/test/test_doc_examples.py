@@ -125,6 +125,28 @@ def test_subscribe_with_an_executor(node, capsys):
     assert "(8, 8) uint8" in capsys.readouterr().out
 
 
+def test_a_callback_hook(node, Image, capsys):  # noqa: N803
+    publisher = feed(node, "image", Image)
+    sub = flux.create_subscription(
+        node, "image", flux.QoS(), lambda frame: None, fingerprint=Image.FINGERPRINT__
+    )
+
+    # [doc:py_on_callback]
+    def hook(frames, run):
+        stamps = [s for f in frames if f is not None and (s := f.stamp_ns()) is not None]
+        print("oldest stamp", min(stamps, default=0), "ns")
+        run()  # the callback, once
+
+    ex = flux.Executor()
+    ex.add(sub)
+    ex.on_callback(hook)
+    ex.spin()
+    # [doc:/py_on_callback]
+
+    publisher.join()
+    assert "oldest stamp 1000000000 ns" in capsys.readouterr().out
+
+
 def test_take_without_an_executor(node, capsys):
     pub = flux.Publisher(node, "image", slot_size=4096, slot_count=4)
     # [doc:py_take]

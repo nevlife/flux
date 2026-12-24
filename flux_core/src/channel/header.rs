@@ -301,6 +301,39 @@ fn commit_and_take_carry_the_frames_stamp() {
 }
 
 #[test]
+fn a_frame_gives_its_stamp_and_none_without_one() {
+    let stamped = |offset| {
+        let sh = Arc::new(ChannelShared::new(
+            Arc::new(Segment::create_heap(64, 2, 0, 0).unwrap()),
+            offset,
+        ));
+        let p = Channel::with_shared(Arc::clone(&sh), MemoryPolicy::default());
+        (p, Channel::with_shared(sh, MemoryPolicy::default()))
+    };
+    let frame = |sec: i32, nanosec: u32| {
+        let mut f = [0u8; 12];
+        f[4..8].copy_from_slice(&sec.to_le_bytes());
+        f[8..].copy_from_slice(&nanosec.to_le_bytes());
+        f
+    };
+    let (mut p, mut s) = stamped(4);
+    let mut stamp_of = |bytes: &[u8]| {
+        assert_eq!(p.publish(bytes), Published::Ok);
+        s.take().unwrap().stamp_ns()
+    };
+    assert_eq!(stamp_of(&frame(7, 8)), Some(7_000_000_008));
+    assert_eq!(stamp_of(&frame(-1, 8)), None, "a negative stamp");
+    assert_eq!(stamp_of(&frame(7, 8)[..11]), None, "too short to hold it");
+    let (mut p, mut s) = stamped(crate::trace::NO_STAMP);
+    assert_eq!(p.publish(&frame(7, 8)), Published::Ok);
+    assert_eq!(
+        s.take().unwrap().stamp_ns(),
+        None,
+        "a type without a header"
+    );
+}
+
+#[test]
 fn a_committed_loan_can_keep_its_memory_past_the_channel() {
     let (sh, mut p, s) = pair();
     let mut w = p.loan().unwrap();

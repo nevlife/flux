@@ -95,10 +95,10 @@ auto Join::take(Subscription & sub) -> Frame
   return f;
 }
 
-auto Join::run() -> bool
+auto Join::run(const CallbackHook & hook) -> bool
 {
   if (by_key()) {
-    return run_set();
+    return run_set(hook);
   }
   if (!frames_.fill([this](std::size_t i) { return take(*subs_[i]); })) {
     return false;
@@ -107,7 +107,7 @@ auto Join::run() -> bool
   // A callback that throws used its frames too: the next run starts from the next ones.
   try {
     trace_inputs(frames_.frames());
-    cb_(frames_.frames());
+    call(hook, frames_.frames());
   } catch (...) {
     frames_.clear();
     throw;
@@ -116,7 +116,7 @@ auto Join::run() -> bool
   return true;
 }
 
-auto Join::run_set() -> bool
+auto Join::run_set(const CallbackHook & hook) -> bool
 {
   std::vector<Frame> & held = frames_.frames();
   sets_.fill([&](std::size_t i) {
@@ -150,8 +150,18 @@ auto Join::run_set() -> bool
     }
   });
   trace_inputs(set_);
-  cb_(set_);
+  call(hook, set_);
   return true;
+}
+
+void Join::call(const CallbackHook & hook, std::vector<Frame> & frames)
+{
+  if (!hook) {
+    cb_(frames);
+    return;
+  }
+  auto callback = [this, &frames] { cb_(frames); };
+  detail::call_hooked(hook, frames.data(), frames.size(), callback);
 }
 
 }  // namespace flux

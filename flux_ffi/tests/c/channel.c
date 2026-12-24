@@ -90,7 +90,10 @@ static void shm_publisher_and_subscriber(void)
   flux_frame v = {0};
   CHECK(flux_channel_take_blocking(s, 1000000000, &v) == FLUX_OK);
   CHECK(flux_frame_publish_ns(&v) > 0);
+  uint64_t stamp = 7;  // an untyped channel has no header
+  CHECK(!flux_frame_stamp_ns(&v, &stamp) && stamp == 7);
   flux_frame_release(&v);
+  CHECK(!flux_frame_stamp_ns(&v, &stamp));
   CHECK(flux_channel_fence_failed(p) == 0 && flux_channel_fence_failed(s) == 0);
 
   flux_channel_stats st;

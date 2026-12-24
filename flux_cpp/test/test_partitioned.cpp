@@ -477,6 +477,104 @@ TEST_F(Partitioned, AGroupAnotherExecutorServesIsLeftToIt)
   own_thread.join();
 }
 
+TEST_F(Partitioned, ACallbackHookRunsOnlyTheCallbacksOfItsGroup)
+{
+  auto pa = pub("cbhook_a");
+  auto pb = pub("cbhook_b");
+  std::atomic<int> a_got{0};
+  std::atomic<int> b_got{0};
+  std::atomic<std::thread::id> a_thread{};
+  flux::Subscription sa(
+    *node_, topic("cbhook_a"), 4,
+    [&](const flux::Frame &) {
+      a_thread = std::this_thread::get_id();
+      ++a_got;
+    },
+    {});
+  flux::Subscription sb(*node_, topic("cbhook_b"), 4, [&](const flux::Frame &) { ++b_got; }, {});
+  std::atomic<int> hooked{0};
+  std::atomic<std::thread::id> hook_thread{};
+  const flux::CallbackHook hook = [&](const flux::Frame *, std::size_t count, const auto & run) {
+    EXPECT_EQ(count, 1U);
+    hook_thread = std::this_thread::get_id();
+    ++hooked;
+    run();
+  };
+  flux::PartitionedExecutor ex;
+  ex.add(sa, a_);
+  ex.add(sb, b_);
+  ex.add_node(node_);
+  ex.on_callback(a_, hook);
+  EXPECT_THROW(ex.on_callback(a_, hook), flux::Error);
+  EXPECT_THROW(ex.on_callback(nullptr, hook), flux::Error);
+  EXPECT_THROW(ex.on_callback(b_, {}), flux::Error);
+  Spinning spin(ex);
+  ASSERT_EQ(pa.publish("x", 1), flux::Published::Ok);
+  ASSERT_EQ(pb.publish("y", 1), flux::Published::Ok);
+  ASSERT_TRUE(eventually([&] { return a_got == 1 && b_got == 1; }));
+  EXPECT_THROW(ex.on_callback(b_, hook), std::logic_error);
+  EXPECT_EQ(hooked, 1);
+  EXPECT_EQ(hook_thread.load(), a_thread.load());
+  EXPECT_EQ(spin.stop(), "");
+}
+
+TEST_F(Partitioned, ACallbackHookForAGroupNoThreadServesIsRefused)
+{
+  auto other = std::make_shared<rclcpp::Node>("flux_part_other");
+  auto stray = other->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive, false);
+  flux::PartitionedExecutor ex;
+  ex.add_node(node_);
+  ex.on_callback(stray, [](const flux::Frame *, std::size_t, const auto & run) { run(); });
+  EXPECT_THROW(ex.spin(), flux::Error);
+}
+
+// Asked for each group without a hook of its own, on that group's thread; its hook then runs the
+// group's callbacks.
+TEST_F(Partitioned, AHookForEveryGroupIsAskedOnItsThread)
+{
+  auto pa = pub("cbmake_a");
+  auto pb = pub("cbmake_b");
+  std::atomic<int> got{0};
+  flux::Subscription sa(*node_, topic("cbmake_a"), 4, [&](const flux::Frame &) { ++got; }, {});
+  flux::Subscription sb(*node_, topic("cbmake_b"), 4, [&](const flux::Frame &) { ++got; }, {});
+  std::mutex m;
+  std::set<const rclcpp::CallbackGroup *> asked;
+  std::atomic<int> by_made{0};
+  std::atomic<int> by_own{0};
+  flux::PartitionedExecutor ex;
+  ex.add(sa, a_);
+  ex.add(sb, b_);
+  ex.add_node(node_);
+  ex.on_callback(b_, [&](const flux::Frame *, std::size_t, const auto & run) {
+    ++by_own;
+    run();
+  });
+  ex.on_callback([&](const auto & node, const auto & group) -> flux::CallbackHook {
+    EXPECT_EQ(node, node_->get_node_base_interface());
+    const std::lock_guard<std::mutex> lk(m);
+    asked.insert(group.get());
+    if (group != a_) {
+      return {};
+    }
+    return [&](const flux::Frame *, std::size_t, const auto & run) {
+      ++by_made;
+      run();
+    };
+  });
+  EXPECT_THROW(
+    ex.on_callback([](const auto &, const auto &) { return flux::CallbackHook(); }), flux::Error);
+  Spinning spin(ex);
+  ASSERT_EQ(pa.publish("x", 1), flux::Published::Ok);
+  ASSERT_EQ(pb.publish("y", 1), flux::Published::Ok);
+  ASSERT_TRUE(eventually([&] { return got == 2; }));
+  EXPECT_EQ(by_made, 1);
+  EXPECT_EQ(by_own, 1);
+  EXPECT_EQ(spin.stop(), "");
+  const std::lock_guard<std::mutex> lk(m);
+  EXPECT_EQ(asked.count(a_.get()), 1U);
+  EXPECT_EQ(asked.count(b_.get()), 0U);
+}
+
 TEST_F(Partitioned, MisuseIsRefused)
 {
   flux::Subscription pull(*node_, topic("misuse"), flux::QoS{}, {}, {});

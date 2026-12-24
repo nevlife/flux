@@ -149,6 +149,7 @@ auto flux::create_subscription(node, topic, const QoS & qos, Callback cb,
 | `meta()` | `ndim`, `dtype`(`FLUX_DTYPE_*`), `itemsize`, `nbytes`, `shape[]` |
 | `ticket()` | 채널 안의 프레임 번호. 발행 순서대로 증가한다 |
 | `publish_ns()` | commit 시각(`CLOCK_MONOTONIC`) |
+| `stamp_ns()` | header의 stamp(ns), `std::optional<std::uint64_t>`. 최상위 `std_msgs/Header`가 없는 타입, stamp를 담기에 짧거나 GPU 메모리에 있는 프레임, 음수 stamp, 빈 `Frame`은 없음이다 |
 | `release()` | 슬롯을 일찍 반납한다. 소멸자도 같은 일을 한다 |
 
 ### flux::Executor
@@ -196,6 +197,40 @@ void tick()
   (void)pub->publish(data.data(), data.size());
 }
 ```
+
+### 콜백 감싸기
+
+`on_callback(hook)`을 주면 executor는 flux 구독, `Join`, flux message_filters 입력의 콜백을 직접 부르지 않고 `hook(frames, count, run)`을 부른다. 훅이 `run()`을 부르면 콜백이 실행된다. 콜백마다 스레드 우선순위를 정하는 것처럼, 콜백 앞뒤에 할 일을 노드 코드 밖에서 정하는 위치다.
+
+```cpp doc:cpp_on_callback
+flux::Executor ex;
+ex.add(*sub);
+ex.on_callback(
+  [](const flux::Frame * frames, std::size_t count, const std::function<void()> & run) {
+    std::optional<std::uint64_t> oldest;
+    for (std::size_t i = 0; i < count; ++i) {
+      if (const auto stamp = frames[i].stamp_ns(); stamp && (!oldest || *stamp < *oldest)) {
+        oldest = stamp;
+      }
+    }
+    std::cout << "oldest stamp " << oldest.value_or(0) << " ns\n";
+    run();  // the callback, once
+  });
+ex.spin();
+```
+
+```cpp
+using flux::CallbackHook =
+  std::function<void(const Frame * frames, std::size_t count, const std::function<void()> & run)>;
+void flux::Executor::on_callback(CallbackHook hook);
+```
+
+- `frames`는 콜백이 받는 프레임이다. 구독과 message_filters 입력은 1개, `Join`은 콜백과 같은 순서의 입력 전부다. 빠진 입력은 빈 `Frame`이다. 콜백이 프레임을 move할 수 있으므로 `run()` 전에 읽는다.
+- 훅은 `run()`을 한 번, 훅이 실행되는 동안 부른다. 두 번째 호출은 `std::logic_error`다. 부르지 않으면 콜백은 실행되지 않고, 프레임은 콜백이 실행된 것처럼 반납된다.
+- 훅과 콜백은 같은 스레드에서, 콜백이 끝난 뒤 발행([위](#콜백이-끝난-뒤-발행))의 범위 안에서 실행된다. 훅이나 `run()`의 예외는 콜백의 예외와 같다. 프레임은 반납되고 붙잡아 둔 프레임은 발행되지 않으며 `spin()`이 그 예외를 던진다.
+- ROS 콜백(타이머, 구독, 서비스 등)에는 프레임이 없으므로 훅을 거치지 않는다.
+- 훅이 없으면 콜백마다 분기 하나만 더 실행한다. 할당은 없다.
+- spin 중에는 `std::logic_error`, 빈 훅과 두 번째 훅은 `flux::Error`(`Status::InvalidArgument`)다.
 
 ## executor 없이 읽기
 
@@ -330,6 +365,8 @@ ex.spin();
 | `remove_node(node)` | 노드의 그룹 스레드를 멈추고 join한 뒤 반환한다. 이후 노드를 소멸시켜도 된다. 그 그룹 스레드 안에서는 호출하지 않는다 |
 | `on_thread_start(group, fn)` | 그룹 스레드가 실행되기 전에 그 스레드에서 `fn`을 호출한다. 스레드 우선순위와 CPU를 정하는 위치다 |
 | `on_thread_start(fn)` | 모든 그룹의 스레드가 실행되기 전에 `fn(node, group)`을 호출한다. 그룹별 훅보다 먼저 실행된다. 하나만 설정 가능하다 |
+| `on_callback(group, hook)` | 그룹 스레드의 [`on_callback`](#콜백-감싸기)이다. 다른 그룹의 콜백에는 적용되지 않는다. `on_thread_start(group, fn)`과 같이 spin 중에는 `std::logic_error`, 그룹마다 하나이고, 스레드가 맡지 않는 그룹이면 `spin()`이 거절한다 |
+| `on_callback(make)` | 자기 훅이 없는 그룹마다, 그 그룹의 스레드에서 thread-start 훅보다 먼저 `make(node, group)`을 호출한다. 반환한 훅이 그 그룹의 훅이고, 빈 훅이면 훅이 없다. 하나만 설정 가능하다 |
 | `add(join, group, priority = 0)` | [`Join`](#join)의 입력을 모두 그룹에 넣는다 |
 | `add_sync_group(inputs...)` | 한 message_filters synchronizer의 입력들을 알린다. 입력들이 여러 그룹에 흩어져 있으면 `spin()`이 거절한다 |
 | `spin()` | 어느 스레드에서든 첫 오류가 발생하면 모든 스레드를 멈추고 그 오류를 다시 던진다 |
@@ -434,6 +471,7 @@ int main(int argc, char ** argv)
 | `ComponentManager(node_name = "ComponentManager", options = ...)` | 기본 `options`는 rclcpp_components의 매니저와 같다 |
 | `on_node_added(node)` | 노드를 로드하는 스레드에서, 노드의 스레드가 시작되기 전에 호출한다. 예외를 던지면 로드를 거절한다 |
 | `on_thread_start(node, group)` | 각 그룹의 스레드에서 첫 콜백 전에 호출한다. 컨테이너 자신의 그룹과 나중에 생긴 그룹도 포함한다. 예외를 던지면 컨테이너가 멈춘다 |
+| `callback_hook(node, group)` | 각 그룹의 스레드에서 `on_thread_start` 전에 호출한다. 반환한 훅이 그 그룹의 [`on_callback`](#콜백-감싸기)이다. 기본 구현은 빈 훅을 반환하고, 그러면 콜백 경로에 비용이 없다 |
 | `spin()`, `cancel()` | 컨테이너를 실행하고 멈춘다. `cancel()`은 signal handler에서도 호출 가능하다. `spin()`은 매니저 소멸 전에 반환해야 한다 |
 | `run_component_container<Manager>(argc, argv)` | `rclcpp::init`, `Manager` 생성, 프로세스 이름 설정, `spin()`, `rclcpp::shutdown`을 하는 `main`이다. 종료 코드를 반환한다. `Manager`는 인자 없이 생성 가능해야 한다 |
 

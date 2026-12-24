@@ -120,7 +120,7 @@ flux.create_subscription(node, topic, qos, callback, *, fingerprint=flux.NO_SCHE
 ```
 
 - 인자 순서는 C++ `flux::create_subscription`과 같다. `qos`가 `None`이면 `flux.QoS()`이고, `callback`이 `None`이면 `take()`로 받는다. `callback` 뒤의 인자는 이름으로만 받는다. `flux.Subscription(node, topic, callback=None, *, qos=None, ...)` 생성자도 같은 인자를 받는다.
-- 콜백과 `take()`는 `flux.Frame`을 준다. `frame.array`는 슬롯을 가리키는 읽기 전용 numpy 배열이다. `np.asarray(frame)`도 같은 배열이고, `bytes(frame)`은 복사본이다. `shape`, `dtype`, `nbytes`, `aux`(aux 바이트)도 읽는다. `bfloat16` 프레임은 bit가 같은 `uint16` 배열로 읽힌다.
+- 콜백과 `take()`는 `flux.Frame`을 준다. `frame.array`는 슬롯을 가리키는 읽기 전용 numpy 배열이다. `np.asarray(frame)`도 같은 배열이고, `bytes(frame)`은 복사본이다. `shape`, `dtype`, `nbytes`, `aux`(aux 바이트)도 읽는다. `frame.stamp_ns()`는 header의 stamp(ns)이고, C++ `Frame::stamp_ns()`가 없음을 주는 프레임과 해제한 Frame에서는 `None`이다. `bfloat16` 프레임은 bit가 같은 `uint16` 배열로 읽힌다.
 - Frame이나 그 배열(과 slice, view)이 남아 있는 동안 구독은 그 슬롯을 점유한다. `frame.release()`나 `with frame:` 블록의 끝에서 Frame은 슬롯을 놓지만, 이미 내준 배열은 자기가 사라질 때까지 슬롯을 점유한다. 콜백 밖에서 쓸 값은 `frame.array.copy()`처럼 복사한다. 동시에 보유 가능한 프레임 수는 QoS `max_borrow`(기본 4)다. 장치 메모리 프레임의 `__cuda_array_interface__`를 한 번이라도 읽으면(`hasattr`로 확인만 해도) `release()`와 `with` 블록의 끝은 슬롯을 놓지 않고, Frame 객체가 사라질 때 놓는다. 받는 쪽이 그 메모리를 언제까지 읽을지 알 수 없기 때문이다([gpu.md](gpu.md)). torch는 `torch.from_dlpack()`으로 받는다.
 - CPU 구독의 Frame은 `np.array(frame, copy=..., dtype=...)`의 `copy`와 `dtype`을 numpy의 규칙대로 따른다. `__dlpack__`은 `frame.array`의 것과 같다. 읽기 전용 배열이라서 numpy 2는 DLPack 1.0을 요청한 소비자(`max_version`)에게만 읽기 전용 표시와 함께 내주고, numpy 1.x는 항상 거절한다. GPU 구독의 Frame은 [gpu.md](gpu.md)에 있다.
 - QoS에 거절되는 값이 있으면 생성자가 `flux.Error`를 던진다.
@@ -136,6 +136,7 @@ flux.create_subscription(node, topic, qos, callback, *, fingerprint=flux.NO_SCHE
 | `add_node(node)` | rclpy 노드를 추가한다 |
 | `spin()` | `cancel()`, 콜백 예외, rclpy context 종료 중 하나가 일어날 때까지 실행한다 |
 | `cancel()` | 어느 스레드, 콜백, signal handler에서든 spin을 끝낸다. spin 전에 호출하면 다음 `spin()`이 바로 끝난다. C++와 rclcpp의 `cancel()`과 같은 이름이다 |
+| `on_callback(hook)` | flux 콜백마다 콜백 대신 `hook(frames, run)`을 부른다([아래](#콜백-감싸기)) |
 
 - flux 구독만 있으면 executor는 rclpy executor 없이 실행된다. 대기 중에는 GIL을 해제하고, 콜백을 호출할 때와 100 ms마다 GIL을 획득한다.
 - 노드가 있으면 helper 스레드가 GIL 없이 프레임을 기다렸다가 rclpy executor에 task를 넣는다.
@@ -249,6 +250,28 @@ copy = frame_to_msg(Image.View(frame))
 
 ROS 2 노드도 같은 토픽을 구독해야 하면 발행자를 `mirror_to_ros=True`로 생성해 같은 이름의 ROS 2 토픽에도 발행한다([ros2_tools.md](ros2_tools.md#발행자의-ros-2-mirror)).
 
+### 콜백 감싸기
+
+`on_callback(hook)`은 C++ `flux::Executor::on_callback`과 같다([cpp.md](cpp.md#콜백-감싸기)). executor는 flux 구독, `Join`, `flux.message_filters.Subscriber`의 콜백 대신 `hook(frames, run)`을 부르고, 훅이 `run()`을 부르면 콜백이 실행된다.
+
+```python doc:py_on_callback
+def hook(frames, run):
+    stamps = [s for f in frames if f is not None and (s := f.stamp_ns()) is not None]
+    print("oldest stamp", min(stamps, default=0), "ns")
+    run()  # the callback, once
+
+ex = flux.Executor()
+ex.add(sub)
+ex.on_callback(hook)
+ex.spin()
+```
+
+- `frames`는 콜백이 받는 프레임의 목록이다. 구독은 1개, `Join`은 콜백과 같은 순서의 입력 전부이고, 빠진 입력은 `None`이다.
+- `run()`은 한 번, 훅이 실행되는 동안 부른다. 두 번째 호출과 훅이 반환한 뒤의 호출은 `flux.UsageError`다. 부르지 않으면 콜백은 실행되지 않고 프레임은 콜백이 실행된 것처럼 반납된다.
+- 훅이나 콜백의 예외는 콜백의 예외처럼 `spin()`을 끝내고, 붙잡아 둔 프레임은 발행되지 않는다.
+- rclpy 콜백에는 프레임이 없으므로 훅을 거치지 않는다.
+- spin 중에는 `flux.UsageError`, `None`과 두 번째 훅은 `flux.InvalidArgument`다.
+
 ## PartitionedExecutor
 
 `flux.PartitionedExecutor`는 flux 구독을 넣은 콜백 그룹마다 스레드 하나, 노드마다 rclpy 스레드 하나를 생성한다.
@@ -275,6 +298,7 @@ ex.spin()
 | `add(source, group, priority=0)` | 구독, `flux.message_filters.Subscriber`, [`Join`](#join)을 그룹에 추가한다. Reentrant 그룹은 `flux.InvalidArgument`다 |
 | `add_node(node)` | 노드의 ROS 엔티티를 그 노드의 스레드에서 실행한다 |
 | `on_thread_start(unit, init)` | 그룹이나 노드의 스레드가 실행되기 전에 `init()`을 그 스레드에서 호출한다 |
+| `on_callback(group, hook)` | flux 구독을 넣은 rclpy 그룹 스레드의 [`on_callback`](#콜백-감싸기)이다. 그룹마다 하나이고, 그룹이 아니면 `TypeError`, flux 구독이 없는 그룹이면 `spin()`이 `flux.InvalidArgument`로 거절한다. 노드 스레드는 rclpy 콜백만 실행하므로 받지 않는다. C++의 `on_callback(make)`는 없다 |
 | `add_sync_group(*inputs)` | 한 synchronizer의 입력들을 알린다. 입력은 모두 flux 입력이고 한 그룹에 있어야 한다 |
 | `spin()` | 어느 스레드에서든 첫 오류가 발생하면 모든 스레드를 멈추고 그 오류를 여기서 낸다 |
 | `cancel()` | 어느 스레드에서든 spin을 끝낸다 |

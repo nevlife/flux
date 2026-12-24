@@ -45,7 +45,7 @@ struct Feed : flux::detail::Source
     }
     return attached;
   }
-  auto deliver_one() -> bool override
+  auto deliver_one(const flux::CallbackHook &) -> bool override
   {
     if (fail) {
       throw std::runtime_error("deliver failed");
@@ -70,7 +70,7 @@ struct Late : flux::detail::Source
   std::atomic<int> delivered{0};
 
   auto attach() -> bool override { return sub.attach_for_executor(); }
-  auto deliver_one() -> bool override
+  auto deliver_one(const flux::CallbackHook &) -> bool override
   {
     if (!sub.take_for_executor()) {
       return false;

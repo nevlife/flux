@@ -1009,6 +1009,19 @@ pub unsafe extern "C" fn flux_frame_trace_channel(v: *const flux_frame) -> *cons
         .map_or(std::ptr::null(), Frame::trace_channel)
 }
 
+/// The frame's `header.stamp` in ns in `out`; false for a type without a top-level
+/// `std_msgs/Header`, a frame too short or in device memory, a negative stamp, an empty frame.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_frame_stamp_ns(v: *const flux_frame, out: *mut u64) -> bool {
+    // SAFETY: valid view storage.
+    let Some(ns) = unsafe { view_ref(v) }.get().and_then(Frame::stamp_ns) else {
+        return false;
+    };
+    // SAFETY: `out` is valid for a write.
+    unsafe { out.write(ns) };
+    true
+}
+
 /// `CLOCK_MONOTONIC` at commit.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_frame_publish_ns(v: *const flux_frame) -> u64 {

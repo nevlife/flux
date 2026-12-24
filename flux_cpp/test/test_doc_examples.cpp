@@ -194,6 +194,35 @@ TEST_F(Doc, SubscribeWithAnExecutor)
     testing::internal::GetCapturedStdout().find("64 bytes, 2 dimensions"), std::string::npos);
 }
 
+TEST_F(Doc, ACallbackHook)
+{
+  std::thread publisher = feed("image", Image::kFingerprint);
+  testing::internal::CaptureStdout();
+
+  auto sub = flux::create_subscription(
+    *node, "image", flux::QoS{}, [](const flux::Frame &) {}, {}, Image::kFingerprint);
+  // [doc:cpp_on_callback]
+  flux::Executor ex;
+  ex.add(*sub);
+  ex.on_callback(
+    [](const flux::Frame * frames, std::size_t count, const std::function<void()> & run) {
+      std::optional<std::uint64_t> oldest;
+      for (std::size_t i = 0; i < count; ++i) {
+        if (const auto stamp = frames[i].stamp_ns(); stamp && (!oldest || *stamp < *oldest)) {
+          oldest = stamp;
+        }
+      }
+      std::cout << "oldest stamp " << oldest.value_or(0) << " ns\n";
+      run();  // the callback, once
+    });
+  ex.spin();
+  // [doc:/cpp_on_callback]
+
+  publisher.join();
+  EXPECT_NE(
+    testing::internal::GetCapturedStdout().find("oldest stamp 1000000000 ns"), std::string::npos);
+}
+
 TEST_F(Doc, TakeWithoutAnExecutor)
 {
   flux::PublisherOptions options;

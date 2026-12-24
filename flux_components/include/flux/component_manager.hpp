@@ -39,6 +39,11 @@ protected:
   // On each group's thread before its first callback. An exception stops spin().
   virtual void on_thread_start(
     const NodeBase::SharedPtr & node, const rclcpp::CallbackGroup::SharedPtr & group);
+  // On each group's thread, ahead of on_thread_start(): the group's callback hook
+  // (PartitionedExecutor::on_callback), empty for none. An exception stops spin().
+  virtual auto callback_hook(
+    const NodeBase::SharedPtr & node,
+    const rclcpp::CallbackGroup::SharedPtr & group) -> CallbackHook;
 
   void add_node_to_executor(std::uint64_t node_id) override;
   void remove_node_from_executor(std::uint64_t node_id) override;

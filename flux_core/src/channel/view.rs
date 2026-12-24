@@ -234,6 +234,12 @@ impl Frame {
         self.sh.trace_handle()
     }
 
+    /// The frame's `header.stamp` in ns. None for a type without a top-level `std_msgs/Header`, a
+    /// frame too short to hold it or in device memory, and a negative stamp.
+    pub fn stamp_ns(&self) -> Option<u64> {
+        u64::try_from(self.sh.stamp(self.slot, self.meta.nbytes)?).ok()
+    }
+
     /// `CLOCK_MONOTONIC` nanoseconds at commit.
     pub fn publish_ns(&self) -> u64 {
         self.sh

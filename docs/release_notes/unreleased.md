@@ -59,6 +59,8 @@
 * C ABI의 `flux_source`에 선택 항목 `due`가 있다. 프레임이 없어도 `deliver_one`을 호출할 시각이다
 * 한 브랜치가 ROS 2 Jazzy와 Lyrical을 같은 기능으로 지원한다. Lyrical의 C++ 메시지에서 `uint8[]`은 `rosidl::Buffer`이고, `flux_wrapper`는 이것을 CPU 바이트 배열로만 다룬다([ros2_tools.md](../ros2_tools.md#메시지-타입)). `record_flux`, `play_flux`의 옵션은 설치된 rosbag2의 것이라 배포판마다 다르다([ros2_tools.md](../ros2_tools.md#flux_bag))
 * `Join`이 실행한 세트, 시간 제한으로 실행한 세트, 발행자가 없어 뺀 입력, 늦어서 버린 프레임, `key`가 번호를 주지 않은 프레임을 센다(C++ `Join::stats()`, Python `Join.stats()`). executor가 실행하는 중에도 어느 스레드에서든 읽는다([cpp.md](../cpp.md#실행-기록), [python.md](../python.md#실행-기록))
+* 프레임이 header의 stamp를 준다(C++ `Frame::stamp_ns()`, Python `Frame.stamp_ns()`, C `flux_frame_stamp_ns`). header가 없는 타입과 음수 stamp는 없음이다
+* executor가 flux 구독, `Join`, flux message_filters 입력의 콜백 대신 훅을 부른다(C++ `Executor::on_callback(hook)`, `PartitionedExecutor::on_callback(group, hook)`과 모든 그룹용 `on_callback(make)`, `ComponentManager::callback_hook(node, group)`, Python `Executor.on_callback(hook)`, `PartitionedExecutor.on_callback(group, hook)`). 훅은 콜백이 받는 프레임을 보고 `run()`으로 콜백을 실행한다. 콜백마다 할 일을 노드 코드 밖에서 정하는 위치다. ROS 콜백은 거치지 않는다([cpp.md](../cpp.md#콜백-감싸기), [python.md](../python.md#콜백-감싸기))
 
 ### 버그 수정
 

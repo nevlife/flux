@@ -110,7 +110,7 @@ private:
 
   private:
     auto attach() -> bool override { return join_.attach(sub_); }
-    auto deliver_one() -> bool override { return join_.run(); }
+    auto deliver_one(const CallbackHook & hook) -> bool override { return join_.run(hook); }
     [[nodiscard]] auto channel() const -> const detail::Channel * override
     {
       return join_.channel(sub_);
@@ -129,8 +129,9 @@ private:
   static auto watch(const Subscription & sub) -> const detail::Watch *;
   static auto take(Subscription & sub) -> Frame;
   [[nodiscard]] auto by_key() const noexcept -> bool { return static_cast<bool>(key_); }
-  auto run() -> bool;
-  auto run_set() -> bool;
+  auto run(const CallbackHook & hook) -> bool;
+  auto run_set(const CallbackHook & hook) -> bool;
+  void call(const CallbackHook & hook, std::vector<Frame> & frames);
 
   std::vector<Subscription *> subs_;
   std::vector<std::unique_ptr<Input>> inputs_;

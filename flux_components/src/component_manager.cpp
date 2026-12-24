@@ -10,6 +10,9 @@ ComponentManager::ComponentManager(std::string node_name, const rclcpp::NodeOpti
 {
   ex_.on_thread_start(
     [this](const NodeBase::SharedPtr & node, const auto & group) { on_thread_start(node, group); });
+  ex_.on_callback([this](const NodeBase::SharedPtr & node, const auto & group) {
+    return callback_hook(node, group);
+  });
   ex_.add_node(get_node_base_interface());
 }
 
@@ -30,6 +33,12 @@ void ComponentManager::on_node_added(const NodeBase::SharedPtr &)
 void ComponentManager::on_thread_start(
   const NodeBase::SharedPtr &, const rclcpp::CallbackGroup::SharedPtr &)
 {
+}
+
+auto ComponentManager::callback_hook(
+  const NodeBase::SharedPtr &, const rclcpp::CallbackGroup::SharedPtr &) -> CallbackHook
+{
+  return {};
 }
 
 // rclcpp_components reports only its own exception type as a failed load, and leaves the node in

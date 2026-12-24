@@ -73,14 +73,19 @@ public:
 private:
   // The executor's, through detail::Source.
   auto attach() -> bool override { return sub_.attach(); }
-  auto deliver_one() -> bool override
+  auto deliver_one(const CallbackHook & hook) -> bool override
   {
     Frame f = sub_.sub_.take_for_executor();
     sub_.report_refusal();
     if (!f) {
       return false;
     }
-    forward(std::move(f));
+    if (!hook) {
+      forward(std::move(f));
+      return true;
+    }
+    auto callback = [this, &f] { forward(std::move(f)); };
+    detail::call_hooked(hook, &f, 1, callback);
     return true;
   }
   [[nodiscard]] auto channel() const -> const detail::Channel * override { return sub_.channel(); }

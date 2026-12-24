@@ -58,14 +58,19 @@ auto Subscription::attach() -> bool
   return attached;
 }
 
-auto Subscription::deliver_one() -> bool
+auto Subscription::deliver_one(const CallbackHook & hook) -> bool
 {
   Frame v = sub_.take_for_executor();
   report_refusal();
   if (!v) {
     return false;
   }
-  cb_(std::move(v));
+  if (!hook) {
+    cb_(std::move(v));
+    return true;
+  }
+  auto callback = [this, &v] { cb_(std::move(v)); };
+  detail::call_hooked(hook, &v, 1, callback);
   return true;
 }
 

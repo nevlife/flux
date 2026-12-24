@@ -970,7 +970,7 @@ impl Channel {
                 t,
                 s,
                 self.lost,
-                self.sh.stamp(s, meta.nbytes),
+                self.sh.stamp(s, meta.nbytes).unwrap_or(0),
             ));
             return Some(Frame {
                 sh: Arc::clone(&self.sh),

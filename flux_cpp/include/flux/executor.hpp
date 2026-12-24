@@ -54,6 +54,12 @@ public:
   void add(detail::Source & src, std::int32_t priority = 0);
   // Every input of `join`.
   void add(Join & join, std::int32_t priority = 0);
+  // Called instead of each callback of a flux subscription, Join or message_filters input this
+  // executor runs, on its thread: `frames` are what the callback is given (one, or a Join's inputs
+  // in its order, empty for a missing one), and the hook runs the callback by calling `run` once
+  // (CallbackHook). Its exception or the callback's ends spin() as a callback's does. ROS callbacks
+  // have no frame and run without it. Not while spinning; one per executor.
+  void on_callback(CallbackHook hook);
 
   void spin() override;
   void spin_some(std::chrono::nanoseconds max_duration = std::chrono::nanoseconds(0)) override;
@@ -86,6 +92,7 @@ private:
   auto next_ros_timeout(std::int64_t limit_ns) -> std::int64_t;
 
   detail::Executor core_;
+  bool hooked_ = false;
   detail::ExecutorHandle handle_;
   // Shared with hooks, which run on rmw threads and can outlive a call into this executor.
   std::shared_ptr<std::atomic<bool>> ros_ready_ = std::make_shared<std::atomic<bool>>(false);

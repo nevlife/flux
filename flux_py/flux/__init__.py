@@ -587,6 +587,22 @@ class Executor:
             for sub in _inputs(source):
                 _add_context(self._contexts, sub._context)
 
+    def on_callback(self, hook):
+        """Calls hook(frames, run) instead of each callback of a flux subscription, Join or
+        flux.message_filters input this executor runs, on its thread: `frames` is a list of what
+        the callback is given (one frame, or a Join's inputs in its order, None for a missing one),
+        and the hook runs the callback by calling run() once, while it runs; a second call raises
+        UsageError. Without a call the callback does not run, and the frames are released as after
+        it. Read the frames before run(). An exception from the hook or the callback ends spin()
+        as a callback's does. rclpy callbacks have no frame and run without it. Not while
+        spinning; one per executor."""
+        with self._lock:
+            if self._spinning:
+                raise UsageError("flux: on_callback() while spinning")
+            if hook is None:
+                raise InvalidArgument("flux: on_callback() needs a hook")
+            self._flux.on_callback(hook)
+
     def add_node(self, node):
         with self._lock:
             if self._spinning:
@@ -683,6 +699,7 @@ class PartitionedExecutor:
         self._groups = {}
         self._nodes = []
         self._init = {}
+        self._hooks = {}
         self._sync = []
         self._spinning = False
         self._stop = False
@@ -718,6 +735,18 @@ class PartitionedExecutor:
             raise InvalidArgument("flux: this group or node already has a thread-start hook")
         self._init[id(unit)] = (unit, init)
 
+    def on_callback(self, group, hook):
+        """Executor.on_callback() for the thread of `group`, an rclpy CallbackGroup given flux
+        sources, under the rules of on_thread_start()."""
+        self._idle("on_callback")
+        if group is None or hook is None:
+            raise InvalidArgument("flux: on_callback() needs both")
+        if not isinstance(group, CallbackGroup):
+            raise TypeError("flux: on_callback() takes an rclpy CallbackGroup")
+        if id(group) in self._hooks:
+            raise InvalidArgument("flux: the group already has a callback hook")
+        self._hooks[id(group)] = (group, hook)
+
     def add_sync_group(self, *inputs):
         """The inputs of one synchronizer: all flux and in one group, refused otherwise."""
         self._idle("add_sync_group")
@@ -737,7 +766,7 @@ class PartitionedExecutor:
         try:
             self._check()
             children = [
-                _FluxThread(self, f"flux-g{i}", subs, self._hook(group))
+                _FluxThread(self, f"flux-g{i}", subs, self._hook(group), self._callback_hook(group))
                 for i, (group, subs) in enumerate(self._groups.values())
             ] + [
                 _RosThread(self, f"flux-n{i}", node, self._hook(node))
@@ -781,6 +810,9 @@ class PartitionedExecutor:
     def _hook(self, unit):
         return self._init.get(id(unit), (None, None))[1]
 
+    def _callback_hook(self, group):
+        return self._hooks.get(id(group), (None, None))[1]
+
     def _contexts_ok(self):
         contexts = [weakref.ref(node.context) for node in self._nodes]
         for _, entries in self._groups.values():
@@ -801,6 +833,8 @@ class PartitionedExecutor:
             raise InvalidArgument(
                 "flux: a thread-start hook names a group or node no thread serves"
             )
+        if any(key not in self._groups for key in self._hooks):
+            raise InvalidArgument("flux: a callback hook names a group no thread serves")
         self._check_flux_only()
         for inputs in self._sync:
             if not all(isinstance(i, Subscription) or hasattr(i, "subscription") for i in inputs):
@@ -826,10 +860,12 @@ class PartitionedExecutor:
 
 
 class _FluxThread:
-    def __init__(self, owner, name, subs, init):
+    def __init__(self, owner, name, subs, init, hook):
         self._ex = _flux._Executor()
         for source, priority in subs:
             _add_to(self._ex, source, priority)
+        if hook is not None:
+            self._ex.on_callback(hook)
         self._thread = threading.Thread(
             target=self._run, args=(owner, init), name=name, daemon=True
         )

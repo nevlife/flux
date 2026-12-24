@@ -554,6 +554,10 @@ uint64_t flux_frame_ticket(const struct flux_frame *v);
 // The channel as trace events name it (`flux/trace.h`), NULL for an empty frame.
 const void *flux_frame_trace_channel(const struct flux_frame *v);
 
+// The frame's `header.stamp` in ns in `out`; false for a type without a top-level
+// `std_msgs/Header`, a frame too short or in device memory, a negative stamp, an empty frame.
+bool flux_frame_stamp_ns(const struct flux_frame *v, uint64_t *out);
+
 // `CLOCK_MONOTONIC` at commit.
 uint64_t flux_frame_publish_ns(const struct flux_frame *v);
 

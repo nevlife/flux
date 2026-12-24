@@ -109,6 +109,7 @@ void PartitionedExecutor::remove_node(const NodeBase::SharedPtr & node)
     for (const rclcpp::CallbackGroup * group : groups) {
       assigned_.erase(group);
       init_.erase(group);
+      hooks_.erase(group);
       kept_.erase(group);
     }
   }
@@ -144,6 +145,37 @@ void PartitionedExecutor::on_thread_start(ThreadStart init)
     throw Error(Status::InvalidArgument, "flux: every thread already has a thread-start hook");
   }
   any_init_ = std::move(init);
+}
+
+void PartitionedExecutor::on_callback(
+  const rclcpp::CallbackGroup::SharedPtr & group, CallbackHook hook)
+{
+  const std::lock_guard<std::mutex> lk(m_);
+  if (spinning_) {
+    throw std::logic_error("flux: on_callback() while spinning");
+  }
+  if (!group || !hook) {
+    throw Error(Status::InvalidArgument, "flux: on_callback() needs both");
+  }
+  if (!hooks_.emplace(group.get(), std::move(hook)).second) {
+    throw Error(Status::InvalidArgument, "flux: the group already has a callback hook");
+  }
+  kept_.emplace(group.get(), group);
+}
+
+void PartitionedExecutor::on_callback(CallbackHookFor make)
+{
+  const std::lock_guard<std::mutex> lk(m_);
+  if (spinning_) {
+    throw std::logic_error("flux: on_callback() while spinning");
+  }
+  if (!make) {
+    throw Error(Status::InvalidArgument, "flux: on_callback() needs a hook");
+  }
+  if (any_hook_) {
+    throw Error(Status::InvalidArgument, "flux: every thread already has a callback hook");
+  }
+  any_hook_ = std::move(make);
 }
 
 void PartitionedExecutor::cancel() noexcept
@@ -203,6 +235,12 @@ void PartitionedExecutor::spin()
         if (claimed_.count(entry.first) == 0) {
           throw Error(
             Status::InvalidArgument, "flux: a thread-start hook names a group no thread serves");
+        }
+      }
+      for (const auto & entry : hooks_) {
+        if (claimed_.count(entry.first) == 0) {
+          throw Error(
+            Status::InvalidArgument, "flux: a callback hook names a group no thread serves");
         }
       }
       check_sync_groups();
@@ -360,6 +398,7 @@ void PartitionedExecutor::spawn(
   auto ex = std::make_unique<Executor>();
   std::function<void()> init;
   ThreadStart any;
+  CallbackHookFor make;
   {
     const std::lock_guard<std::mutex> lk(m_);
     if (const auto it = assigned_.find(group.get()); it != assigned_.end()) {
@@ -371,22 +410,33 @@ void PartitionedExecutor::spawn(
       init = it->second;
     }
     any = any_init_;
+    if (const auto it = hooks_.find(group.get()); it != hooks_.end()) {
+      ex->on_callback(it->second);
+    } else {
+      make = any_hook_;
+    }
   }
   ex->add_callback_group(group, node);
   claimed_.emplace(group.get(), group);
 
   Executor * raw = ex.get();
   // Named on the thread itself, ahead of the hooks: a hook may rename it.
-  std::thread t([this, raw, init = std::move(init), any = std::move(any),
+  std::thread t([this, raw, init = std::move(init), any = std::move(any), make = std::move(make),
                  name = "flux-g" + std::to_string(spawned_++), weak_node = NodeBase::WeakPtr(node),
                  weak_group = rclcpp::CallbackGroup::WeakPtr(group)] {
     pthread_setname_np(pthread_self(), name.c_str());
     try {
-      if (any) {
+      // Not held while spinning: the thread ends once this executor is the group's last owner.
+      {
         const auto n = weak_node.lock();
         const auto g = weak_group.lock();
         if (n && g) {
-          any(n, g);
+          if (CallbackHook hook = make ? make(n, g) : CallbackHook()) {
+            raw->on_callback(std::move(hook));
+          }
+          if (any) {
+            any(n, g);
+          }
         }
       }
       if (init) {

@@ -2,6 +2,7 @@
 #define FLUX_DETAIL_EXECUTOR_HPP
 
 #include "flux.h"
+#include "flux/callback_scope.hpp"
 #include "flux/channel.hpp"
 
 #include <atomic>
@@ -10,6 +11,7 @@
 #include <exception>
 #include <functional>
 #include <memory>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -31,8 +33,9 @@ public:
   auto operator=(Source &&) -> Source & = delete;
   // False while there is nothing to attach to yet.
   virtual auto attach() -> bool = 0;
-  // False when no frame was there.
-  virtual auto deliver_one() -> bool = 0;
+  // False when no frame was there. `hook` is the executor's on_callback(), empty for none; a
+  // source of flux_cpp runs its callback through it (call_hooked).
+  virtual auto deliver_one(const CallbackHook & hook) -> bool = 0;
   // Null until attached.
   [[nodiscard]] virtual auto channel() const -> const Channel * = 0;
   // While channel() is null: the watch whose publisher ends the wait, armed by the last attach.
@@ -45,6 +48,21 @@ public:
   // CLOCK_MONOTONIC ns at which deliver_one is called even with no frame ready; negative: none.
   [[nodiscard]] virtual auto due() const -> std::int64_t { return -1; }
 };
+
+// Runs `callback` through `hook`, as CallbackHook says.
+template <class F>
+void call_hooked(const CallbackHook & hook, const Frame * frames, std::size_t count, F & callback)
+{
+  bool ran = false;
+  const std::function<void()> run = [&ran, &callback] {
+    if (ran) {
+      throw std::logic_error("flux: a callback hook called run() twice");
+    }
+    ran = true;
+    callback();
+  };
+  hook(frames, count, run);
+}
 
 // Stop, interrupt and wake from any thread.
 class ExecutorHandle
@@ -93,7 +111,7 @@ public:
       sizeof(flux_source),
       st_->entries.back().get(),
       &call<&Source::attach>,
-      &call<&Source::deliver_one>,
+      &deliver_cb,
       &channel_cb,
       nullptr,
       &watch_cb,
@@ -112,6 +130,9 @@ public:
   [[nodiscard]] auto has_more() const noexcept -> bool { return flux_executor_has_more(ex_); }
   // Work the next pass would find, read without a syscall.
   [[nodiscard]] auto ready() const noexcept -> bool { return flux_executor_ready(ex_); }
+
+  // Given to every source's deliver_one(); empty: none. Not while spinning.
+  void on_callback(CallbackHook hook) { st_->hook = std::move(hook); }
 
   // Runs after every pass of spin.
   void on_pass(std::function<void()> f)
@@ -164,6 +185,7 @@ private:
   {
     std::exception_ptr error;
     std::function<void()> on_pass;
+    CallbackHook hook;
     std::vector<std::unique_ptr<Entry>> entries;
   };
 
@@ -182,6 +204,16 @@ private:
     auto * e = static_cast<Entry *>(ctx);
     try {
       return (e->src->*F)() ? 1 : 0;
+    } catch (...) {
+      e->st->error = std::current_exception();
+      return -1;
+    }
+  }
+  static auto deliver_cb(void * ctx) noexcept -> std::int32_t
+  {
+    auto * e = static_cast<Entry *>(ctx);
+    try {
+      return e->src->deliver_one(e->st->hook) ? 1 : 0;
     } catch (...) {
       e->st->error = std::current_exception();
       return -1;

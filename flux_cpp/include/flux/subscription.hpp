@@ -111,7 +111,7 @@ public:
 private:
   // The executor's, through detail::Source: a take of one's own would split the frames.
   auto attach() -> bool override;
-  auto deliver_one() -> bool override;
+  auto deliver_one(const CallbackHook & hook) -> bool override;
   [[nodiscard]] auto channel() const -> const detail::Channel * override { return sub_.channel(); }
   [[nodiscard]] auto watch() const -> const detail::Watch * override { return sub_.watch(); }
   [[nodiscard]] auto endpoint() const -> const void * override { return this; }

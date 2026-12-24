@@ -32,6 +32,8 @@ public:
   using NodeBase = rclcpp::node_interfaces::NodeBaseInterface;
   using ThreadStart =
     std::function<void(const NodeBase::SharedPtr &, const rclcpp::CallbackGroup::SharedPtr &)>;
+  using CallbackHookFor = std::function<CallbackHook(
+    const NodeBase::SharedPtr &, const rclcpp::CallbackGroup::SharedPtr &)>;
 
   // Throws Error with Status::Unsupported where flux::Executor would.
   PartitionedExecutor();
@@ -83,6 +85,11 @@ public:
   void on_thread_start(const rclcpp::CallbackGroup::SharedPtr & group, std::function<void()> init);
   // On every group's thread, ahead of that group's hook. A hook's exception stops spin().
   void on_thread_start(ThreadStart init);
+  // Executor::on_callback() for the group's thread, under the rules of on_thread_start().
+  void on_callback(const rclcpp::CallbackGroup::SharedPtr & group, CallbackHook hook);
+  // Asked on the thread of every group without a hook of its own, ahead of the thread-start hooks:
+  // its hook, empty for none. An exception stops spin().
+  void on_callback(CallbackHookFor make);
 
   // The first error on any thread stops every thread and is rethrown here. A Reentrant group is
   // refused: one thread cannot run its callbacks in parallel.
@@ -151,6 +158,8 @@ private:
   std::map<const rclcpp::CallbackGroup *, std::vector<Assigned>> assigned_;
   std::map<const rclcpp::CallbackGroup *, std::function<void()>> init_;
   ThreadStart any_init_;
+  std::map<const rclcpp::CallbackGroup *, CallbackHook> hooks_;
+  CallbackHookFor any_hook_;
   std::map<const rclcpp::CallbackGroup *, rclcpp::CallbackGroup::SharedPtr> kept_;
 };
 

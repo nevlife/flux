@@ -119,6 +119,22 @@ void Executor::add(Join & join, std::int32_t priority)
   }
 }
 
+void Executor::on_callback(CallbackHook hook)
+{
+  if (spinning.exchange(true)) {
+    throw std::logic_error("flux: on_callback() while spinning");
+  }
+  const detail::OnExit release([this] { spinning.store(false); });
+  if (!hook) {
+    throw Error(Status::InvalidArgument, "flux: on_callback() needs a hook");
+  }
+  if (hooked_) {
+    throw Error(Status::InvalidArgument, "flux: the executor already has a callback hook");
+  }
+  hooked_ = true;
+  core_.on_callback(std::move(hook));
+}
+
 void Executor::spin()
 {
   run(std::chrono::nanoseconds(-1), [] { return false; });

@@ -27,6 +27,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -641,6 +642,10 @@ public:
   }
 
   [[nodiscard]] auto valid() const noexcept -> bool { return held_ && held_->v.valid(); }
+  [[nodiscard]] auto stamp_ns() const noexcept -> std::optional<std::uint64_t>
+  {
+    return held_ ? held_->v.stamp_ns() : std::nullopt;
+  }
   [[nodiscard]] auto shape() const -> nb::tuple
   {
     nb::list l;
@@ -1352,6 +1357,45 @@ auto report_refusal(flux::detail::Subscriber & core, const nb::object & sub) -> 
   sub.attr("_left_out")(*why);
 }
 
+// run() of a hook (flux::CallbackHook): runs the callback once, while the hook runs.
+class HookRun
+{
+public:
+  explicit HookRun(const std::function<void()> * run) noexcept : run_(run) {}
+  void operator()()
+  {
+    if (ran_) {
+      throw flux_py::UsageError("flux: a callback hook called run() twice");
+    }
+    if (run_ == nullptr) {
+      throw flux_py::UsageError("flux: run() is called while its hook runs");
+    }
+    ran_ = true;
+    (*run_)();
+  }
+  void close() noexcept { run_ = nullptr; }
+
+private:
+  const std::function<void()> * run_;
+  bool ran_ = false;
+};
+
+// Calls `callback`, or with a hook set (valid) hook(frames, run) as flux::CallbackHook says.
+template <class F>
+void call_hooked(const nb::object & hook, const nb::list & frames, F & callback)
+{
+  const std::function<void()> run = [&callback] { callback(); };
+  const nb::object r = nb::cast(HookRun(&run));
+  HookRun & h = nb::cast<HookRun &>(r);
+  try {
+    hook(frames, r);
+  } catch (...) {
+    h.close();
+    throw;
+  }
+  h.close();
+}
+
 auto callback_frame(flux::Frame && v, const flux::detail::Subscriber & core) -> nb::object
 {
   const flux::gpu::Stream & s = core.stream();
@@ -1362,11 +1406,13 @@ auto callback_frame(flux::Frame && v, const flux::detail::Subscriber & core) -> 
 class Source final : public PySource
 {
 public:
-  Source(nb::object sub, nb::callable cb)
+  // `hook` is the executor's, which outlives this.
+  Source(nb::object sub, nb::callable cb, const nb::object & hook)
   : sub_(std::move(sub)),
     endpoint_(&nb::cast<Subscription &>(sub_)),
     core_(&nb::cast<Subscription &>(sub_).core()),
-    cb_(std::move(cb))
+    cb_(std::move(cb)),
+    hook_(&hook)
   {
   }
 
@@ -1376,7 +1422,7 @@ public:
     report_refusal();
     return attached;
   }
-  auto deliver_one() -> bool override
+  auto deliver_one(const flux::CallbackHook &) -> bool override
   {
     flux::Frame v = core_->take_for_executor();
     report_refusal();
@@ -1390,12 +1436,12 @@ public:
     flux_trace_py_ready(channel, ticket);
     if (!core_->stream().declared()) {
       // A host frame holds its slot while it is referenced, as a numpy array would.
-      cb_(frame);
+      call(frame);
       return true;
     }
     // The callback is a device frame's scope, as a `with` block is for take().
     try {
-      cb_(frame);
+      call(frame);
     } catch (...) {
       nb::cast<Frame &>(frame).release();
       throw;
@@ -1423,10 +1469,23 @@ public:
 private:
   void report_refusal() { ::report_refusal(*core_, sub_); }
 
+  void call(const nb::object & frame)
+  {
+    if (!hook_->is_valid()) {
+      cb_(frame);
+      return;
+    }
+    nb::list frames;
+    frames.append(frame);
+    auto callback = [this, &frame] { cb_(frame); };
+    call_hooked(*hook_, frames, callback);
+  }
+
   nb::object sub_;
   const void * endpoint_;
   flux::detail::Subscriber * core_;
   nb::callable cb_;
+  const nb::object * hook_;
 };
 
 // What flux.Join.stats() reads; it keeps no Python object, so it holds no cycle the GC cannot see.
@@ -1441,10 +1500,10 @@ class JoinState
 {
 public:
   // The first `consumed` of `subs` are consumed, the rest are latest inputs. A `key` that is not
-  // None makes it a join by key (flux::JoinOptions).
+  // None makes it a join by key (flux::JoinOptions). `hook` is the executor's, which outlives this.
   JoinState(
     std::vector<nb::object> subs, std::size_t consumed, nb::callable cb, nb::object key,
-    std::int64_t tolerance_ns, std::int64_t timeout_ns)
+    std::int64_t tolerance_ns, std::int64_t timeout_ns, const nb::object & hook)
   : subs_(std::move(subs)),
     frames_(consumed, subs_.size() - consumed),
     kept_(subs_.size()),
@@ -1453,7 +1512,8 @@ public:
     key_(std::move(key)),
     sets_(
       consumed, subs_.size() - consumed, by_key(), std::chrono::nanoseconds(tolerance_ns),
-      std::chrono::nanoseconds(timeout_ns))
+      std::chrono::nanoseconds(timeout_ns)),
+    hook_(&hook)
   {
     for (const nb::object & s : subs_) {
       cores_.push_back(&nb::cast<Subscription &>(s).core());
@@ -1591,7 +1651,16 @@ private:
       }
     }
     try {
-      cb_(given);
+      if (hook_->is_valid()) {
+        nb::list frames;
+        for (const nb::handle f : args) {
+          frames.append(f);
+        }
+        auto callback = [this, &given] { cb_(given); };
+        call_hooked(*hook_, frames, callback);
+      } else {
+        cb_(given);
+      }
     } catch (...) {
       release();
       throw;
@@ -1614,6 +1683,7 @@ private:
   nb::callable cb_;
   nb::object key_;
   flux::detail::JoinSets sets_;
+  const nb::object * hook_;
 };
 
 class JoinInput final : public PySource
@@ -1627,7 +1697,7 @@ public:
     report_refusal(join_->core(i_), join_->sub(i_));
     return attached;
   }
-  auto deliver_one() -> bool override { return join_->run(); }
+  auto deliver_one(const flux::CallbackHook &) -> bool override { return join_->run(); }
   [[nodiscard]] auto channel() const -> const flux::detail::Channel * override
   {
     return join_->core(i_).channel();
@@ -1665,7 +1735,7 @@ public:
 
   void add(nb::object sub, nb::callable cb, std::int32_t priority)
   {
-    auto src = std::make_unique<Source>(std::move(sub), std::move(cb));
+    auto src = std::make_unique<Source>(std::move(sub), std::move(cb), hook_);
     core_->add(*src, priority);
     sources_.push_back(std::move(src));
   }
@@ -1675,13 +1745,24 @@ public:
     std::int64_t tolerance_ns, std::int64_t timeout_ns, std::int32_t priority) -> JoinCounts
   {
     auto join = std::make_shared<JoinState>(
-      std::move(subs), consumed, std::move(cb), std::move(key), tolerance_ns, timeout_ns);
+      std::move(subs), consumed, std::move(cb), std::move(key), tolerance_ns, timeout_ns, hook_);
     for (std::size_t i = 0; i < join->size(); ++i) {
       auto src = std::make_unique<JoinInput>(join, i);
       core_->add(*src, priority);
       sources_.push_back(std::move(src));
     }
     return join->counts();
+  }
+
+  // Called instead of each callback (flux.Executor.on_callback); the Python side refuses it while
+  // spinning.
+  void on_callback(nb::callable hook)
+  {
+    if (hook_.is_valid()) {
+      throw flux::Error(
+        flux::Status::InvalidArgument, "flux: the executor already has a callback hook");
+    }
+    hook_ = std::move(hook);
   }
 
   // Held if serve() has not started, so a stop racing its start is not lost.
@@ -1831,14 +1912,16 @@ public:
         return r;
       }
     }
+    Py_VISIT(hook_.ptr());
     return 0;
   }
 
-  // The core goes first: it points at the sources.
+  // The core goes first: it points at the sources, and they at the hook.
   void clear() noexcept
   {
     core_.reset();
     sources_.clear();
+    hook_.reset();
   }
 
 private:
@@ -1875,6 +1958,7 @@ private:
 
   std::optional<flux::detail::Executor> core_;
   flux::detail::ExecutorHandle handle_;
+  nb::object hook_;
   std::vector<std::unique_ptr<PySource>> sources_;
   std::mutex m_;
   std::condition_variable cv_;
@@ -2095,6 +2179,7 @@ NB_MODULE(_flux, m)
     .def_prop_ro("on_device", &Frame::on_device)
     .def_prop_ro("valid", &Frame::valid)
     .def("__bool__", &Frame::valid)
+    .def("stamp_ns", &Frame::stamp_ns)
     .def_prop_ro("shape", &Frame::shape)
     .def_prop_ro("dtype", &Frame::dtype)
     .def_prop_ro("nbytes", &Frame::nbytes)
@@ -2195,6 +2280,7 @@ NB_MODULE(_flux, m)
     .def("detach", &RosMirror::detach)
     .def_prop_ro("ros_type", &RosMirror::ros_type);
 
+  nb::class_<HookRun>(m, "_HookRun").def("__call__", &HookRun::operator());
   nb::class_<JoinCounts>(m, "_JoinCounts").def("read", [](const JoinCounts & c) {
     const flux_join_stats s = flux::detail::JoinSets::stats_of(c.join.get());
     return nb::make_tuple(s.sets, s.timed_out, s.without_publisher, s.late, s.no_key);
@@ -2203,6 +2289,7 @@ NB_MODULE(_flux, m)
   nb::class_<Executor>(m, "_Executor", nb::type_slots(executor_slots.data()))
     .def(nb::init<>())
     .def("add", &Executor::add, "sub"_a, "callback"_a, "priority"_a = 0)
+    .def("on_callback", &Executor::on_callback, "hook"_a)
     .def(
       "add_join", &Executor::add_join, "subs"_a, "consumed"_a, "callback"_a, "key"_a.none(),
       "tolerance_ns"_a, "timeout_ns"_a, "priority"_a = 0)
