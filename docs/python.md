@@ -91,7 +91,7 @@ if loan is not None:
 ```
 
 - `loan(shape=None, dtype="uint8")`은 빈 슬롯이 없으면 `None`을 반환한다. shape를 생략하면 슬롯 전체를 `uint8`로 loan한다. 슬롯보다 큰 shape는 `ValueError`다.
-- `loan.array`는 슬롯을 가리키는 쓰기 가능한 numpy 배열이고, commit이나 abort 후에는 읽기 전용이 된다. 생성된 `Builder`가 내준 배열(`alloc__`, 고정 길이 배열)도 `commit__()` 뒤에는 읽기 전용이다. 다만 그 전에 만들어 둔 slice는 numpy가 따로 쓰기 가능 표시를 들고 있어 막지 못한다. commit 뒤에는 쓰지 않는다.
+- `loan.array`는 슬롯을 가리키는 쓰기 가능한 numpy 배열이고, commit이나 abort 후에는 읽기 전용이 된다. 생성된 `Builder`가 내준 배열(`alloc__`, 고정 길이 배열)도 `commit__()` 뒤에는 읽기 전용이다. 다만 그 전에 만들어 둔 slice는 numpy가 따로 쓰기 가능 표시를 들고 있어 막지 못한다. commit 뒤에는 쓰지 않는다. 읽지도 않는다. commit 뒤의 슬롯은 발행자가 다음 프레임에 다시 쓰므로, 들고 있던 배열에서 다음 프레임의 값이나 쓰는 도중의 값이 읽힌다.
 - `commit(nbytes=None)`은 `flux.Published`를 반환한다. 1차원 loan은 `nbytes`로 줄여 발행 가능하다. 실패한 commit(`TOO_LARGE`)도 loan을 끝낸다.
 - `resize(nbytes)`는 1차원 loan의 길이를 loan한 길이 안에서 `nbytes`로 바꾼다. 그 뒤에 건네는 `array`, `__cuda_array_interface__`, `__dlpack__`과 `commit()`이 그 길이를 쓴다. 이미 건넨 배열의 길이는 그대로다. loan한 길이를 넘거나 원소 크기의 배수가 아니면 `ValueError`다.
 - commit하지 않은 `Loan`이 사라지거나 `abort()`를 호출하면 프레임은 발행되지 않는다.
