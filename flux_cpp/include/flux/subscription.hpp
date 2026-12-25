@@ -39,13 +39,11 @@ class Join;
 // process share one place. Under an executor, a subscription refused when it attaches is logged
 // once and left out until its publisher restarts; the other sources keep running.
 // Fields as rclcpp::SubscriptionOptions. A declared `stream` takes precedence over `device`.
-// `fence_timeout` is set_fence_timeout()'s.
 struct SubscriptionOptions
 {
   Device device = Device::Cpu;
   gpu::Stream stream;
   MemoryPolicy memory = {};
-  std::chrono::nanoseconds fence_timeout{0};
 };
 
 class Subscription : public detail::Source

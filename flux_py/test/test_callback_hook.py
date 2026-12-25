@@ -1,4 +1,4 @@
-"""Frame.stamp_ns() and the executors' on_callback() hook, as test_ros.cpp and
+"""Frame.stamp_ns and the executors' on_callback() hook, as test_ros.cpp and
 test_partitioned.cpp check them in C++."""
 
 import os
@@ -6,7 +6,6 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import timedelta
 
 import pytest
 import rclpy
@@ -87,16 +86,16 @@ def test_a_frame_gives_its_header_stamp(node, Stamped):  # noqa: N803
         b.set__header__stamp(sec, 8)
         assert b.commit__() == flux.Published.OK
     f = sub.take()
-    assert f.stamp_ns() == 7_000_000_008
-    assert flux.stamp_of(Stamped)(f) == f.stamp_ns()
-    assert sub.take().stamp_ns() is None, "a negative stamp"
+    assert f.stamp_ns == 7_000_000_008
+    assert flux.stamp_of(Stamped)(f) == f.stamp_ns
+    assert sub.take().stamp_ns is None, "a negative stamp"
     bare = flux.Publisher(node, topic("nostamp"), **SMALL)
     untyped = flux.Subscription(node, bare.topic_name)
     bare.publish(b"x")
     g = untyped.take()
-    assert g.stamp_ns() is None, "a type without a header"
+    assert g.stamp_ns is None, "a type without a header"
     g.release()
-    assert g.stamp_ns() is None, "a released frame"
+    assert g.stamp_ns is None, "a released frame"
 
 
 def test_a_callback_hook_runs_each_subscription_callback_with_its_frame(node):
@@ -143,8 +142,7 @@ def test_a_callback_hook_is_given_a_joins_latest_input_after_the_others(node):
     pose = flux.Subscription(node, pp.topic_name)
     runs = []
     ex = flux.Executor()
-    options = flux.JoinOptions(latest=[pose])
-    ex.add(flux.Join([a], lambda f: runs.append([text(x) for x in f]), options))
+    ex.add(flux.Join([a], lambda f: runs.append([text(x) for x in f]), latest=[pose]))
     hooked = Hooked()
     ex.on_callback(hooked)
     pp.publish(b"p1")
@@ -160,9 +158,14 @@ def test_a_callback_hook_is_given_none_for_a_missing_input(node):
     pubs = [flux.Publisher(node, topic(f"hook_key_{k}"), **SMALL) for k in "ab"]
     subs = [flux.Subscription(node, p.topic_name, qos=flux.QoS(depth=4)) for p in pubs]
     runs = []
-    options = flux.JoinOptions(key=lambda f: int(bytes(f)), timeout=timedelta(milliseconds=30))
     ex = flux.Executor()
-    ex.add(flux.Join(subs, lambda f: runs.append([text(x) for x in f]), options))
+    join = flux.Join(
+        subs,
+        lambda f: runs.append([text(x) for x in f]),
+        key=lambda f: int(bytes(f)),
+        timeout_sec=0.03,
+    )
+    ex.add(join)
     hooked = Hooked()
     ex.on_callback(hooked)
     pubs[0].publish(b"1")

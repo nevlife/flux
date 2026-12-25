@@ -80,7 +80,6 @@ def test_endpoints_frames_and_the_gil_are_traced(tmp_path):
 
 JOIN = """
 import sys
-from datetime import timedelta
 
 import rclpy
 from rclpy.node import Node
@@ -116,9 +115,10 @@ def spin(options):
         if len(runs) == 2:
             ex.cancel()
 
-    join = flux.Join(subs[:1] if options.latest else subs, on_frames, options)
+    latest = "latest" in options
+    join = flux.Join(subs[:1] if latest else subs, on_frames, **options)
     ex.add(join)
-    if options.latest:
+    if latest:
         send(pubs[1], 3)
         send(pubs[0], 3)
         send(pubs[0], 4)
@@ -134,11 +134,11 @@ spin(MODE)
     [
         # Of 1 and 2 against 2: the first set has a's frame alone, though b's is already taken.
         (
-            "flux.JoinOptions(key=flux.stamp_of(Stamped), timeout=timedelta(seconds=60))",
+            "dict(key=flux.stamp_of(Stamped), timeout_sec=60.0)",
             ["a1", "a2", "b2"],
         ),
         # The same latest frame in both runs.
-        ("flux.JoinOptions(latest=[subs[1]])", ["a1", "b3", "a2", "b3"]),
+        ("dict(latest=[subs[1]])", ["a1", "b3", "a2", "b3"]),
     ],
 )
 def test_a_joins_inputs_are_traced(tmp_path, mode, inputs):

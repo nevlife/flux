@@ -52,8 +52,9 @@ pub->mirror_to_ros();
 ```
 
 ```python
-pub = flux.create_publisher(node, "image", fingerprint=Image.FINGERPRINT__)
-pub.mirror_to_ros()
+pub = flux.create_publisher(
+    node, "image", fingerprint=Image.FINGERPRINT__, mirror_to_ros=True
+)
 ```
 
 mirror를 활성화하면 발행자가 같은 이름의 ROS 2 토픽도 발행한다. 일반 ROS 2 노드와 기본 도구가 그 토픽을 구독 가능하고, flux 구독자의 경로는 바뀌지 않는다.
@@ -64,7 +65,7 @@ mirror를 활성화하면 발행자가 같은 이름의 ROS 2 토픽도 발행�
 | 발행 경로 | `publish()`와 commit은 변환을 기다리지 않는다 |
 | ROS 2 구독자가 없는 경우 | flux 구독을 해제하고 100 ms마다 구독자 수만 확인한다. 구독자 번호(`max_subscribers`)를 차지하지 않는다 |
 | ROS 2 구독자가 있는 경우 | flux 구독자 하나로 연결되므로 구독자 번호 하나를 사용한다. 발행자의 `subscriber_count`에도 1로 들어간다 |
-| DDS QoS | 기본 depth 1, best-effort, volatile. C++와 Python 모두 `mirror_to_ros(qos)`로 바꾼다 |
+| DDS QoS | 기본 depth 1, best-effort, volatile. C++ `mirror_to_ros(qos)`, Python `mirror_qos`로 바꾼다 |
 | flux QoS | depth 1, `max_borrow` 1 |
 | 생성 비용 | 활성화할 때 설치된 `.msg`를 모두 읽는다 |
 | 거절하는 것 | 타입이 없는 발행자(`kNoSchema`, `NO_SCHEMA`), fingerprint가 설치된 `.msg`에 없는 발행자, 설치된 타입의 GPU 메모리 채널이 아닌 GPU 메모리 발행자. C++은 `flux::Error`, Python은 `flux.Error`(`INVALID_ARGUMENT`)다 |
@@ -174,8 +175,8 @@ using flux_wrapper::message_filters::Stamped;
 using Policy = message_filters::sync_policies::ApproximateTime<Stamped<Image>, Stamped<Image>>;
 using Ptr = std::shared_ptr<const Stamped<Image>>;
 
-flux_wrapper::message_filters::Subscriber<Image> left(*node, "left", rclcpp::QoS(10), 10);
-flux_wrapper::message_filters::Subscriber<Image> right(*node, "right", rclcpp::QoS(10), 10);
+flux_wrapper::message_filters::Subscriber<Image> left(*node, "left", 10, rclcpp::QoS(10));
+flux_wrapper::message_filters::Subscriber<Image> right(*node, "right", 10, rclcpp::QoS(10));
 message_filters::Synchronizer<Policy> sync(Policy(10), left, right);
 const auto on_pair = [](const Ptr & l, const Ptr & r) { use(l->view->data(), r->view->data()); };
 sync.registerCallback(std::bind(on_pair, std::placeholders::_1, std::placeholders::_2));
@@ -183,10 +184,10 @@ sync.registerCallback(std::bind(on_pair, std::placeholders::_1, std::placeholder
 
 - 여기서 `Image`는 `sensor_msgs::msg::Image`이고, `use()`는 사용자의 처리다.
 - synchronizer가 받는 메시지는 `Stamped<Msg>`다. `header`는 메시지 header의 사본이고, `view`는 `std::shared_ptr<const View<Msg>>`다(`HeldCallback`과 같다). flux 경로에서는 `view`가 살아 있는 동안 슬롯을 보유한다.
-- 네 번째 인자는 synchronizer나 `Cache`의 큐 크기다. 큐에 든 메시지가 View를 보유하고 필터는 버리기 전에 새 것을 넣으므로, `max_borrow`를 큐 크기 + 1로 올린다. flux 경로에서는 슬롯이 그보다 많지 않은 발행자를 거절한다.
+- 인자는 `(node, topic, queue_size, qos, options = {})`이고, flux의 `flux::message_filters::Subscriber`와 같은 순서다. `queue_size`는 synchronizer나 `Cache`의 큐 크기다. 큐에 든 메시지가 View를 보유하고 필터는 버리기 전에 새 것을 넣으므로, `max_borrow`를 큐 크기 + 1로 올린다. flux 경로에서는 슬롯이 그보다 많지 않은 발행자를 거절한다.
 - stamp가 음수인 메시지는 ROS 시각이 아니어서 필터가 예외를 던진다. 그래서 넘기지 않고 `unreadable()`로 센다. 넘긴 수는 `forwarded()`다.
 - 일반 ROS 구독(`message_filters::Subscriber<Imu>` 등)과 같은 synchronizer에 함께 넣을 수 있다.
-- Python은 `flux_wrapper.message_filters.Subscriber(node, msg_type, topic, qos, queue_size)`다. synchronizer가 받는 메시지는 `header`와 `view`를 가진 `Stamped`이고, 구독은 `flux_wrapper.Executor`에 `add()`한다.
+- Python은 `flux_wrapper.message_filters.Subscriber(node, msg_type, topic, queue_size, qos)`다. synchronizer가 받는 메시지는 `header`와 `view`를 가진 `Stamped`이고, 구독은 `flux_wrapper.Executor`에 `add()`한다.
 
 ### GPU(C++)
 
@@ -229,7 +230,7 @@ sync.registerCallback(std::bind(on_pair, std::placeholders::_1, std::placeholder
 
 ### Python
 
-- Python 모듈 `flux_wrapper`도 같은 구조다. 다만 `HeldCallback`은 없다. `Subscription(..., max_borrow=n)`은 C++의 `SubscriptionOptions::max_borrow`와 같다. `create_publisher(node, msg_type, topic, qos, **options)`, `create_subscription(node, msg_type, topic, qos, callback, **options)`는 C++과 같은 순서이고, 클래스 생성자 `Subscription(node, msg_type, topic, callback, qos, ...)`는 rclpy 순서다. `ENABLE_FLUX=1`이고, 패키지를 flux와 함께 빌드했고(C++와 같은 조건), `flux`를 import 가능하면 flux 경로다. 구독은 `flux_wrapper.Executor`에 `add()`하고, spin은 `cancel()`로 끝낸다.
+- Python 모듈 `flux_wrapper`도 같은 구조다. 다만 `HeldCallback`은 없다. `Subscription(..., max_borrow=n)`은 C++의 `SubscriptionOptions::max_borrow`와 같다. `create_publisher(node, msg_type, topic, qos, **options)`는 C++과 같은 순서다. `create_subscription(node, msg_type, topic, callback, qos, **options)`와 클래스 생성자 `Subscription(node, msg_type, topic, callback, qos, ...)`는 rclpy 순서다. `ENABLE_FLUX=1`이고, 패키지를 flux와 함께 빌드했고(C++와 같은 조건), `flux`를 import 가능하면 flux 경로다. 구독은 `flux_wrapper.Executor`에 `add()`하고, spin은 `cancel()`로 끝낸다.
 - flux 경로에서는 View와 그 `data`가 참조되는 동안 슬롯을 잡는다. 콜백 뒤에 View를 `max_borrow`개(기본 4) 남기면 그중 하나가 사라질 때까지 다음 프레임이 발행자의 링에서 기다린다. 남길 값은 `to_msg()`로 복사한다. ROS 경로의 View는 메시지를 잡을 뿐이라 구독이 멈추지 않는다.
 - flux 경로에서는 메시지 타입의 rosidl 모듈 이름(`my_msgs.msg._foo`)으로 어댑터 모듈 `my_msgs_flux.foo`와 `my_msgs_flux.foo_ros`를 찾고, `foo_ros.MESSAGE`가 그 타입인지 확인한다. 찾지 못하면 찾은 모듈 이름과 함께 `TypeError`를 던진다. include는 필요 없다.
 - loan에 쓰는 방법은 C++와 같다. `Image`와 `PointCloud2`는 필드를 ROS 메시지의 이름으로 대입하고, `loan.set_from(msg)`로 `data`를 뺀 필드를 한 번에 쓴다. 그 밖의 타입은 `loan.set_from(msg)`로 쓰고, 최상위 header가 있으면 `loan.header`만 따로 대입한다(C++ `set_header()`). 다른 필드를 대입하면 `AttributeError`다.

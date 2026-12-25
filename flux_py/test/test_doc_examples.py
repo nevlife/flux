@@ -8,7 +8,6 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import timedelta
 
 import message_filters
 import numpy as np
@@ -134,7 +133,7 @@ def test_a_callback_hook(node, Image, capsys):  # noqa: N803
     # [doc:py_on_callback]
     def hook(frames, latest, run):
         consumed = frames[: len(frames) - latest]  # a Join's latest inputs left out
-        stamps = [s for f in consumed if f is not None and (s := f.stamp_ns()) is not None]
+        stamps = [s for f in consumed if f is not None and (s := f.stamp_ns) is not None]
         print("oldest stamp", min(stamps, default=0), "ns")
         run()  # the callback, once
 
@@ -159,7 +158,7 @@ def test_take_without_an_executor(node, capsys):
     while (frame := sub.take()) is not None:
         print("frame of", frame.nbytes, "bytes")
         del frame
-    frame = sub.take_blocking(timedelta(milliseconds=100))
+    frame = sub.take_blocking(0.1)
     # [doc:/py_take_frames]
     assert frame is None
     assert capsys.readouterr().out.count("frame of 1 bytes") == 2
@@ -257,12 +256,9 @@ def test_join_by_key(node, Image, capsys):  # noqa: N803
 
     left = flux.Subscription(node, "left/image", fingerprint=Image.FINGERPRINT__)
     right = flux.Subscription(node, "right/image", fingerprint=Image.FINGERPRINT__)
-    options = flux.JoinOptions(
-        key=flux.stamp_of(Image),
-        tolerance=timedelta(milliseconds=10),
-        timeout=timedelta(milliseconds=50),
+    join = flux.Join(
+        [left, right], on_images, key=flux.stamp_of(Image), tolerance_sec=0.01, timeout_sec=0.05
     )
-    join = flux.Join([left, right], on_images, options)
 
     ex = flux.Executor()
     ex.add(join)
@@ -310,8 +306,7 @@ def test_join_no_result(node, Image):  # noqa: N803
         states.extend(state(f) for f in frames)
         ex.cancel()
 
-    options = flux.JoinOptions(key=flux.stamp_of(Image), timeout=timedelta(seconds=60))
-    join = flux.Join([left, right], on_images, options)
+    join = flux.Join([left, right], on_images, key=flux.stamp_of(Image), timeout_sec=60.0)
     ex.add(join)
     start = time.monotonic()
     ex.spin()
@@ -337,8 +332,7 @@ def test_join_by_count(node):
             return None
         return int(frame.aux.view(np.uint64)[0])
 
-    options = flux.JoinOptions(key=count_of, timeout=timedelta(milliseconds=50))
-    join = flux.Join([left, right], on_frames, options)
+    join = flux.Join([left, right], on_frames, key=count_of, timeout_sec=0.05)
     # [doc:/py_join_count]
 
     for pub, count in ((pubs[0], 1), (pubs[0], 2), (pubs[1], 2)):
@@ -433,7 +427,7 @@ def test_gpu_fields(node, Image):  # noqa: N803
     b.commit__()
     # [doc:/py_gpu_field_publish]
     # [doc:py_gpu_field_read]
-    frame = sub.take_blocking(timedelta(seconds=1))  # None when nothing came
+    frame = sub.take_blocking(1.0)  # None when nothing came
     if frame is not None:
         with frame, torch.cuda.stream(torch.cuda.ExternalStream(frame.stream)):
             data = torch.from_dlpack(Image.View(frame).data__device)

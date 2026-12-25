@@ -55,7 +55,7 @@ auto flux::create_publisher(node, topic, const PublisherOptions & options = {},
 ```
 
 - rclcpp `create_publisher`처럼 `shared_ptr`를 반환한다. `flux::Publisher(node, topic, options, fingerprint)` 생성자도 같은 인자를 받는다. 생성자에서는 `options`를 생략할 수 없다.
-- `PublisherOptions`의 필드는 `alloc`, `slot_size`, `slot_count`, `max_slot_size`, `max_slot_count`, `growth`(`flux::Growth`, 기본 `PowerOfTwo`), `device`, `stream`, `memory`, `max_subscribers`(기본 16), `aux_size`, `alloc_on_subscriber`, `image_slots`, `image_encoding`, `image_width`, `image_height`, `commit_after_callback`([콜백이 끝난 뒤 발행](#콜백이-끝난-뒤-발행)), `fence_timeout`이다. 선언한 `stream`이 `device`보다 우선한다. `fence_timeout`(`std::chrono::nanoseconds`, 기본 0은 상한 없음)은 생성한 뒤 `set_fence_timeout(timeout)`으로도 정한다([gpu.md](gpu.md#대기-상한과-해제-방식)).
+- `PublisherOptions`의 필드는 `alloc`, `slot_size`, `slot_count`, `max_slot_size`, `max_slot_count`, `growth`(`flux::Growth`, 기본 `PowerOfTwo`), `device`, `stream`, `memory`, `max_subscribers`(기본 16), `aux_size`, `alloc_on_subscriber`, `image_slots`, `image_encoding`, `image_width`, `image_height`, `commit_after_callback`([콜백이 끝난 뒤 발행](#콜백이-끝난-뒤-발행))이다. 선언한 `stream`이 `device`보다 우선한다.
 - 기본값은 `flux.h`의 `FLUX_DEFAULT_SLOT_SIZE`, `FLUX_DEFAULT_SLOT_COUNT`, `FLUX_DEFAULT_MAX_SUBSCRIBERS`이고, Python과 같다. `slot_size`와 `slot_count` 0의 뜻은 [concepts.md](concepts.md#발행자와-슬롯)에 있다. 타입이 없는 발행자의 크기는 `FLUX_UNTYPED_SLOT_SIZE`(8 MiB, `Alloc::Slot` 발행자와 GPU 메모리 채널은 4 MiB), 문자열 자리는 `FLUX_SLOT_STRING_BYTES`(4096 B)다.
 - `publish(data, dtype, shape)`는 배열을 슬롯에 한 번 복사한다. `publish(data, nbytes)`는 `u8[nbytes]`로 발행한다.
 - 같은 채널에 살아 있는 발행자가 있으면 생성자가 `flux::Error`(`Status::PublisherExists`)를 던진다.
@@ -126,7 +126,7 @@ auto flux::create_subscription(node, topic, const QoS & qos, Callback callback,
                                fingerprint = flux::kNoSchema) -> std::shared_ptr<Subscription>;
 ```
 
-- `flux::Subscription(node, topic, qos, callback, options, fingerprint)` 생성자도 같은 인자를 받는다. 생성자에서는 `options`를 생략할 수 없다. `SubscriptionOptions`의 필드는 `device`, `stream`, `memory`, `fence_timeout`이고, 선언한 `stream`이 `device`보다 우선한다. `fence_timeout`은 `set_fence_timeout(timeout)`과 같다.
+- `flux::Subscription(node, topic, qos, callback, options, fingerprint)` 생성자도 같은 인자를 받는다. 생성자에서는 `options`를 생략할 수 없다. `SubscriptionOptions`의 필드는 `device`, `stream`, `memory`이고, 선언한 `stream`이 `device`보다 우선한다.
 - 콜백(`Callback`)은 `std::function<void(Frame &&)>`다. `const flux::Frame &`로 받으면 슬롯은 콜백이 반환할 때 반납된다. 프레임을 move해서 보유하면 그 `Frame`을 해제할 때 반납되고, 해제는 어느 스레드에서든 가능하다.
 - 한 구독이 동시에 보유 가능한 프레임은 QoS `max_borrow`개다. 그만큼 보유하는 동안 executor는 그 구독의 콜백을 호출하지 않고, 다음 프레임은 링에서 대기한다. depth보다 뒤처진 프레임은 `lost()`에 더해진다.
 - QoS에 거절되는 값이 있으면 생성자가 예외를 던진다([qos.md](qos.md)). 발행자가 이미 있고 그 발행자가 구독을 거절해도(구독 프로세스 자리 부족 `Status::SubscribersFull` 등) 생성자가 `flux::Error`를 던진다.
@@ -536,16 +536,18 @@ ex.spin();
 
 ```cpp
 using Callback = std::function<void(std::vector<flux::Frame> &)>;
-flux::Join(const std::vector<flux::Subscription *> & each, Callback callback,
-           const flux::JoinOptions & options = {});
+flux::Join(const std::vector<std::reference_wrapper<flux::Subscription>> & each,
+           Callback callback, const flux::JoinOptions & options = {});
 
 // 영상마다 한 번, 그때의 가장 새 자세와 함께
 flux::JoinOptions options;
-options.latest = {&pose};
-flux::Join join({&image}, on_image_and_pose, options);
+options.latest = {pose};
+flux::Join join({image}, on_image_and_pose, options);
 ```
 
-- `JoinOptions`의 필드는 `latest`, `key`, `tolerance`, `timeout`이다. `key`, `tolerance`, `timeout`은 [번호로 짝짓기](#번호로-짝짓기)에 있다. Python의 `flux.Join`, `flux.JoinOptions`와 인자와 필드의 이름, 순서, 기본값이 같다.
+- `each`와 `latest`는 구독의 레퍼런스 목록이다. `{left, right}`처럼 중괄호로 적거나, 실행 중에 만든 `std::vector<std::reference_wrapper<flux::Subscription>>`을 넘긴다.
+- `JoinOptions`의 필드는 `latest`, `key`, `tolerance`, `timeout`이다. `key`, `tolerance`, `timeout`은 [번호로 짝짓기](#번호로-짝짓기)에 있다. C++20에서는 `{.latest = {pose}, .timeout = 50ms}`처럼 지정 초기화로 적는다. 빠진 필드는 기본값이다.
+- Python의 `flux.Join`은 같은 필드를 같은 순서의 이름 인자로 받는다. 시간은 초 단위이고 이름이 `tolerance_sec`, `timeout_sec`이다.
 - 콜백은 프레임을 `each`의 순서로, 이어서 `latest`의 순서로 받는다.
 - 모든 입력이 실행 조건을 만족하면 콜백을 실행한다. `latest` 입력의 새 프레임만으로는 실행하지 않는다. `latest` 입력도 첫 프레임을 받기 전에는 실행하지 않고, 기다림에 시간 제한은 없다.
 - `JoinOptions`의 `key`가 없으면 stamp를 비교하지 않고, `each` 입력끼리 도착한 순서로 하나씩 짝을 짓는다. stamp나 순번으로 짝을 지으려면 [`key`](#번호로-짝짓기)를 지정한다.
@@ -580,7 +582,7 @@ flux::JoinOptions options;
 options.key = flux::stamp_of<Image>;
 options.tolerance = 10ms;
 options.timeout = 50ms;
-flux::Join join({&left, &right}, on_images, options);
+flux::Join join({left, right}, on_images, options);
 
 flux::Executor ex;
 ex.add(join);
@@ -591,7 +593,7 @@ ex.spin();
 | --- | --- | --- |
 | `key` | 없음 | 프레임의 번호를 반환하는 함수. `std::nullopt`를 반환하면 그 프레임을 버린다 |
 | `tolerance` | 0 | 한 세트로 묶는 번호의 차이. 0이면 번호가 같은 프레임끼리만 묶는다 |
-| `timeout` | `std::nullopt` | 한 세트를 기다리는 시간. `std::nullopt`이거나 음수이면 제한이 없다 |
+| `timeout` | -1 ns | 한 세트를 기다리는 시간. 음수이면 제한이 없다 |
 
 `flux::stamp_of<Adapter>`는 header의 stamp를 나노초로 반환하는 `key`다. 어댑터에 `std_msgs/Header header`가 있어야 한다. header를 읽지 못하거나 stamp가 음수인 프레임은 버린다. 번호는 입력마다 커져야 한다.
 

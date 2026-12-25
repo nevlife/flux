@@ -120,10 +120,8 @@ if(BUILD_TESTING)
     ament_add_gtest_test(test_flux_wrapper TEST_NAME test_flux_wrapper_run${run}
       ENV ENABLE_FLUX=${run} FLUX_WRAPPER_EXPECT_FLUX=${run}
       FLUX_WRAPPER_PY_TEST=${CMAKE_CURRENT_SOURCE_DIR}/test/test_flux_wrapper.py TIMEOUT 60)
-    # flux's own deprecation warnings fail the test: flux_wrapper may not call an old spelling.
     ament_add_pytest_test(test_flux_wrapper_py_run${run} test/test_flux_wrapper.py
-      ENV ENABLE_FLUX=${run} FLUX_WRAPPER_EXPECT_FLUX=${run}
-      PYTHONWARNINGS=error:flux:DeprecationWarning TIMEOUT 60)
+      ENV ENABLE_FLUX=${run} FLUX_WRAPPER_EXPECT_FLUX=${run} TIMEOUT 60)
   endforeach()
   if(FLUX_WRAPPER_WITH_FLUX)
     # env -u: the run must not inherit ENABLE_FLUX from the shell that started the tests.

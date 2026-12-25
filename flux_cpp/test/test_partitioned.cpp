@@ -333,7 +333,7 @@ TEST_F(Partitioned, AJoinAddedToAGroupRunsOnItsThread)
   flux::Subscription a(*node_, topic("join_a"), 4, nullptr, {});
   flux::Subscription b(*node_, topic("join_b"), 4, nullptr, {});
   std::atomic<int> runs{0};
-  flux::Join join({&a, &b}, [&](std::vector<flux::Frame> & frames) {
+  flux::Join join({a, b}, [&](std::vector<flux::Frame> & frames) {
     if (frames.size() == 2 && frames[0] && frames[1]) {
       ++runs;
     }

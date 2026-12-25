@@ -116,7 +116,7 @@ def test_create_functions_take_the_cpp_order(node):
         got.append(bytes(v.data))
         done.set()
 
-    sub = flux_wrapper.create_subscription(node, Image, "create", 4, on_image)
+    sub = flux_wrapper.create_subscription(node, Image, "create", on_image, 4)
     pub = flux_wrapper.create_publisher(node, Image, "create", 4)
     assert isinstance(pub, flux_wrapper.Publisher)
     assert isinstance(sub, flux_wrapper.Subscription)
@@ -1124,7 +1124,7 @@ def test_a_message_filters_input_drops_a_negative_stamp(node):
     from flux_wrapper.message_filters import Subscriber
 
     pub = flux_wrapper.Publisher(node, Image, "sync_negative", 10)
-    sub = Subscriber(node, Image, "sync_negative", 10, 4)
+    sub = Subscriber(node, Image, "sync_negative", 4, 10)
     done = threading.Event()
     m = image(1)
     m.header.stamp.sec = -1
@@ -1142,7 +1142,7 @@ def test_a_message_filters_input_needs_a_header(node):
     from flux_wrapper.message_filters import Subscriber
 
     with pytest.raises(TypeError, match="header"):
-        Subscriber(node, String, "sync_none", 10, 4)
+        Subscriber(node, String, "sync_none", 4, 10)
 
 
 JPEG_W, JPEG_H = 64, 48

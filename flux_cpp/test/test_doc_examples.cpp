@@ -418,7 +418,7 @@ TEST_F(Doc, JoinByKey)
   options.key = flux::stamp_of<Image>;
   options.tolerance = 10ms;
   options.timeout = 50ms;
-  flux::Join join({&left, &right}, on_images, options);
+  flux::Join join({left, right}, on_images, options);
 
   flux::Executor ex;
   ex.add(join);
@@ -468,7 +468,7 @@ TEST_F(Doc, JoinByCount)
   std::vector<std::string> sets;
   flux::Executor ex;
   flux::Join join(
-    {&sub, &other_sub},
+    {sub, other_sub},
     [&](std::vector<flux::Frame> & frames) {
       std::string set;
       for (const flux::Frame & f : frames) {
@@ -530,7 +530,7 @@ TEST_F(Doc, JoinNoResult)
   std::vector<std::string> states;
   flux::Executor ex;
   flux::Join join(
-    {&left, &right},
+    {left, right},
     [&](std::vector<flux::Frame> & frames) {
       for (const flux::Frame & f : frames) {
         states.emplace_back(state(f));

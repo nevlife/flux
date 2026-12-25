@@ -125,7 +125,7 @@ public:
   {
     return flux_schemas_find(s_.get(), fingerprint) != nullptr;
   }
-  // Whether `fingerprint` is a GPU memory channel's (gpu_fingerprint) of an installed type.
+  // Whether `fingerprint` is a GPU memory channel's (gpu::fingerprint) of an installed type.
   [[nodiscard]] auto contains_gpu(std::uint64_t fingerprint) const noexcept -> bool
   {
     return flux_schemas_find_gpu(s_.get(), fingerprint) != nullptr;

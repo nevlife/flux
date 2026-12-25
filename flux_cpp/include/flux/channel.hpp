@@ -20,10 +20,12 @@ namespace flux
 
 inline constexpr std::uint64_t kNoSchema = FLUX_NO_SCHEMA;
 
+namespace gpu
+{
 // The fingerprint of a GPU memory channel of the type `fingerprint`: its payload is the type's
 // `data` field, its aux a frame of the type with `data` empty. As flux_gpu_fingerprint, at compile
 // time.
-constexpr auto gpu_fingerprint(std::uint64_t fingerprint) noexcept -> std::uint64_t
+constexpr auto fingerprint(std::uint64_t fingerprint) noexcept -> std::uint64_t
 {
   std::uint64_t h = 0xcbf29ce484222325ULL;
   for (const char c : std::string_view("flux/gpu-data/")) {
@@ -34,6 +36,7 @@ constexpr auto gpu_fingerprint(std::uint64_t fingerprint) noexcept -> std::uint6
   }
   return h;
 }
+}  // namespace gpu
 inline constexpr std::size_t kMaxDims = FLUX_MAX_DIMS;
 
 // Why a setup call failed (`Error::status()`); flux_status's values, which may grow.

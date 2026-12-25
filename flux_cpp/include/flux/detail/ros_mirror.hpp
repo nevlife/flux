@@ -20,7 +20,7 @@ namespace flux::detail
 class RosMirror
 {
 public:
-  // A GPU memory channel's fingerprint (gpu_fingerprint) mirrors as its type: aux and payload
+  // A GPU memory channel's fingerprint (gpu::fingerprint) mirrors as its type: aux and payload
   // become one message. Throws Error (Status::InvalidArgument) for a fingerprint that names no
   // installed message type that way or the plain one, or a device-backed publisher of the plain
   // one.

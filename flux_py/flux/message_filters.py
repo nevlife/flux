@@ -43,7 +43,7 @@ class Subscriber(message_filters.SimpleFilter):
         if qos.max_borrow <= queue_size:
             qos = QoS(depth=qos.depth, replay=qos.replay, max_borrow=queue_size + 1)
         self.subscription = Subscription(
-            node, topic, qos, self._forward, fingerprint=adapter.FINGERPRINT__
+            node, topic, callback=self._forward, fingerprint=adapter.FINGERPRINT__, qos=qos
         )
         self.subscription.require_publisher_slots(queue_size + 1)
 

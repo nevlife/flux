@@ -21,7 +21,7 @@ class Subscriber(message_filters.SimpleFilter):
     """
 
     def __init__(
-        self, node, msg_type, topic, qos, queue_size, *, callback_group=None, device="cpu"
+        self, node, msg_type, topic, queue_size, qos, *, callback_group=None, device="cpu"
     ):
         if "header" not in msg_type.get_fields_and_field_types():
             raise TypeError(

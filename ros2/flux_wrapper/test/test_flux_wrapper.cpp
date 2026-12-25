@@ -2189,8 +2189,8 @@ TEST_F(WrapperTest, AMessageFiltersSynchronizerPairsTwoTopicsByStamp)
   const rclcpp::QoS qos(10);
   flux_wrapper::Publisher<Image> lpub(node(), "sync_left", qos);
   flux_wrapper::Publisher<Image> rpub(node(), "sync_right", qos);
-  Subscriber<Image> left(node(), "sync_left", qos, 10);
-  Subscriber<Image> right(node(), "sync_right", qos, 10);
+  Subscriber<Image> left(node(), "sync_left", 10, qos);
+  Subscriber<Image> right(node(), "sync_right", 10, qos);
   ::message_filters::Synchronizer<Policy> sync(Policy(10), left, right);
   std::vector<std::pair<std::int32_t, std::uint8_t>> got;
   std::atomic<bool> done{false};
@@ -2242,8 +2242,8 @@ TEST_F(WrapperTest, TheDocumentedSynchronizerPairsTwoTopics)
   using Policy = message_filters::sync_policies::ApproximateTime<Stamped<Image>, Stamped<Image>>;
   using Ptr = std::shared_ptr<const Stamped<Image>>;
 
-  flux_wrapper::message_filters::Subscriber<Image> left(*node, "left", rclcpp::QoS(10), 10);
-  flux_wrapper::message_filters::Subscriber<Image> right(*node, "right", rclcpp::QoS(10), 10);
+  flux_wrapper::message_filters::Subscriber<Image> left(*node, "left", 10, rclcpp::QoS(10));
+  flux_wrapper::message_filters::Subscriber<Image> right(*node, "right", 10, rclcpp::QoS(10));
   message_filters::Synchronizer<Policy> sync(Policy(10), left, right);
   const auto on_pair = [](const Ptr & l, const Ptr & r) { use(l->view->data(), r->view->data()); };
   sync.registerCallback(std::bind(on_pair, std::placeholders::_1, std::placeholders::_2));
@@ -2265,7 +2265,7 @@ TEST_F(WrapperTest, AMessageFiltersInputDropsANegativeStamp)
 {
   const rclcpp::QoS qos(10);
   flux_wrapper::Publisher<Image> pub(node(), "sync_negative", qos);
-  flux_wrapper::message_filters::Subscriber<Image> in(node(), "sync_negative", qos, 4);
+  flux_wrapper::message_filters::Subscriber<Image> in(node(), "sync_negative", 4, qos);
   std::atomic<bool> done{false};
   run_until(done, [&] {
     EXPECT_TRUE(pub.publish(image(-1, {1, 2, 3, 4, 5, 6})));

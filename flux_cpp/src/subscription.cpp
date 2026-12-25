@@ -24,7 +24,6 @@ Subscription::Subscription(
   cb_(std::move(callback)),
   announced_(detail::announce(node, sub_.signpost_name(), topic_, false))
 {
-  sub_.set_fence_timeout(options.fence_timeout);
   detail::trace_endpoint(this, node, topic_, sub_.signpost_name(), fingerprint, false);
   // A volatile subscription counts from here, not from the first wake.
   sub_.attach();

@@ -18,7 +18,7 @@ namespace flux_tools::rviz
 {
 
 // What the flux displays share: a Topic property offering the live channels of one type (and the
-// GPU memory channels of it, flux::gpu_fingerprint), the subscription it names, and the Topic
+// GPU memory channels of it, flux::gpu::fingerprint), the subscription it names, and the Topic
 // status of the frames taken from it. Derives from Display
 // rather than RosTopicDisplay: the latter owns an rclcpp subscription, and a flux channel is not
 // a DDS topic.

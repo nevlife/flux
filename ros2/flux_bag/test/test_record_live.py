@@ -2,7 +2,6 @@
 started."""
 
 import ctypes
-from datetime import timedelta
 import gc
 import os
 import re
@@ -346,7 +345,7 @@ def test_frames_with_fields_in_the_arena_are_recorded_and_play_back_as_they_were
     )
     got = []
     while True:
-        frame = sub.take_blocking(timedelta(milliseconds=50))
+        frame = sub.take_blocking(0.05)
         if frame is not None:
             img = Image.View(frame.array.copy())
             got.append((img.width, int(np.asarray(img.data)[-1])))
@@ -400,7 +399,7 @@ def test_frames_with_fields_in_the_gpu_arena_are_recorded_and_play_back_as_they_
     )
     got = []
     while True:
-        frame = sub.take_blocking(timedelta(milliseconds=50))
+        frame = sub.take_blocking(0.05)
         if frame is not None:
             img = Image.View(frame.array.copy())
             data = np.asarray(img.data)

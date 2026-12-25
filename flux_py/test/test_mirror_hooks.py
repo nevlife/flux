@@ -1,6 +1,6 @@
 """Executor.on_callback, its hook, PartitionedExecutor.on_callback and Frame.stamp_ns mirror
-their flux:: namesakes of the C++ headers: same names, the same parameters in the same order, both
-kinds methods."""
+their flux:: namesakes of the C++ headers: same names, the same parameters in the same order. The
+C++ accessor Frame::stamp_ns() is a Python property."""
 
 import inspect
 import re
@@ -52,13 +52,12 @@ def test_partitioned_on_callback_takes_the_cpp_parameters_of_the_group_overload(
     assert python_params(flux.PartitionedExecutor.on_callback) == ["group", "hook"]
 
 
-def test_frame_stamp_ns_is_a_method_on_both_sides():
+def test_frame_stamp_ns_is_a_cpp_accessor_and_a_python_property():
     body = class_body("channel.hpp", "Frame")
     assert re.search(r"\bauto stamp_ns\(\) const noexcept -> std::optional<std::uint64_t>", body), (
         "flux::Frame::stamp_ns() const noexcept -> std::optional<std::uint64_t>"
     )
-    assert not isinstance(inspect.getattr_static(flux.Frame, "stamp_ns"), property)
-    assert flux.Frame.stamp_ns.__nb_signature__[0][0] == "def stamp_ns(self) -> int | None"
+    assert isinstance(inspect.getattr_static(flux.Frame, "stamp_ns"), property)
 
 
 # C++ passes the frames as a pointer and a count, Python as one list; the rest is the same.

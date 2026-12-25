@@ -862,7 +862,7 @@ TEST_F(Ros, AJoinRunsOnceEveryInputHasAFrameAndTakesTheOldest)
   flux::Subscription a(*node_, topic("join_a"), 4, nullptr, {});
   flux::Subscription b(*node_, topic("join_b"), 4, nullptr, {});
   Runs runs;
-  flux::Join join({&a, &b}, runs.callback());
+  flux::Join join({a, b}, runs.callback());
   ex_->add(join);
   const Spinning spin{*ex_};
   ASSERT_EQ(pa.publish("a1", 2), flux::Published::Ok);
@@ -885,7 +885,7 @@ TEST_F(Ros, AJoinRunsForEveryCompleteSetWaitingAtOnce)
   flux::Subscription a(*node_, topic("join2_a"), 4, nullptr, {});
   flux::Subscription b(*node_, topic("join2_b"), 4, nullptr, {});
   Runs runs;
-  flux::Join join({&a, &b}, runs.callback());
+  flux::Join join({a, b}, runs.callback());
   ex_->add(join);
   for (const char * f : {"1", "2"}) {
     ASSERT_EQ(pa.publish(f, 1), flux::Published::Ok);
@@ -903,7 +903,7 @@ TEST_F(Ros, AJoinInAGroupIsServedWithItsNode)
   flux::Subscription a(*node_, topic("join3_a"), 4, nullptr, {});
   flux::Subscription b(*node_, topic("join3_b"), 4, nullptr, {});
   Runs runs;
-  flux::Join join({&a, &b}, runs.callback());
+  flux::Join join({a, b}, runs.callback());
   join.add_to_callback_group(*node_);
   EXPECT_THROW(join.add_to_callback_group(*node_), std::logic_error);
   ex_->add_node(node_);
@@ -923,7 +923,7 @@ TEST_F(Ros, AJoinWhoseCallbackThrowsStartsFromTheNextFrames)
   Runs runs;
   bool thrown = false;
   const flux::Join::Callback record = runs.callback();
-  flux::Join join({&a, &b}, [&](std::vector<flux::Frame> & frames) {
+  flux::Join join({a, b}, [&](std::vector<flux::Frame> & frames) {
     if (!thrown) {
       thrown = true;
       throw std::logic_error("callback");
@@ -944,7 +944,8 @@ TEST_F(Ros, AJoinWhoseCallbackThrowsStartsFromTheNextFrames)
 
 // A pose at 100 Hz beside a camera at 30 Hz: each image runs once, with the newest pose, which may
 // come again; nothing runs before the pose has a first frame.
-auto with_latest(std::vector<flux::Subscription *> latest) -> flux::JoinOptions
+auto with_latest(std::vector<std::reference_wrapper<flux::Subscription>> latest)
+  -> flux::JoinOptions
 {
   flux::JoinOptions o;
   o.latest = std::move(latest);
@@ -958,7 +959,8 @@ TEST_F(Ros, AJoinWithALatestInputRunsOnEveryFrameOfTheOthers)
   flux::Subscription a(*node_, topic("joinl_a"), 4, nullptr, {});
   flux::Subscription pose(*node_, topic("joinl_p"), 4, nullptr, {});
   Runs runs;
-  flux::Join join({&a}, runs.callback(), with_latest({&pose}));
+  // Designated initializers, as a caller writes them: leaving `key` out must not warn.
+  flux::Join join({a}, runs.callback(), {.latest = {pose}});
   ex_->add(join);
   const Spinning spin{*ex_};
   ASSERT_EQ(pa.publish("a0", 2), flux::Published::Ok);
@@ -994,20 +996,19 @@ TEST_F(Ros, AJoinRefusesInputsItCannotServe)
   flux::Subscription b(*node_, topic("join5_b"), 4, nullptr, {});
   flux::Subscription with_cb(*node_, topic("join5_c"), 4, [](const flux::Frame &) {}, {});
   const auto none = [](std::vector<flux::Frame> &) {};
-  EXPECT_THROW(flux::Join({&a}, none), flux::Error);
-  EXPECT_THROW(flux::Join({&a, &a}, none), flux::Error);
-  EXPECT_THROW(flux::Join({&a, nullptr}, none), flux::Error);
-  EXPECT_THROW(flux::Join({&a, &with_cb}, none), flux::Error);
-  EXPECT_THROW(flux::Join({}, none, with_latest({&a, &b})), flux::Error);
-  EXPECT_THROW(flux::Join({&a, &b}, none, with_latest({&b})), flux::Error);
-  EXPECT_THROW(flux::Join({&a}, none, with_latest({&with_cb})), flux::Error);
-  EXPECT_NO_THROW(flux::Join({&a, &b}, none));
+  EXPECT_THROW(flux::Join({a}, none), flux::Error);
+  EXPECT_THROW(flux::Join({a, a}, none), flux::Error);
+  EXPECT_THROW(flux::Join({a, with_cb}, none), flux::Error);
+  EXPECT_THROW(flux::Join({}, none, with_latest({a, b})), flux::Error);
+  EXPECT_THROW(flux::Join({a, b}, none, with_latest({b})), flux::Error);
+  EXPECT_THROW(flux::Join({a}, none, with_latest({with_cb})), flux::Error);
+  EXPECT_NO_THROW(flux::Join({a, b}, none));
   const auto key = [](const flux::Frame &) { return std::uint64_t{0}; };
-  EXPECT_THROW(flux::Join({&a}, none, paired(key, 1ms)), flux::Error);
-  EXPECT_THROW(flux::Join({&a, &b}, none, paired(nullptr, 1ms)), flux::Error);
-  EXPECT_THROW(flux::Join({&a, &b}, none, paired(nullptr, -1ms, 1ms)), flux::Error);
-  EXPECT_THROW(flux::Join({&a, &b}, none, paired(key, 1ms, -1ms)), flux::Error);
-  EXPECT_NO_THROW(flux::Join({&a, &b}, none, paired(key, 0ms)));
+  EXPECT_THROW(flux::Join({a}, none, paired(key, 1ms)), flux::Error);
+  EXPECT_THROW(flux::Join({a, b}, none, paired(nullptr, 1ms)), flux::Error);
+  EXPECT_THROW(flux::Join({a, b}, none, paired(nullptr, -1ms, 1ms)), flux::Error);
+  EXPECT_THROW(flux::Join({a, b}, none, paired(key, 1ms, -1ms)), flux::Error);
+  EXPECT_NO_THROW(flux::Join({a, b}, none, paired(key, 0ms)));
 }
 
 // As many inputs as a join takes, one of them silent; one more is refused.
@@ -1015,13 +1016,14 @@ TEST_F(Ros, AJoinTakesSixteenInputs)
 {
   std::vector<std::unique_ptr<flux::Publisher>> pubs;
   std::vector<std::unique_ptr<flux::Subscription>> subs;
-  std::vector<flux::Subscription *> each;
+  // Made at run time, as a caller's list of inputs would be.
+  std::vector<std::reference_wrapper<flux::Subscription>> each;
   for (std::size_t i = 0; i < 17; ++i) {
     const std::string t = topic(("join16_" + std::to_string(i)).c_str());
     pubs.push_back(std::make_unique<flux::Publisher>(*node_, t, slots(kSlot, kSlots)));
     subs.push_back(
       std::make_unique<flux::Subscription>(*node_, t, 4, nullptr, flux::SubscriptionOptions{}));
-    each.push_back(subs.back().get());
+    each.emplace_back(*subs.back());
   }
   const flux::JoinOptions by = paired([](const flux::Frame &) { return std::uint64_t{1}; }, 30ms);
   Runs runs;
@@ -1054,7 +1056,7 @@ protected:
     a_ = std::make_unique<flux::Subscription>(*node_, a, 4, nullptr, flux::SubscriptionOptions{});
     b_ = std::make_unique<flux::Subscription>(*node_, b, 4, nullptr, flux::SubscriptionOptions{});
     join_ = std::make_unique<flux::Join>(
-      std::vector<flux::Subscription *>{a_.get(), b_.get()},
+      std::vector<std::reference_wrapper<flux::Subscription>>{*a_, *b_},
       [this](std::vector<flux::Frame> & frames) {
         expect_traced(frames);
         const std::lock_guard<std::mutex> l(m_);
@@ -1486,7 +1488,7 @@ TEST_F(Ros, ACallbackHookIsGivenAJoinsFramesInItsOrder)
   flux::Subscription a(*node_, topic("hook_join_a"), 4, nullptr, {});
   flux::Subscription b(*node_, topic("hook_join_b"), 4, nullptr, {});
   Runs runs;
-  flux::Join join({&a, &b}, runs.callback());
+  flux::Join join({a, b}, runs.callback());
   ex_->add(join);
   Hooked hooked;
   ex_->on_callback(hooked.hook());
@@ -1506,8 +1508,8 @@ TEST_F(Ros, ACallbackHookIsGivenAJoinsLatestInputAfterTheOthers)
   flux::Subscription pose(*node_, topic("hook_latest_p"), 4, nullptr, {});
   Runs runs;
   flux::JoinOptions o;
-  o.latest = {&pose};
-  flux::Join join({&a}, runs.callback(), o);
+  o.latest = {pose};
+  flux::Join join({a}, runs.callback(), o);
   ex_->add(join);
   Hooked hooked;
   ex_->on_callback(hooked.hook());

@@ -30,10 +30,11 @@ struct Stamped
 // same code feeds a Synchronizer or a Cache in a build with flux and one without. MsgT needs a
 // root std_msgs/Header `header`.
 //
-// `queue` is the synchronizer's or Cache's size. Every queued message holds a View and a filter
-// adds before it drops, so max_borrow is raised to queue + 1; over flux a publisher with no more
-// slots than that is refused with flux::Error. A message with a negative stamp is no ROS time,
-// which the filters would throw on: it is counted in unreadable() and not forwarded.
+// `queue_size` is the synchronizer's or Cache's. Every queued message holds a View and a filter
+// adds before it drops, so max_borrow is raised to queue_size + 1; over flux a publisher with no
+// more slots than that is refused with flux::Error. The arguments are flux::message_filters'. A
+// message with a negative stamp is no ROS time, which the filters would throw on: it is counted in
+// unreadable() and not forwarded.
 template <class MsgT>
 class Subscriber : public ::message_filters::SimpleFilter<Stamped<MsgT>>
 {
@@ -44,14 +45,14 @@ public:
 
   template <class NodeT>
   Subscriber(
-    NodeT & node, const std::string & topic, const rclcpp::QoS & qos, std::uint32_t queue,
+    NodeT & node, const std::string & topic, std::uint32_t queue_size, const rclcpp::QoS & qos,
     SubscriptionOptions options = {})
   : topic_(topic),
     sub_(
       node, topic, qos,
       typename Subscription<MsgT>::HeldCallback(
         [this](std::shared_ptr<const View<MsgT>> v) { forward(std::move(v)); }),
-      covering(std::move(options), queue))
+      covering(std::move(options), queue_size))
   {
   }
   // The callback holds this filter.
@@ -67,9 +68,9 @@ public:
   [[nodiscard]] auto unreadable() const noexcept -> std::uint64_t { return unreadable_; }
 
 private:
-  static auto covering(SubscriptionOptions options, std::uint32_t queue) -> SubscriptionOptions
+  static auto covering(SubscriptionOptions options, std::uint32_t queue_size) -> SubscriptionOptions
   {
-    options.max_borrow = std::max(options.max_borrow, queue + 1);
+    options.max_borrow = std::max(options.max_borrow, queue_size + 1);
     return options;
   }
 

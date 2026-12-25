@@ -912,10 +912,8 @@ TEST_F(Gpu, ABoundedFenceWaitsForWorkThatEndsInTime)
   }
   auto node = std::make_shared<rclcpp::Node>("flux_gpu_bound");
   const std::string topic = "/gpu" + std::to_string(getpid()) + "_bound";
-  // One side's bound through its options, the other's through the setter.
-  flux::PublisherOptions o = cuda_slots();
-  o.fence_timeout = std::chrono::seconds(5);
-  flux::Publisher pub(*node, topic, o);
+  flux::Publisher pub(*node, topic, cuda_slots());
+  pub.set_fence_timeout(std::chrono::seconds(5));
   flux::QoS q(4);
   q.transient_local(4);
   flux::Subscription sub(*node, topic, q, {}, cuda_subscription());
@@ -1151,9 +1149,9 @@ TEST_F(Gpu, AJoinKeepsItsLatestDeviceFrameThroughTheRuns)
   flux::Executor ex;
   std::vector<std::array<int, 2>> runs;
   flux::JoinOptions options;
-  options.latest = {&maps};
+  options.latest = {maps};
   flux::Join join(
-    {&images},
+    {images},
     [&](std::vector<flux::Frame> & f) {
       runs.push_back({read_back(f[0].device_ptr(), 64)[0], read_back(f[1].device_ptr(), 64)[63]});
       if (runs.size() == 6) {

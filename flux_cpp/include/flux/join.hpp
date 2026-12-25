@@ -34,14 +34,14 @@ class PartitionedExecutor;
 // none; the first run waits for it. With a `key` a Join pairs frames by number: a stamp in ns or a
 // count, growing on every input; none drops the frame. A set is the frames up to `tolerance` past
 // its smallest key. It runs once each input has sent its frame or a later one or has no publisher,
-// at the latest `timeout` (none: no limit) after its first publish. A missing frame is empty; a
-// late one is dropped. Not both. The fields and their defaults are Python's.
+// at the latest `timeout` (negative: no limit) after its first publish. A missing frame is empty;
+// a late one is dropped. Not both. Python's Join takes them by name, durations in seconds.
 struct JoinOptions
 {
-  std::vector<Subscription *> latest;
-  std::function<std::optional<std::uint64_t>(const Frame &)> key;
+  std::vector<std::reference_wrapper<Subscription>> latest{};
+  std::function<std::optional<std::uint64_t>(const Frame &)> key{};
   std::chrono::nanoseconds tolerance{0};
-  std::optional<std::chrono::nanoseconds> timeout;
+  std::chrono::nanoseconds timeout{-1};
 };
 
 // Join::stats(), from any thread: what a Join did. Without a key only `sets` counts, its runs.
@@ -80,10 +80,10 @@ public:
   using Callback = std::function<void(std::vector<Frame> &)>;
 
   // Throws Error, Status::InvalidArgument, for under 2 or over 16 inputs, an empty `each`, one
-  // given twice or with a callback of its own, a tolerance or timeout without a key, a negative
-  // tolerance, a key with `latest`.
+  // given twice or with a callback of its own, a tolerance or a timeout of zero or more without a
+  // key, a negative tolerance, a key with `latest`.
   Join(
-    const std::vector<Subscription *> & each, Callback callback,
+    const std::vector<std::reference_wrapper<Subscription>> & each, Callback callback,
     const JoinOptions & options = JoinOptions());
   Join(const Join &) = delete;
   auto operator=(const Join &) -> Join & = delete;

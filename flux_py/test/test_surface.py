@@ -3,21 +3,32 @@ parameters in the same order, and the same defaults.
 
 Both surfaces are read into facts keyed (kind, subject), subjects spelled as in C++ without
 `flux::`. A Python name reaches its C++ twin through NAMES; any other name is the same in both.
-Every fact that differs must be in ALLOWED with its reason, and every entry of ALLOWED must still
-differ, so the list cannot outlive what it excuses.
+Every fact that differs must be in ALLOWED or PENDING with its reason, and every entry of either
+must still differ, so the lists cannot outlive what they excuse.
 
-The rules that are no differences: a C++ enum value `ShmDirect` is Python's `SHM_DIRECT`; a C++
-const member function without parameters that returns a value is a Python property, as is a
-struct field; a C++ default-constructed default (`T()`, `T{}`, `{}`) is Python's None, as Python
-evaluates a default once; a C++ duration is a datetime.timedelta; a C++ field without an
-initializer is Python's None or []. A C++ class whose Python twin is a function or an exception
-is compared by its name only. A C++ overload set leaves the Python parameters uncompared, and so
-does a member whose form differs. A name or member on one side only is reported once, without
-what it holds. Types are not compared: they differ by language.
+The rules by which each language spells the same call, which are no differences:
+- A C++ enum value `ShmDirect` is Python's `SHM_DIRECT`.
+- A C++ const member function without parameters that returns a value is a Python property, as is
+  a struct field; any other member function is a Python method.
+- A C++ options struct (OPTIONS) is the keyword-only arguments of the Python constructor, and the
+  C++ parameter that takes it is none in Python.
+- A void C++ member function with parameters of Publisher or Subscription, `set_<x>` or `<x>`,
+  called after construction, is the Python constructor's keyword `<x>` when there is one: an
+  option. Its parameters and Python's default are not compared.
+- A C++ enum class that types an option field or a `set_` parameter is a Python string: the
+  value's name in snake case (`Growth::PowerOfTwo` is "power_of_two", `{}` the value listed
+  first). Python has no name for it.
+- A C++ duration `<x>`, a parameter or an option field, is Python's `<x>_sec`, seconds as a
+  float, as rclpy's timeout_sec. A negative one, no limit, is Python's None.
+- A C++ default-constructed default (`T()`, `T{}`, `{}`) is Python's None, as Python evaluates a
+  default once; a C++ field without an initializer is Python's None or an empty sequence.
+A C++ class whose Python twin is a function or an exception is compared by its name only. A C++
+overload set leaves the Python parameters uncompared, and so does a member whose form differs. A
+name or member on one side only is reported once, without what it holds. Types are not compared:
+they differ by language.
 """
 
 import dataclasses
-import datetime
 import enum
 import inspect
 import re
@@ -56,6 +67,7 @@ NAMES = {
     "ArenaScope": "arena_scope",
     "CallbackScope": "callback_scope",
     "gpu::FenceWait": "FenceWait",
+    "gpu::fingerprint": "gpu_fingerprint",
     "gpu::Platform": "Platform",
     "gpu::Route": "Route",
     "gpu::probe": "probe",
@@ -66,164 +78,142 @@ NAMES = {
 }
 # A C++ options struct is the keyword-only arguments of the Python constructor, `fingerprint`
 # aside, in any order.
-OPTIONS = {"PublisherOptions": "Publisher", "SubscriptionOptions": "Subscription"}
+OPTIONS = {
+    "JoinOptions": "Join",
+    "PublisherOptions": "Publisher",
+    "SubscriptionOptions": "Subscription",
+}
 # Structs Python constructs too, so their defaults are compared.
-CONSTRUCTED = ("JoinOptions", "JoinStats", *OPTIONS)
+CONSTRUCTED = ("JoinStats", *OPTIONS)
 
 # The members of rclcpp::Executor that flux::Executor inherits and its header does not declare.
 INHERITED = {"Executor": ("add_node", "remove_node", "spin_once", "spin_until_future_complete")}
 
-# Each reason starts with its kind: "language", forced by the language; "idiom", judged the
-# language's way (a property or a method, None for no limit); "pending <n>", not aligned yet, <n>
-# numbering the change that is to align it.
+# Differences no rule of the docstring explains, each with its reason, which starts with its kind:
+# "language", forced by the language; "idiom", judged the language's way.
 FORCED = "language"
 IDIOM = "idiom"
 ALLOWED = {
-    # Names and spellings.
     ("spelling", "ArenaScope"): f"{FORCED}: no destructor; a context manager yields open()",
-    ("spelling", "CallbackScope"): f"{FORCED}: no destructor; a context manager and decorator",
-    ("spelling", "gpu::FenceWait"): "pending 11: the gpu namespace",
-    ("spelling", "gpu::Platform"): "pending 11: the gpu namespace",
-    ("spelling", "gpu::Route"): "pending 11: the gpu namespace",
-    ("spelling", "gpu::probe"): "pending 11: the gpu namespace",
-    ("spelling", "gpu::wedged"): "pending 11: the gpu namespace, and its gpu_ prefix",
-    ("spelling", "kNoSchema"): f"{FORCED}: Python spells a constant in capitals",
-    ("spelling", "message_filters::StampedFrame"): f"{FORCED}: a module, not a namespace",
-    ("spelling", "message_filters::Subscriber"): f"{FORCED}: a module, not a namespace",
-    ("name", "Alloc"): "pending 9: option values are strings in Python",
     ("name", "CallbackHook"): f"{FORCED}: any Python callable",
-    ("name", "DEFAULT_MAX_SUBSCRIBERS"): "pending 24: C++ uses the FLUX_ macro",
-    ("name", "DEFAULT_SLOT_COUNT"): "pending 24: C++ uses the FLUX_ macro",
-    ("name", "DEFAULT_SLOT_SIZE"): "pending 24: C++ uses the FLUX_ macro",
+    ("spelling", "CallbackScope"): f"{FORCED}: no destructor; a context manager and decorator",
     ("name", "DType"): f"{FORCED}: numpy dtypes",
-    ("name", "Device"): "pending 9: option values are strings in Python",
-    ("name", "FrameMeta"): f"{FORCED}: Frame.shape, dtype and nbytes, as a numpy array",
-    ("name", "Growth"): "pending 9: option values are strings in Python",
-    ("name", "ImageEncoding"): "pending 9: option values are strings in Python",
-    ("name", "ImageLayout"): "pending 20: image_layout",
-    ("name", "ImageSlots"): "pending 9: option values are strings in Python",
-    ("name", "InvalidArgument"): f"{FORCED}: Python's ValueError, as an exception type",
-    ("name", "MemoryPolicy"): "pending 9: option values are strings in Python",
-    ("name", "PublisherOptions"): "pending 12: keyword arguments in Python",
-    ("name", "SLOT_STRING_BYTES"): "pending 24: C++ uses the FLUX_ macro",
-    ("name", "SubscriptionOptions"): "pending 12: keyword arguments in Python",
-    ("name", "UNTYPED_SLOT_SIZE"): "pending 24: C++ uses the FLUX_ macro",
-    ("name", "UsageError"): "pending 23: C++ throws std::logic_error",
-    ("name", "WireError"): f"{FORCED}: an exception type; a C++ View answers ok__()",
-    ("name", "aux"): f"{FORCED}: also reads the arrays a Frame handed out",
-    ("name", "dtype_size"): f"{FORCED}: numpy's itemsize",
-    ("name", "gpu::ReleaseMode"): "pending 9: option values are strings in Python",
-    ("name", "gpu::Stream"): "pending 21: caller-made streams",
-    ("name", "gpu::stream_for"): "pending 21: caller-made streams",
-    ("name", "kMaxDims"): "pending 24: constant names",
-    ("name", "ros_type_of"): "pending 16: C++ has Schemas",
-    ("name", "to_string"): f"{FORCED}: str(published)",
-    # Parameters of free functions.
-    ("params", "create_publisher"): "pending 12: keyword arguments in Python",
-    ("params", "create_subscription"): "pending 12: keyword arguments in Python",
-    ("params", "stamp_of"): f"{FORCED}: C++ takes the adapter as a template argument",
-    # Executor.
-    ("member", "Executor.remove_node"): "pending 18",
-    ("member", "Executor.spin_once"): f"{FORCED}: inherited from rclcpp::Executor, refused",
-    ("member", "Executor.spin_until_future_complete"): "pending 19",
-    ("overloads", "Executor.add_node"): f"{FORCED}: rclcpp::Executor's, for each node type",
+    ("params", "Executor.__init__"): f"{FORCED}: Python wraps an rclpy executor",
     ("member", "Executor.spin_all"): f"{FORCED}: inherited from rclcpp::Executor, refused",
+    ("member", "Executor.spin_once"): f"{FORCED}: inherited from rclcpp::Executor, refused",
     ("member", "Executor.spin_some"): f"{FORCED}: inherited from rclcpp::Executor, refused",
     ("overloads", "Executor.add"): f"{FORCED}: no overloads in Python",
-    ("params", "Executor.__init__"): f"{FORCED}: Python wraps an rclpy executor",
-    # Frame.
-    ("form", "Frame.publish_ns"): f"{IDIOM}: read from the frame, a method as stamp_ns()",
-    ("form", "Frame.stamp_ns"): f"{IDIOM}: a method on both sides",
-    ("form", "Frame.ticket"): f"{IDIOM}: read from the frame, a method as stamp_ns()",
+    ("overloads", "Executor.add_node"): f"{FORCED}: rclcpp::Executor's, for each node type",
     ("member", "Frame.after"): f"{FORCED}: __dlpack__(stream=) orders the streams",
     ("member", "Frame.array"): f"{FORCED}: numpy",
     ("member", "Frame.before"): f"{FORCED}: __dlpack__(stream=) orders the streams",
-    ("member", "Frame.copy_to"): "pending 15: copy_to(at, dst)",
-    ("member", "Frame.copy_to_host"): "pending 15: copy_to(at, dst)",
     ("member", "Frame.data"): f"{FORCED}: numpy, through array",
     ("member", "Frame.device_ptr"): f"{FORCED}: DLPack and __cuda_array_interface__",
-    ("member", "Frame.dmabuf_fd"): "pending 20: image slots",
     ("member", "Frame.dtype"): f"{FORCED}: numpy",
     ("member", "Frame.gpu_heap"): f"{FORCED}: what generated C++ reads; Python's is internal",
     ("member", "Frame.heap"): f"{FORCED}: what generated C++ reads; Python's is internal",
-    ("member", "Frame.image_layout"): "pending 20: image slots",
     ("member", "Frame.meta"): f"{FORCED}: numpy, through shape, dtype and nbytes",
     ("member", "Frame.nbytes"): f"{FORCED}: numpy",
-    ("member", "Frame.on_device"): "pending 24",
     ("member", "Frame.shape"): f"{FORCED}: numpy",
     ("member", "Frame.size"): f"{FORCED}: numpy, through nbytes",
     ("member", "Frame.trace_channel"): f"{FORCED}: what C++ trace reads; Python's is internal",
-    # Join.
+    ("name", "FrameMeta"): f"{FORCED}: Frame.shape, dtype and nbytes, as a numpy array",
+    ("name", "InvalidArgument"): f"{FORCED}: Python's ValueError, as an exception type",
     ("member", "Join.add_to_callback_group"): f"{FORCED}: rclpy executors take nodes",
     ("member", "Join.callback"): f"{FORCED}: C++ keeps it private",
     ("member", "Join.subscriptions"): f"{FORCED}: C++ keeps them private",
-    ("form", "Join.stats"): f"{IDIOM}: a method on both sides, a snapshot (test_join_mirror)",
-    # Loan.
+    ("params", "Loan.copy_from"): (
+        f"{IDIOM}: a buffer carries its length, and the defaulted `at` goes last"
+    ),
     ("member", "Loan.array"): f"{FORCED}: numpy",
-    ("member", "Loan.aux_len"): "pending 24: C++ has no aux length read",
     ("member", "Loan.data"): f"{FORCED}: numpy, through array",
     ("member", "Loan.device_ptr"): f"{FORCED}: DLPack and __cuda_array_interface__",
-    ("member", "Loan.dmabuf_fd"): "pending 20: image slots",
     ("member", "Loan.heap"): f"{FORCED}: what generated C++ writes; Python's is internal",
-    ("member", "Loan.image_layout"): "pending 20: image slots",
     ("member", "Loan.resize"): f"{FORCED}: the arrays handed out carry the length",
     ("member", "Loan.set_aux_len"): f"{FORCED}: a property, aux_len",
     ("form", "Loan.aux"): f"{IDIOM}: a property as on a Frame; not const in C++ for the C call",
     ("form", "Loan.capacity"): f"{IDIOM}: a property; not const in C++ for the C call",
     ("overloads", "Loan.commit"): f"{FORCED}: no overloads in Python",
-    ("params", "Loan.copy_from"): f"{FORCED}: a Python buffer carries its length",
-    # PartitionedExecutor.
-    ("member", "PartitionedExecutor.remove_node"): "pending 18",
     ("overloads", "PartitionedExecutor.add"): f"{FORCED}: no overloads in Python",
     ("overloads", "PartitionedExecutor.add_node"): f"{FORCED}: C++ takes any node type",
-    ("overloads", "PartitionedExecutor.on_callback"): "pending 17: no hook for every thread",
-    ("overloads", "PartitionedExecutor.on_thread_start"): "pending 17: no hook for every thread",
-    # Publisher.
-    ("default", "PublisherOptions.alloc"): "pending 9: option values are strings in Python",
-    ("default", "PublisherOptions.device"): "pending 9: option values are strings in Python",
-    ("default", "PublisherOptions.fence_timeout"): f"{IDIOM}: None is no bound; C++ spells it 0",
-    ("default", "PublisherOptions.growth"): "pending 9: option values are strings in Python",
-    ("default", "PublisherOptions.image_encoding"): "pending 9: option values are strings",
-    ("default", "PublisherOptions.image_slots"): "pending 9: option values are strings",
-    ("default", "PublisherOptions.memory"): "pending 9: option values are strings in Python",
-    ("member", "PublisherOptions.stream"): "pending 21: caller-made streams",
-    ("member", "Publisher.stream"): "pending 21: C++ has Loan::stream() and Frame::stream()",
     ("overloads", "Publisher.loan"): f"{FORCED}: no overloads in Python",
     ("overloads", "Publisher.publish"): f"{FORCED}: no overloads in Python",
-    ("params", "Publisher.__init__"): "pending 12: keyword arguments in Python",
-    ("params", "Publisher.mirror_to_ros"): f"{FORCED}: None is C++'s default rclcpp::QoS",
-    # QoS.
-    ("member", "QoS.transient_local"): "pending 22",
+    ("member", "PublisherOptions.mirror_qos"): f"{IDIOM}: the qos of C++ mirror_to_ros(qos)",
+    ("default", "PublisherOptions.image_encoding"): (
+        f"{IDIOM}: ImageEncoding::None is the empty string"
+    ),
     ("overloads", "QoS.__init__"): f"{FORCED}: keyword arguments, as C++ chains setters",
     ("overloads", "QoS.max_borrow"): f"{FORCED}: set by the constructor, read as a property",
-    # Subscription.
-    ("default", "SubscriptionOptions.device"): "pending 9: option values are strings in Python",
-    ("default", "SubscriptionOptions.fence_timeout"): f"{IDIOM}: None is no bound; C++ spells it 0",
-    ("default", "SubscriptionOptions.memory"): "pending 9: option values are strings in Python",
-    ("member", "SubscriptionOptions.release"): "pending 9: release in the options",
-    ("member", "SubscriptionOptions.stream"): "pending 21: caller-made streams",
+    ("params", "Subscription.__init__"): (
+        f"{IDIOM}: rclpy's order, callback then qos by name; create_subscription takes C++'s"
+    ),
     ("member", "Subscription.add_to_callback_group"): f"{FORCED}: rclpy executors take nodes",
+    ("member", "SubscriptionOptions.qos"): (
+        f"{IDIOM}: the constructor takes qos by name, after the callback"
+    ),
+    ("name", "WireError"): f"{FORCED}: an exception type; a C++ View answers ok__()",
+    ("name", "aux"): f"{FORCED}: also reads the arrays a Frame handed out",
+    ("name", "dtype_size"): f"{FORCED}: numpy's itemsize",
+    ("spelling", "kNoSchema"): f"{FORCED}: Python spells a constant in capitals",
+    ("params", "stamp_of"): f"{FORCED}: C++ takes the adapter as a template argument",
+    ("name", "to_string"): f"{FORCED}: str(published)",
+    ("spelling", "message_filters::StampedFrame"): f"{FORCED}: a module, not a namespace",
+    ("params", "message_filters::StampedFrame.__init__"): f"{FORCED}: a C++ aggregate",
+    ("form", "message_filters::StampedFrame.view"): (
+        f"{IDIOM}: a method on both sides, a new View each call"
+    ),
+    ("spelling", "message_filters::Subscriber"): f"{FORCED}: a module, not a namespace",
+    ("params", "message_filters::Subscriber.__init__"): (
+        f"{FORCED}: the adapter, a template argument in C++"
+    ),
+    ("member", "message_filters::Subscriber.add_to_callback_group"): f"{FORCED}: rclpy nodes",
+    ("form", "message_filters::Subscriber.getTopic"): (
+        f"{IDIOM}: message_filters' name, a method in rclpy"
+    ),
+}
+
+# Differences not aligned yet: "pending <n>", <n> numbering the change that is to align it.
+PENDING = {
+    ("member", "ChannelStats.storage_kind"): "pending 13",
+    ("name", "DEFAULT_MAX_SUBSCRIBERS"): "pending 24: C++ uses the FLUX_ macro",
+    ("name", "DEFAULT_SLOT_COUNT"): "pending 24: C++ uses the FLUX_ macro",
+    ("name", "DEFAULT_SLOT_SIZE"): "pending 24: C++ uses the FLUX_ macro",
+    ("member", "Executor.remove_node"): "pending 18",
+    ("member", "Executor.spin_until_future_complete"): "pending 19",
+    ("member", "Frame.copy_to"): "pending 15: copy_to(at, dst)",
+    ("member", "Frame.copy_to_host"): "pending 15: copy_to(at, dst)",
+    ("member", "Frame.dmabuf_fd"): "pending 20: image slots",
+    ("member", "Frame.image_layout"): "pending 20: image slots",
+    ("member", "Frame.on_device"): "pending 24",
+    ("name", "ImageLayout"): "pending 20: image_layout",
+    ("member", "Loan.aux_len"): "pending 24: C++ has no aux length read",
+    ("member", "Loan.dmabuf_fd"): "pending 20: image slots",
+    ("member", "Loan.image_layout"): "pending 20: image slots",
+    ("member", "PartitionedExecutor.remove_node"): "pending 18",
+    ("overloads", "PartitionedExecutor.on_callback"): "pending 17: no hook for every thread",
+    ("overloads", "PartitionedExecutor.on_thread_start"): "pending 17: no hook for every thread",
+    ("member", "Publisher.stream"): "pending 21: C++ has Loan::stream() and Frame::stream()",
+    ("member", "PublisherOptions.stream"): "pending 21: caller-made streams",
+    ("member", "QoS.transient_local"): "pending 22",
+    ("name", "SLOT_STRING_BYTES"): "pending 24: C++ uses the FLUX_ macro",
     ("member", "Subscription.callback"): "pending 14: has_callback",
     ("member", "Subscription.has_callback"): "pending 14: has_callback",
-    ("member", "Subscription.set_release_mode"): "pending 9: release in the options",
+    ("member", "Subscription.set_release_mode"): "pending 9: the name, Python's release=",
     ("member", "Subscription.stream"): "pending 21: C++ has Frame::stream()",
-    ("params", "Subscription.__init__"): "pending 12; None defaults where C++ requires them",
-    ("params", "Subscription.take_blocking"): f"{IDIOM}: None waits forever; C++ spells it -1 ns",
-    # message_filters.
-    (
-        "form",
-        "message_filters::Subscriber.getTopic",
-    ): f"{IDIOM}: message_filters' name, a method in rclpy",
-    ("member", "message_filters::Subscriber.add_to_callback_group"): f"{FORCED}: rclpy nodes",
-    ("params", "message_filters::Subscriber.__init__"): f"{FORCED}: the adapter, a template "
-    "argument in C++",
-    ("params", "message_filters::StampedFrame.__init__"): f"{FORCED}: a C++ aggregate",
-    (
-        "form",
-        "message_filters::StampedFrame.view",
-    ): f"{IDIOM}: a method on both sides, a new View each call",
-    # Structs.
-    ("member", "ChannelStats.storage_kind"): "pending 13",
+    ("member", "SubscriptionOptions.release"): "pending 9: the name, C++ set_release_mode()",
+    ("member", "SubscriptionOptions.stream"): "pending 21: caller-made streams",
+    ("name", "UNTYPED_SLOT_SIZE"): "pending 24: C++ uses the FLUX_ macro",
+    ("name", "UsageError"): "pending 23: C++ throws std::logic_error",
+    ("spelling", "gpu::FenceWait"): "pending 11: the gpu namespace",
+    ("spelling", "gpu::Platform"): "pending 11: the gpu namespace",
+    ("spelling", "gpu::Route"): "pending 11: the gpu namespace",
+    ("name", "gpu::Stream"): "pending 21: caller-made streams",
+    ("spelling", "gpu::fingerprint"): "pending 11: the gpu namespace, and its gpu_ prefix",
+    ("spelling", "gpu::probe"): "pending 11: the gpu namespace",
+    ("name", "gpu::stream_for"): "pending 21: caller-made streams",
+    ("spelling", "gpu::wedged"): "pending 11: the gpu namespace, and its gpu_ prefix",
+    ("name", "kMaxDims"): "pending 24: constant names",
+    ("name", "ros_type_of"): "pending 16: C++ has Schemas",
 }
 
 
@@ -272,6 +262,16 @@ def declaration(text):
     declared = " ".join(declared.split())
     name = re.findall(r"\w+", declared)[-1]
     return declared, name, " ".join(default.split()) or None
+
+
+def call_at(head):
+    """The index of the parenthesis outside template brackets, -1 for none."""
+    depth = 0
+    for j, ch in enumerate(head):
+        depth += (ch == "<") - (ch == ">")
+        if ch == "(" and depth == 0:
+            return j
+    return -1
 
 
 class Header:
@@ -337,7 +337,7 @@ class Header:
                 self.types[qualified + m.group(1)] = {"kind": "enum", "values": values}
             return end
         end = closing(text, i)
-        if visible and "(" in head:
+        if visible and call_at(head) >= 0:
             self._function(head, scopes, owner)
         elif visible and scopes and scopes[-1][0] == "class" and re.search(r"[\w=]$", head):
             self._field(head + " " + text[i:end], owner)
@@ -362,11 +362,7 @@ class Header:
     def _function(self, head, scopes, owner):
         if "operator" in head:
             return
-        depth = 0
-        for j, ch in enumerate(head):
-            depth += (ch == "<") - (ch == ">")
-            if ch == "(" and depth == 0:
-                break
+        j = call_at(head)
         before, end = head[:j], closing(head, j)
         name = re.findall(r"~?\w+\s*$", before)[0].strip()
         after = head[end:]
@@ -395,7 +391,7 @@ class Header:
         if head.startswith(("static ", "using ", "friend ")):
             return
         declared, name, default = declaration(head)
-        self.types[owner]["fields"].append((name, default, "chrono" in declared))
+        self.types[owner]["fields"].append((name, default, declared))
 
 
 def headers():
@@ -410,10 +406,24 @@ def c_struct_fields(name):
 # Values, in one vocabulary for both sides.
 
 DEFAULT_OBJECT = None  # T(), T{}, {}: Python's None
+EMPTY = "empty"  # a field left default-constructed: Python's None or an empty sequence
 
 
-def ns(duration):
-    return f"{duration // datetime.timedelta(microseconds=1) * 1000} ns"
+def type_of(declared):
+    """The type a parameter or field `declared` names, without const and &."""
+    return re.sub(r"\bconst\b|&", "", declared.rpartition(" ")[0]).strip()
+
+
+def snake(value):
+    return upper(value).lower()
+
+
+def seconds(value):
+    """A C++ duration's value as Python's: seconds, and None for a negative one, no limit."""
+    if value == "required":
+        return value
+    n = int(value.split()[0])
+    return None if n < 0 else n / 1e9
 
 
 def cpp_value(expr, chrono=False):
@@ -439,9 +449,11 @@ def cpp_value(expr, chrono=False):
 def py_value(value):
     if value is inspect.Parameter.empty:
         return "required"
-    if isinstance(value, datetime.timedelta):
-        return ns(value)
     return value
+
+
+def py_default(value):
+    return EMPTY if value is None or (isinstance(value, tuple | list) and not value) else value
 
 
 def render(params):
@@ -451,18 +463,38 @@ def render(params):
 def cpp_params(params):
     out = []
     for declared, name, default in params:
-        out.append(
-            ("*" + name if "..." in declared else name, cpp_value(default, "chrono" in declared))
-        )
+        if type_of(declared) in OPTIONS:
+            continue
+        value = cpp_value(default, "chrono" in declared)
+        if "chrono" in declared:
+            name, value = f"{name}_sec", seconds(value)
+        out.append(("*" + name if "..." in declared else name, value))
     return render(out)
 
 
 # The two surfaces as facts.
 
 
+def string_enums(read):
+    """{name: values} of the enums that type an option field or a `set_` parameter."""
+    enums = {n: t["values"] for h in read.values() for n, t in h.types.items() if "values" in t}
+    found = {}
+    for h in read.values():
+        for name, t in h.types.items():
+            declared = [d for _, _, d in t["fields"]] if name in OPTIONS else []
+            if name in OPTIONS.values():
+                for method, overloads in t["methods"].items():
+                    if method.startswith("set_"):
+                        declared += [d for o in overloads for d, _, _ in o["params"]]
+            found.update({type_of(d): enums[type_of(d)] for d in declared if type_of(d) in enums})
+    return found
+
+
 def cpp_facts():
     facts = {}
-    for header in headers().values():
+    read = headers()
+    strings = string_enums(read)
+    for header in read.values():
         for name in header.constants:
             facts[("name", name)] = True
         for name, overloads in header.functions.items():
@@ -471,7 +503,10 @@ def cpp_facts():
             if len(overloads) > 1:
                 facts[("overloads", name)] = len(overloads)
         for name, t in header.types.items():
-            facts[("name", name)] = True
+            if name in strings:
+                continue
+            if name not in OPTIONS:
+                facts[("name", name)] = True
             if t["kind"] == "enum":
                 for v in t["values"]:
                     facts[("value", f"{name}.{upper(v)}")] = True
@@ -482,18 +517,30 @@ def cpp_facts():
                     facts[("member", f"{name}.{f}")] = True
                     facts[("form", f"{name}.{f}")] = "property"
             else:
-                class_facts(facts, name, t)
+                class_facts(facts, name, t, strings)
     return facts
 
 
-def class_facts(facts, name, t):
-    for field, default, chrono in t["fields"]:
+def cpp_default(default, declared, strings):
+    if type_of(declared) in strings:
+        value = default if default not in (None, "{}") else strings[type_of(declared)][0]
+        return snake(value.rpartition("::")[2])
+    if default is None:
+        return EMPTY
+    value = cpp_value(default, "chrono" in declared)
+    if "chrono" in declared:
+        value = seconds(value)
+    return EMPTY if value is DEFAULT_OBJECT else value
+
+
+def class_facts(facts, name, t, strings):
+    for field, default, declared in t["fields"]:
+        if name in OPTIONS and "chrono" in declared:
+            field += "_sec"
         facts[("member", f"{name}.{field}")] = True
         facts[("form", f"{name}.{field}")] = "property"
         if name in CONSTRUCTED:
-            facts[("default", f"{name}.{field}")] = (
-                "empty" if default is None else cpp_value(default, chrono)
-            )
+            facts[("default", f"{name}.{field}")] = cpp_default(default, declared, strings)
     for method in INHERITED.get(name, ()):
         facts[("member", f"{name}.{method}")] = True
         facts[("overloads", f"{name}.{method}")] = "rclcpp"
@@ -510,6 +557,8 @@ def class_facts(facts, name, t):
             facts[("form", subject)] = "property" if accessor else "method"
         if not accessor:
             facts[("params", subject)] = cpp_params(o["params"])
+        if name in OPTIONS.values() and o["params"] and not o["returns"] and method != "__init__":
+            facts[("setter", subject)] = method.removeprefix("set_")
 
 
 def upper(camel):
@@ -565,9 +614,7 @@ def py_class_facts(facts, cpp, cls):
             default = (
                 f.default_factory() if f.default_factory is not dataclasses.MISSING else f.default
             )
-            facts[("default", f"{cpp}.{f.name}")] = (
-                "empty" if default in (None, []) else py_value(default)
-            )
+            facts[("default", f"{cpp}.{f.name}")] = py_default(default)
     init = vars_of(cls).get("__init__")
     own = inspect.isfunction(init) or hasattr(init, "__nb_signature__")
     if not own or dataclasses.is_dataclass(cls):
@@ -582,7 +629,7 @@ def py_class_facts(facts, cpp, cls):
             if p.kind is p.KEYWORD_ONLY and p.name != "fingerprint":
                 facts[("member", f"{options}.{p.name}")] = True
                 facts[("form", f"{options}.{p.name}")] = "property"
-                facts[("default", f"{options}.{p.name}")] = py_value(p.default)
+                facts[("default", f"{options}.{p.name}")] = py_default(p.default)
             else:
                 kept.append(p)
         params = kept
@@ -645,7 +692,8 @@ def py_signature(params):
         if p.kind is p.VAR_POSITIONAL:
             out.append(("*" + p.name, "required"))
         elif p.kind is p.VAR_KEYWORD:
-            out.append(("**" + p.name, "required"))
+            if p.name != "options":  # **options is the C++ options struct
+                out.append(("**" + p.name, "required"))
         else:
             out.append((p.name, py_value(p.default)))
     return render(out)
@@ -655,8 +703,23 @@ def cpp_classes():
     return {n for h in headers().values() for n, t in h.types.items() if "methods" in t}
 
 
+def as_options(cpp, py):
+    """The C++ setters that are Python constructor keywords, as their options' fields."""
+    struct = {v: k for k, v in OPTIONS.items()}
+    for key, option in [(k, v) for k, v in cpp.items() if k[0] == "setter"]:
+        del cpp[key]
+        subject = f"{struct[key[1].partition('.')[0]]}.{option}"
+        if ("member", subject) in py:
+            for kind in ("member", "form", "params"):
+                cpp.pop((kind, key[1]), None)
+            cpp[("member", subject)] = True
+            cpp[("form", subject)] = "property"
+            py.pop(("default", subject), None)
+
+
 def differences():
     cpp, py = cpp_facts(), py_facts()
+    as_options(cpp, py)
     classes = cpp_classes()
     for c, (_, obj) in python_names().items():
         if c in classes and not (isinstance(obj, type) and not issubclass(obj, BaseException)):
@@ -703,7 +766,8 @@ def test_the_headers_read_as_declarations():
     for anchor in (
         ("params", "Subscription.take_blocking"),
         ("params", "Loan.copy_from"),
-        ("default", "PublisherOptions.fence_timeout"),
+        ("setter", "Publisher.set_fence_timeout"),
+        ("default", "JoinOptions.timeout_sec"),
         ("value", "gpu::Route.SHM_DIRECT"),
         ("member", "ChannelStats.waiters"),
         ("overloads", "PartitionedExecutor.add_node"),
@@ -713,14 +777,19 @@ def test_the_headers_read_as_declarations():
 
 def test_python_mirrors_cpp_but_for_the_listed_differences():
     diff = differences()
-    unlisted = [k for k in diff if k not in ALLOWED]
-    assert not unlisted, "differences not in ALLOWED:\n" + report(unlisted, diff)
+    unlisted = [k for k in diff if k not in ALLOWED | PENDING]
+    assert not unlisted, "differences not in ALLOWED or PENDING:\n" + report(unlisted, diff)
 
 
 def test_every_listed_difference_still_differs():
     diff = differences()
-    stale = [k for k in ALLOWED if k not in diff]
-    assert not stale, f"no longer differ, take them out of ALLOWED: {stale}"
+    stale = [k for k in ALLOWED | PENDING if k not in diff]
+    assert not stale, f"no longer differ, take them out of their list: {stale}"
+
+
+def test_each_list_holds_its_kind():
+    assert all(r.startswith((f"{FORCED}:", f"{IDIOM}:")) for r in ALLOWED.values())
+    assert all(r.startswith("pending ") for r in PENDING.values())
 
 
 def test_every_name_correspondence_names_two_live_names():
@@ -728,10 +797,3 @@ def test_every_name_correspondence_names_two_live_names():
     for c, p in NAMES.items():
         assert ("name", c) in cpp, c
         assert c in py and py[c][0] == p, p
-
-
-def test_no_python_timeout_is_in_seconds():
-    """A duration is a datetime.timedelta, as JoinOptions'; no parameter is named for seconds."""
-    for key, value in py_facts().items():
-        if key[0] == "params":
-            assert "_sec" not in value, key

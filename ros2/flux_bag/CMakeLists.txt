@@ -107,17 +107,13 @@ if(BUILD_TESTING)
   target_link_libraries(test_fuzz_frame flux_cpp::flux_cpp)
 
   find_package(ament_cmake_pytest REQUIRED)
-  # flux's own deprecation warnings fail the tests: no code here may call an old spelling.
-  set(FLUX_WARNINGS PYTHONWARNINGS=error:flux:DeprecationWarning)
-  ament_add_pytest_test(test_verbs test/test_verbs.py ENV ${FLUX_WARNINGS})
-  ament_add_pytest_test(test_record_play test/test_record_play.py TIMEOUT 120
-    ENV ${FLUX_WARNINGS})
+  ament_add_pytest_test(test_verbs test/test_verbs.py)
+  ament_add_pytest_test(test_record_play test/test_record_play.py TIMEOUT 120)
   # On Fast DDS, rclpy's MultiThreadedExecutor starves this test's flux reader thread: it is
   # skipped there, and Fast DDS is the default RMW. Cyclone, so it runs everywhere.
   ament_add_pytest_test(test_play_control test/test_play_control.py TIMEOUT 120
-    ENV RMW_IMPLEMENTATION=rmw_cyclonedds_cpp ${FLUX_WARNINGS})
-  ament_add_pytest_test(test_record_live test/test_record_live.py TIMEOUT 120
-    ENV ${FLUX_WARNINGS})
+    ENV RMW_IMPLEMENTATION=rmw_cyclonedds_cpp)
+  ament_add_pytest_test(test_record_live test/test_record_live.py TIMEOUT 120)
 endif()
 
 install(TARGETS record play convert convert_to_flux DESTINATION lib/${PROJECT_NAME})

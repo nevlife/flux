@@ -27,21 +27,21 @@ void trace_inputs(const std::vector<Frame> & frames)
 
 }  // namespace
 
-Join::Join(const std::vector<Subscription *> & each, Callback callback, const JoinOptions & options)
+Join::Join(
+  const std::vector<std::reference_wrapper<Subscription>> & each, Callback callback,
+  const JoinOptions & options)
 : frames_(each.size(), options.latest.size()),
   key_(options.key),
-  sets_(
-    each.size(), options.latest.size(), by_key(), options.tolerance,
-    options.timeout.value_or(std::chrono::nanoseconds(-1))),
+  sets_(each.size(), options.latest.size(), by_key(), options.tolerance, options.timeout),
   set_(each.size()),
   cb_(std::move(callback))
 {
-  const std::vector<Subscription *> & latest = options.latest;
+  const auto & latest = options.latest;
   const std::size_t n = each.size() + latest.size();
   for (std::size_t i = 0; i < n; ++i) {
-    Subscription * s = i < each.size() ? each[i] : latest[i - each.size()];
-    if (s == nullptr || std::find(subs_.begin(), subs_.end(), s) != subs_.end()) {
-      throw Error(Status::InvalidArgument, "flux: a join's input is null or given twice");
+    Subscription * s = &(i < each.size() ? each[i] : latest[i - each.size()]).get();
+    if (std::find(subs_.begin(), subs_.end(), s) != subs_.end()) {
+      throw Error(Status::InvalidArgument, "flux: a join's input is given twice");
     }
     if (s->has_callback()) {
       throw Error(

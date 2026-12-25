@@ -491,7 +491,7 @@ struct {name}
   static constexpr std::size_t kScalarBytes = {scalar};
   static constexpr std::int32_t kStampOffset = {stamp};
   // The root has a `data` array of bytes, so the type rides a GPU memory channel too
-  // (flux::gpu_fingerprint): `data` as its payload, the other fields as its aux.
+  // (flux::gpu::fingerprint): `data` as its payload, the other fields as its aux.
   static constexpr bool kGpuData = {gpu};{register}{tensor_at}
 {consts}{elems}
 

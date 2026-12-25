@@ -1,4 +1,3 @@
-from datetime import timedelta
 import gc
 import os
 import signal
@@ -53,7 +52,7 @@ def test_create_functions_take_the_cpp_order_and_options_only_by_name(node):
     with pytest.raises(TypeError):
         flux.Publisher(node, topic("positional"), 7)
     with pytest.raises(TypeError):
-        flux.Subscription(node, topic("positional"), None, None, 7)
+        flux.Subscription(node, topic("positional"), None, 7)
 
 
 def test_a_frame_reads_back_as_a_read_only_view(node):
@@ -356,20 +355,18 @@ def test_take_blocking_waits_for_a_late_publisher(node):
 
     t = threading.Thread(target=late)
     t.start()
-    got = sub.take_blocking(timedelta(seconds=2))
+    got = sub.take_blocking(timeout_sec=2.0)
     t.join()
     assert bytes(got) == b"hi"
-    assert sub.take_blocking(timedelta(milliseconds=10)) is None
+    assert sub.take_blocking(timeout_sec=0.01) is None
 
 
 def test_a_negative_timeout_waits_without_end(node):
-    # As C++: a negative timeout, like None, waits forever.
+    # As rclpy's timeouts: a negative one, like None, waits forever.
     pub = flux.Publisher(node, topic("negative"), **SMALL)
     sub = flux.Subscription(node, topic("negative"))
     got = []
-    t = threading.Thread(
-        target=lambda: got.append(sub.take_blocking(timedelta(seconds=-1))), daemon=True
-    )
+    t = threading.Thread(target=lambda: got.append(sub.take_blocking(-1.0)), daemon=True)
     t.start()
     time.sleep(0.3)
     assert t.is_alive() and not got
@@ -393,7 +390,7 @@ def test_take_blocking_returns_as_soon_as_a_frame_lands(node):
 
         t = threading.Thread(target=publish)
         t.start()
-        got = sub.take_blocking(timedelta(seconds=2))
+        got = sub.take_blocking(timeout_sec=2.0)
         late.append(time.monotonic() - sent[0])
         t.join()
         del got
@@ -412,7 +409,7 @@ def test_take_blocking_ends_when_the_context_shuts_down(node):
     got = {}
     threads = [
         threading.Thread(target=lambda: got.update(a=attached.take_blocking())),
-        threading.Thread(target=lambda: got.update(w=waiting.take_blocking(timedelta(seconds=3)))),
+        threading.Thread(target=lambda: got.update(w=waiting.take_blocking(3.0))),
     ]
     for t in threads:
         t.start()
@@ -460,7 +457,7 @@ def test_take_blocking_is_none_at_once_while_max_borrow_views_are_held(node):
     t = threading.Thread(target=lambda: (sub.take_blocking(), done.set()), daemon=True)
     t.start()
     assert done.wait(1.0)
-    assert sub.take_blocking(timedelta(seconds=2)) is None
+    assert sub.take_blocking(timeout_sec=2.0) is None
     assert time.monotonic() - start < 0.5
     del held
 
@@ -500,7 +497,7 @@ def test_exit_with_a_thread_in_take_blocking_is_quiet(node):
 def test_a_second_thread_in_one_subscription_is_refused(node):
     sub = flux.Subscription(node, topic("two"))
     # With no publisher, take_blocking stays inside the subscription until its timeout.
-    t = threading.Thread(target=sub.take_blocking, args=(timedelta(milliseconds=300),))
+    t = threading.Thread(target=sub.take_blocking, kwargs={"timeout_sec": 0.3})
     t.start()
     time.sleep(0.05)
     with pytest.raises(flux.UsageError, match="two threads"):
@@ -525,26 +522,26 @@ def test_a_channel_is_seen_only_in_its_ros_domain(node):
 
 def test_a_frame_gives_its_ticket_and_commit_time_as_cpp_does(node):
     pub = flux.Publisher(node, topic("ticket"), **SMALL)
-    sub = flux.Subscription(node, topic("ticket"), 4)
+    sub = flux.Subscription(node, topic("ticket"), qos=4)
     before = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
     assert pub.publish(b"a") and pub.publish(b"b")
     first, second = sub.take(), sub.take()
-    assert second.ticket() == first.ticket() + 1
-    assert before <= first.publish_ns() <= second.publish_ns()
+    assert second.ticket == first.ticket + 1
+    assert before <= first.publish_ns <= second.publish_ns
     first.release()
     # As an empty flux::Frame.
-    assert first.ticket() == 0 and first.publish_ns() == 0
+    assert first.ticket == 0 and first.publish_ns == 0
 
 
 def test_a_subscription_gives_its_publishers_slots_and_why_it_was_refused(node):
-    sub = flux.Subscription(node, topic("slots"), flux.QoS())
+    sub = flux.Subscription(node, topic("slots"), qos=flux.QoS())
     assert (sub.slot_size, sub.slot_count, sub.aux_size, sub.refusal) == (0, 0, 0, "")
     sub.require_publisher_slots(SMALL["slot_count"] + 1)
     pub = flux.Publisher(node, topic("slots"), aux_size=8, **SMALL)
     assert pub.publish(b"x")
     assert sub.take() is None
     assert "slots" in sub.refusal
-    fits = flux.Subscription(node, topic("slots"), flux.QoS())
+    fits = flux.Subscription(node, topic("slots"), qos=flux.QoS())
     assert (fits.slot_size, fits.slot_count, fits.aux_size) == (4096, 4, 8)
     assert fits.refusal == ""
 
@@ -553,16 +550,6 @@ def test_an_int_where_a_qos_goes_is_its_depth(node):
     """As C++'s implicit QoS(depth)."""
     sub = flux.create_subscription(node, topic("depth"), 3, None)
     assert sub.qos.depth == 3
-    assert flux.Subscription(node, topic("depth"), 5).qos.depth == 5
     assert flux.Subscription(node, topic("depth"), qos=6).qos.depth == 6
     with pytest.raises(TypeError):
-        flux.Subscription(node, topic("depth"), "3")
-
-
-def test_a_timeout_is_a_timedelta(node):
-    sub = flux.Subscription(node, topic("timedelta"))
-    with pytest.raises(TypeError, match="timedelta"):
-        sub.take_blocking("1")
-    started = time.monotonic()
-    assert sub.take_blocking(timedelta(milliseconds=50)) is None
-    assert time.monotonic() - started >= 0.05
+        flux.Subscription(node, topic("depth"), qos="3")

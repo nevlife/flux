@@ -19,8 +19,7 @@ namespace flux
 {
 
 // A declared `stream` takes precedence over `device`. A size or count of 0 is flux's default; the
-// maxima bound an Alloc::Slot or device-payload publisher. `fence_timeout` is
-// set_fence_timeout()'s.
+// maxima bound an Alloc::Slot or device-payload publisher.
 struct PublisherOptions
 {
   Alloc alloc = Alloc::Arena;
@@ -45,7 +44,6 @@ struct PublisherOptions
   std::uint32_t image_width = 0;
   std::uint32_t image_height = 0;
   bool commit_after_callback = false;
-  std::chrono::nanoseconds fence_timeout{0};
 };
 
 // One per topic on the host: Error with Status::PublisherExists while another is live. A publish

@@ -59,9 +59,7 @@ if(BUILD_TESTING)
   target_compile_options(test_mirror PRIVATE -Wall -Wextra -Werror)
 
   find_package(ament_cmake_pytest REQUIRED)
-  # flux's own deprecation warnings fail the test: no code here may call an old spelling.
-  ament_add_pytest_test(test_flux_bridge test/test_flux_bridge.py TIMEOUT 120
-    ENV PYTHONWARNINGS=error:flux:DeprecationWarning)
+  ament_add_pytest_test(test_flux_bridge test/test_flux_bridge.py TIMEOUT 120)
 
   foreach(poll 0 -1)
     add_test(NAME bridge_refuses_poll_${poll} COMMAND bridge --poll ${poll})

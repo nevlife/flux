@@ -905,7 +905,7 @@ public:
   // src's bytes at byte `at` of the payload: a plain copy into host memory, or a copy on the
   // loan's stream into device memory, which the commit waits for. src is held until the commit or
   // abort, in case it is page-locked. False past the capacity, or when the copy was not queued.
-  auto copy_from(std::size_t at, nb::handle src) -> bool
+  auto copy_from(nb::handle src, std::size_t at) -> bool
   {
     idle();
     if (!w_) {
@@ -2022,7 +2022,7 @@ NB_MODULE(_flux, m)
   nb::set_leak_warnings(false);
   m.attr("NO_SCHEMA") = flux::kNoSchema;
   m.def(
-    "gpu_fingerprint", &flux::gpu_fingerprint, "fingerprint"_a,
+    "gpu_fingerprint", &flux::gpu::fingerprint, "fingerprint"_a,
     "The fingerprint of a GPU memory channel of the type with this fingerprint: its payload is "
     "the type's data field, its aux a frame of the type with data empty.");
   m.attr("DEFAULT_SLOT_SIZE") = FLUX_DEFAULT_SLOT_SIZE;
@@ -2194,9 +2194,9 @@ NB_MODULE(_flux, m)
     .def_prop_ro("on_device", &Frame::on_device)
     .def_prop_ro("valid", &Frame::valid)
     .def("__bool__", &Frame::valid)
-    .def("stamp_ns", &Frame::stamp_ns)
-    .def("ticket", &Frame::ticket)
-    .def("publish_ns", &Frame::publish_ns)
+    .def_prop_ro("stamp_ns", &Frame::stamp_ns)
+    .def_prop_ro("ticket", &Frame::ticket)
+    .def_prop_ro("publish_ns", &Frame::publish_ns)
     .def_prop_ro("shape", &Frame::shape)
     .def_prop_ro("dtype", &Frame::dtype)
     .def_prop_ro("nbytes", &Frame::nbytes)
@@ -2206,22 +2206,7 @@ NB_MODULE(_flux, m)
     .def_prop_ro("array", [](nb::handle self) { return nb::inst_ptr<Loan>(self)->array(self); })
     .def("commit", &Loan::commit, "nbytes"_a = nb::none())
     .def("resize", &Loan::resize, "nbytes"_a)
-    .def("copy_from", &Loan::copy_from, "at"_a, "src"_a)
-    // shortcut: the old order (src, at=0), kept with a DeprecationWarning; remove in the next
-    // release. Tried second, so a call by keyword, or with an index first, takes the one above.
-    .def(
-      "copy_from",
-      [](Loan & l, nb::handle src, std::size_t at) {
-        if (
-          PyErr_WarnEx(
-            PyExc_DeprecationWarning,
-            "flux: Loan.copy_from(src, at=0) is deprecated; call copy_from(at, src), as C++",
-            1) != 0) {
-          throw nb::python_error();
-        }
-        return l.copy_from(at, src);
-      },
-      "src"_a, "at"_a = 0, "Deprecated: copy_from(at, src).")
+    .def("copy_from", &Loan::copy_from, "src"_a, "at"_a = 0)
     .def("abort", &Loan::abort)
     .def_prop_ro("valid", &Loan::valid)
     .def("__bool__", &Loan::valid)

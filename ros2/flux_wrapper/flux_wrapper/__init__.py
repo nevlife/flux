@@ -470,6 +470,8 @@ class Publisher:
                 max_slot_size=max_slot_size,
                 max_slot_count=max_slot_count,
                 growth=growth,
+                mirror_to_ros=mirror_to_ros,
+                mirror_qos=qos,
                 device="cuda" if self._cuda else "cpu",
                 aux_size=aux_size,
                 alloc=alloc,
@@ -479,8 +481,6 @@ class Publisher:
                 image_width=image_width,
                 image_height=image_height,
             )
-            if mirror_to_ros:
-                self._flux.mirror_to_ros(qos)
         else:
             self._ros = node.create_publisher(msg_type, topic, qos)
         _check_quality(jpeg_quality)
@@ -647,7 +647,7 @@ class Publisher:
         # A false Loan, data past the slot among its causes, gives no buffer; _commit_gpu() logs
         # why.
         buf = loan.alloc_buffer(len(data))
-        if buf is not None and not buf.copy_from(0, np.frombuffer(data, np.uint8)):
+        if buf is not None and not buf.copy_from(np.frombuffer(data, np.uint8)):
             buf.abort()
             self._device_error("the host to device copy failed")
             return PublishResult("device_error")
@@ -970,7 +970,7 @@ def create_publisher(node, msg_type, topic, qos, **options):
     return Publisher(node, msg_type, topic, qos, **options)
 
 
-def create_subscription(node, msg_type, topic, qos, callback, **options):
+def create_subscription(node, msg_type, topic, callback, qos, **options):
     return Subscription(node, msg_type, topic, callback, qos, **options)
 
 

@@ -4,7 +4,6 @@ The device-handle route runs in a child process under a stand-in libcuda.so.1 th
 GPU as discrete. It is still an integrated GPU underneath, so that route is emulated, not measured.
 """
 
-from datetime import timedelta
 import os
 import subprocess
 import sys
@@ -117,12 +116,12 @@ def test_host_bytes_copied_into_a_loan_are_copied_back_to_the_host(node):
     dev = flux.Subscription(node, topic("copy"), qos=flux.QoS(depth=4), device="cuda")
     want = np.arange(256, dtype=np.float32).reshape(16, 16)
     loan = pub.loan((16, 16), "float32")
-    assert not loan.copy_from(loan.capacity, want)
-    assert loan.copy_from(0, want[:8])
-    assert loan.copy_from(want[:8].nbytes, bytes(want[8:]))
+    assert not loan.copy_from(want, at=loan.capacity)
+    assert loan.copy_from(want[:8])
+    assert loan.copy_from(bytes(want[8:]), at=want[:8].nbytes)
     assert loan.commit() == flux.Published.OK
     with pytest.raises(RuntimeError, match="already committed"):
-        loan.copy_from(0, want)
+        loan.copy_from(want)
 
     frame = dev.take()
     got = frame.copy_to_host()
@@ -141,7 +140,7 @@ def test_a_callback_is_a_frames_scope(node):
         seen.append(frame)
         ex.cancel()
 
-    sub = flux.Subscription(node, topic("cb"), None, cb, device="cuda")
+    sub = flux.Subscription(node, topic("cb"), cb, device="cuda")
     ex.add(sub)
     loan = pub.loan((64,), "int32")
     write_on_device(loan, 9)
@@ -201,7 +200,7 @@ def test_a_joins_latest_device_frame_is_valid_through_the_runs(node):
             publish(pose, 52)
         publish(image, len(runs) + 1)
 
-    ex.add(flux.Join([images], cb, flux.JoinOptions(latest=[poses])))
+    ex.add(flux.Join([images], cb, latest=[poses]))
     publish(pose, 51)
     publish(image, 1)
     ex.spin()
@@ -351,11 +350,10 @@ def test_a_stream_wait_lets_go_of_the_gil(case):
 
 
 def test_a_bounded_fence_waits_for_work_that_ends_in_time(node):
-    pub = flux.Publisher(
-        node, topic("bound"), device="cuda", fence_timeout=timedelta(seconds=5), **SMALL
+    pub = flux.Publisher(node, topic("bound"), device="cuda", fence_timeout=5.0, **SMALL)
+    sub = flux.Subscription(
+        node, topic("bound"), qos=flux.QoS(depth=4), device="cuda", fence_timeout=5.0
     )
-    sub = flux.Subscription(node, topic("bound"), flux.QoS(depth=4), device="cuda")
-    sub.set_fence_timeout(timedelta(seconds=5))
     loan = pub.loan((256,), "float32")
     write_on_device(loan, 2)
     assert loan.commit() == flux.Published.OK
@@ -363,8 +361,8 @@ def test_a_bounded_fence_waits_for_work_that_ends_in_time(node):
         assert torch.from_dlpack(f).unique().tolist() == [2.0]
     assert sub.take() is None
     assert pub.fence_failed == 0 and sub.fence_failed == 0
-    with pytest.raises(TypeError, match="timedelta"):
-        flux.Publisher(node, topic("bound0"), device="cuda", fence_timeout="5", **SMALL)
+    with pytest.raises(ValueError, match="positive"):
+        flux.Publisher(node, topic("bound0"), device="cuda", fence_timeout=0, **SMALL)
 
 
 def test_bfloat16_goes_through_dlpack_only(node):
@@ -860,13 +858,12 @@ def test_a_device_name_other_than_cpu_or_cuda_is_refused(node):
 PEER = textwrap.dedent(
     """
     import sys, rclpy, torch, flux
-    from datetime import timedelta
     from rclpy.node import Node
     rclpy.init()
     node = Node("flux_gpu_peer")
     sub = flux.Subscription(node, sys.argv[1], qos=flux.QoS(depth=4, replay=4), device="cuda")
     for _ in range(4):
-        with sub.take_blocking(timedelta(seconds=5)) as f:
+        with sub.take_blocking(5.0) as f:
             with torch.cuda.stream(torch.cuda.ExternalStream(f.stream)):
                 print(float(torch.from_dlpack(f).sum()))
     """

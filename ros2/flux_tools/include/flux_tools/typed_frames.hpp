@@ -14,7 +14,7 @@ namespace flux_tools
 {
 
 // The frames of one type's channels, read as that type: its own fingerprint, or its GPU memory
-// channel (flux::gpu_fingerprint), whose frame is the aux and the payload made one.
+// channel (flux::gpu::fingerprint), whose frame is the aux and the payload made one.
 class TypedFrames
 {
 public:
@@ -23,7 +23,7 @@ public:
   // A channel of this type, either way.
   [[nodiscard]] auto ours(std::uint64_t fingerprint) const -> bool
   {
-    return fingerprint == fingerprint_ || fingerprint == flux::gpu_fingerprint(fingerprint_);
+    return fingerprint == fingerprint_ || fingerprint == flux::gpu::fingerprint(fingerprint_);
   }
 
   // The fingerprint to subscribe `topic` with: the GPU memory channel's when only that one has
@@ -36,11 +36,11 @@ public:
         gpu_ = false;
         break;
       }
-      if (t.key == topic && t.fingerprint == flux::gpu_fingerprint(fingerprint_)) {
+      if (t.key == topic && t.fingerprint == flux::gpu::fingerprint(fingerprint_)) {
         gpu_ = true;
       }
     }
-    return gpu_ ? flux::gpu_fingerprint(fingerprint_) : fingerprint_;
+    return gpu_ ? flux::gpu::fingerprint(fingerprint_) : fingerprint_;
   }
 
   // `frame` of the channel fingerprint_for() named, as View. A GPU memory channel's View aliases
@@ -57,7 +57,7 @@ public:
         // The installed types, read on the first GPU memory channel's frame; type_ points into
         // them.
         schemas_.emplace();
-        const std::uint64_t gpu = flux::gpu_fingerprint(fingerprint_);
+        const std::uint64_t gpu = flux::gpu::fingerprint(fingerprint_);
         if (!schemas_->contains_gpu(gpu)) {
           return View();
         }

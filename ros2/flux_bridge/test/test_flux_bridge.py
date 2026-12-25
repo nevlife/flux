@@ -218,8 +218,9 @@ def test_a_frame_with_fields_in_the_arena_is_relayed_whole(node, bridge):
 
 
 def test_a_mirror_sends_a_frame_with_fields_in_the_arena_whole(node):
-    pub = flux.Publisher(node, topic("arena_mirror"), fingerprint=image.FINGERPRINT__, **SMALL)
-    pub.mirror_to_ros()
+    pub = flux.Publisher(
+        node, topic("arena_mirror"), fingerprint=image.FINGERPRINT__, mirror_to_ros=True, **SMALL
+    )
     got = []
     sub = node.create_subscription(RosImage, pub.topic_name, got.append, BEST_EFFORT)
     assert images(node, pub, got, 3) and images(node, pub, got, 4)
@@ -256,9 +257,9 @@ def test_a_mirror_sends_a_frame_with_fields_in_the_gpu_arena_whole(node):
         topic("gpu_arena_mirror"),
         fingerprint=image.FINGERPRINT__,
         device="cuda",
+        mirror_to_ros=True,
         **SMALL,
     )
-    pub.mirror_to_ros()
     got = []
     sub = node.create_subscription(RosImage, pub.topic_name, got.append, BEST_EFFORT)
     assert device_images(node, pub, got, 3) and device_images(node, pub, got, 4)
@@ -306,10 +307,10 @@ def test_a_mirror_sends_a_gpu_memory_channel_as_its_type(node):
         node,
         topic("gpu_channel_mirror"),
         device="cuda",
+        mirror_to_ros=True,
         **GPU_IMAGE,
         **SMALL_GPU,
     )
-    pub.mirror_to_ros()
     got = []
     sub = node.create_subscription(RosImage, pub.topic_name, got.append, BEST_EFFORT)
     assert gpu_channel_images(node, pub, got, 3) and gpu_channel_images(node, pub, got, 4)
@@ -423,8 +424,9 @@ def mirrored(node, pub, got, z):
 
 
 def test_a_mirrored_publisher_reaches_a_ros_subscriber_without_the_bridge(node):
-    pub = flux.Publisher(node, topic("mirror"), fingerprint=imu.FINGERPRINT__, **SMALL)
-    pub.mirror_to_ros()
+    pub = flux.Publisher(
+        node, topic("mirror"), fingerprint=imu.FINGERPRINT__, mirror_to_ros=True, **SMALL
+    )
     assert node.count_publishers(pub.topic_name) == 1
     got = []
     sub = node.create_subscription(Imu, pub.topic_name, got.append, BEST_EFFORT)
@@ -435,8 +437,9 @@ def test_a_mirrored_publisher_reaches_a_ros_subscriber_without_the_bridge(node):
 
 def test_the_bridge_leaves_a_mirrored_topic_alone(node, bridge):
     _, log = bridge
-    pub = flux.Publisher(node, topic("mirror_br"), fingerprint=imu.FINGERPRINT__, **SMALL)
-    pub.mirror_to_ros()
+    pub = flux.Publisher(
+        node, topic("mirror_br"), fingerprint=imu.FINGERPRINT__, mirror_to_ros=True, **SMALL
+    )
     got = []
     sub = node.create_subscription(Imu, pub.topic_name, got.append, BEST_EFFORT)
     assert mirrored(node, pub, got, 2.5)
@@ -452,10 +455,10 @@ def test_an_unwatched_mirror_holds_no_reader(node):
         node,
         topic("mirror_idle"),
         fingerprint=imu.FINGERPRINT__,
+        mirror_to_ros=True,
         max_subscribers=1,
         **SMALL,
     )
-    pub.mirror_to_ros()
     time.sleep(0.3)
     hold = hold_the_only_place(pub, imu.FINGERPRINT__)
     hold.stdin.close()
@@ -463,8 +466,9 @@ def test_an_unwatched_mirror_holds_no_reader(node):
 
 
 def test_dropping_a_mirrored_publisher_stops_its_thread(node):
-    pub = flux.Publisher(node, topic("mirror_drop"), fingerprint=imu.FINGERPRINT__, **SMALL)
-    pub.mirror_to_ros()
+    pub = flux.Publisher(
+        node, topic("mirror_drop"), fingerprint=imu.FINGERPRINT__, mirror_to_ros=True, **SMALL
+    )
     name = f"flux mirror {pub.topic_name}"
     assert any(t.name == name for t in threading.enumerate())
     del pub
@@ -474,7 +478,7 @@ def test_dropping_a_mirrored_publisher_stops_its_thread(node):
 
 def test_an_untyped_publisher_has_no_mirror(node):
     with pytest.raises(flux.Error):
-        flux.Publisher(node, topic("mirror_raw"), **SMALL).mirror_to_ros()
+        flux.Publisher(node, topic("mirror_raw"), mirror_to_ros=True, **SMALL)
 
 
 # A generated type registers itself, so its CUDA publisher keeps host slots, which a mirror reads.
@@ -485,15 +489,16 @@ def test_a_cuda_publisher_of_a_generated_type_mirrors_its_host_slots(node):
         topic("mirror_cuda"),
         fingerprint=imu.FINGERPRINT__,
         device="cuda",
+        mirror_to_ros=True,
         **SMALL,
     )
-    pub.mirror_to_ros()
     assert not pub.device_backed
 
 
 def test_a_mirror_serves_ros_subscribers_that_come_and_go(node):
-    pub = flux.Publisher(node, topic("mirror_churn"), fingerprint=imu.FINGERPRINT__, **SMALL)
-    pub.mirror_to_ros()
+    pub = flux.Publisher(
+        node, topic("mirror_churn"), fingerprint=imu.FINGERPRINT__, mirror_to_ros=True, **SMALL
+    )
     for i in range(5):
         got = []
         sub = node.create_subscription(Imu, pub.topic_name, got.append, BEST_EFFORT)

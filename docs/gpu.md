@@ -94,7 +94,7 @@ if frame is not None:
 - 받은 frame에서는 반대 순서도 건다. 소비자 스트림의 다음 작업은 take가 frame의 스트림에 올린 복사 뒤에 돈다.
 - 이 대기가 실패하면 view나 loan은 `fence_failed`에 세지 않고 점유를 유지하며, 그 뒤의 take는 `refused.max_borrow`로 거절된다.
 - GPU 배열을 `publish()`에 넘기면 `TypeError`다. GPU 데이터는 loan에 쓴다.
-- 호스트 배열은 `loan.copy_from(at, array)`로 loan의 바이트 `at`부터 복사한다. C++ `Loan::copy_from(at, src, n)`과 같은 순서이고, 길이는 배열이 정한다. bytes처럼 buffer protocol을 가진 객체도 받는다. 반환값은 C++와 같다. `frame.copy_to_host()`는 프레임의 dtype과 shape를 가진 새 numpy 배열을 반환하고, `with` 블록 밖에서도 호출 가능하다.
+- 호스트 배열은 `loan.copy_from(array, at=0)`으로 loan의 바이트 `at`부터 복사한다. 길이는 배열이 정하고, 기본값이 있는 `at`이 C++ `Loan::copy_from(at, src, n)`과 달리 뒤에 온다. bytes처럼 buffer protocol을 가진 객체도 받는다. 반환값은 C++와 같다. `frame.copy_to_host()`는 프레임의 dtype과 shape를 가진 새 numpy 배열을 반환하고, `with` 블록 밖에서도 호출 가능하다.
 
 `Frame`의 메모리는 범위가 끝나는 시점에 반납하고, 제공한 메모리가 아직 사용 중이면 늦춘다.
 
@@ -156,13 +156,13 @@ b.commit__()
 ```
 
 ```python doc:py_gpu_field_read
-frame = sub.take_blocking(timedelta(seconds=1))  # None when nothing came
+frame = sub.take_blocking(1.0)  # None when nothing came
 if frame is not None:
     with frame, torch.cuda.stream(torch.cuda.ExternalStream(frame.stream)):
         data = torch.from_dlpack(Image.View(frame).data__device)
 ```
 
-여기서 `Image`와 `timedelta`는 [python.md](python.md#패키지-설정)의 import(`from sensor_msgs_flux.image import Image`, `from datetime import timedelta`)다.
+여기서 `Image`는 [python.md](python.md#패키지-설정)의 import(`from sensor_msgs_flux.image import Image`)다.
 
 - 생성 모듈은 import 시 fingerprint를 등록하므로, `device="cuda"` 발행자도 C++처럼 슬롯이 호스트 메모리다.
 - `<필드>__device`와 `alloc_device__<필드>`는 `flux.wire.DeviceSpan`을 반환한다. `DeviceSpan`은 `__dlpack__`, `__cuda_array_interface__`, `nbytes`, `dtype`을 갖고, 받는 쪽 것은 읽기 전용이다. `<필드>__device`는 GPU 주소가 없으면 None이다.
@@ -189,7 +189,7 @@ if frame is not None:
 
 - GPU 메모리 채널의 CPU 구독자가 받는 view는 `data()`가 자기 복사본이고, `device_ptr()`은 `0`이다.
 - GPU 메모리 채널에서도 aux는 호스트 메모리다. stamp나 크기 같은 헤더는 발행자를 `aux_size`와 함께 생성해 aux에 쓴다([concepts.md](concepts.md#발행자와-슬롯)). CPU 구독과 GPU 구독 모두 aux를 복사 없이 읽는다.
-- 생성 메시지의 `data` 필드를 payload로, `data`를 비운 그 메시지의 프레임을 aux로 보내는 채널은 fingerprint를 `flux::gpu_fingerprint(타입의 fingerprint)`(Python `flux.gpu_fingerprint`, C `flux_gpu_fingerprint`)로 만든다. `data`가 `uint8[]`인 타입에 사용 가능하다. `flux_bridge`, ROS 2 mirror, `convert_flux`, `flux_tools`의 rviz2 디스플레이는 이 채널의 aux와 payload를 그 타입의 메시지 하나로 합쳐 읽는다. 외장 GPU에서는 payload를 호스트로 한 번 복사한다. `flux_wrapper`의 `Cuda` 발행자가 이 형식이다.
+- 생성 메시지의 `data` 필드를 payload로, `data`를 비운 그 메시지의 프레임을 aux로 보내는 채널은 fingerprint를 `flux::gpu::fingerprint(타입의 fingerprint)`(Python `flux.gpu_fingerprint`, C `flux_gpu_fingerprint`)로 만든다. `data`가 `uint8[]`인 타입에 사용 가능하다. `flux_bridge`, ROS 2 mirror, `convert_flux`, `flux_tools`의 rviz2 디스플레이는 이 채널의 aux와 payload를 그 타입의 메시지 하나로 합쳐 읽는다. 외장 GPU에서는 payload를 호스트로 한 번 복사한다. `flux_wrapper`의 `Cuda` 발행자가 이 형식이다.
 - 복사가 실패한 take는 빈 결과이고 `refused.fence`로 센다. 그 슬롯은 반납하지 않는다.
 - 구독자는 메모리를 할당한 GPU를 번호가 아니라 UUID로 찾으므로, `CUDA_VISIBLE_DEVICES`가 달라도 같은 GPU를 찾는다. 구독 스트림의 GPU가 그 GPU와 다르면 `MISMATCH`다.
 - GPU 메모리 fd는 `/dev/shm/flux.gpu.<dev>.<ino>` 소켓으로 넘긴다. 세그먼트에 접근 가능한 곳에서는 이 소켓에도 접근 가능하다.
@@ -200,7 +200,7 @@ if frame is not None:
 
 | 설정 | C++ | Python | 기본값 |
 | --- | --- | --- | --- |
-| 완료 신호 대기 상한 | 옵션 `fence_timeout`, `set_fence_timeout(timeout)`(`std::chrono::nanoseconds`, 0은 상한 없음) | `fence_timeout=`, `set_fence_timeout(timeout)`(`datetime.timedelta`, `None`과 0은 상한 없음) | 상한 없음 |
+| 완료 신호 대기 상한 | `set_fence_timeout(timeout)`(`std::chrono::nanoseconds`, 0은 상한 없음) | `fence_timeout=초`(`None`은 상한 없음, 0 이하는 `flux.InvalidArgument`) | 상한 없음 |
 | 해제 방식 | `set_release_mode(gpu::ReleaseMode::Deferred)` | `release="deferred"` | `Wait` |
 
 - 상한이 없으면 GPU가 멈춘 경우 완료 신호를 기다리는 executor 스레드도 멈춘다. 상한을 넘긴 대기는 실패로 세고, commit은 `FenceFailed`를 반환하며, 슬롯은 작업 완료 시까지 점유를 유지한다.

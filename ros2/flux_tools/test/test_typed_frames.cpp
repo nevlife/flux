@@ -21,7 +21,7 @@ using Cloud = sensor_msgs::flux_msg::PointCloud2;
 TEST(TypedFrames, ReadAGpuMemoryChannelAsItsType)
 {
   const std::string key = "/flux_tools_gpu" + std::to_string(getpid());
-  const std::uint64_t gpu = flux::gpu_fingerprint(Cloud::kFingerprint);
+  const std::uint64_t gpu = flux::gpu::fingerprint(Cloud::kFingerprint);
   const std::string name = flux::detail::signpost_name(key, gpu);
   auto pub =
     flux::detail::Channel::create(name, 4096, 2, gpu, {}, FLUX_DEFAULT_MAX_SUBSCRIBERS, {}, 4096);
@@ -30,7 +30,7 @@ TEST(TypedFrames, ReadAGpuMemoryChannelAsItsType)
   flux_tools::TypedFrames frames(Cloud::kFingerprint);
   EXPECT_TRUE(frames.ours(gpu));
   EXPECT_TRUE(frames.ours(Cloud::kFingerprint));
-  EXPECT_FALSE(frames.ours(flux::gpu_fingerprint(gpu)));
+  EXPECT_FALSE(frames.ours(flux::gpu::fingerprint(gpu)));
   // A channel made without a node has its key read back from the signpost name.
   std::string listed;
   for (const flux::Topic & t : flux::enumerate_topics()) {

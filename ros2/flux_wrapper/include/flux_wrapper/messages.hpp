@@ -309,7 +309,8 @@ struct Gpu
 {
   // Tools read the channel as the type (flux::Schemas) only for such a type.
   static_assert(AdapterT<MsgT>::kGpuData);
-  static constexpr std::uint64_t kFingerprint = flux::gpu_fingerprint(AdapterT<MsgT>::kFingerprint);
+  static constexpr std::uint64_t kFingerprint =
+    flux::gpu::fingerprint(AdapterT<MsgT>::kFingerprint);
   // Room for every field but data: the header, encoding or the point fields and their names.
   static constexpr std::uint32_t kAuxBytes = 4096;
   static constexpr const char * kOverCap = "a field other than data is over the aux's 4096 bytes";

@@ -14,7 +14,6 @@
 이 문서의 예제가 사용하는 import다.
 
 ```python
-from datetime import timedelta
 import threading
 
 import numpy as np
@@ -40,18 +39,19 @@ if flux.faulted(p):
 ```python
 flux.create_publisher(node, topic, *, fingerprint=flux.NO_SCHEMA, slot_size=0, slot_count=0,
                       memory="default", max_subscribers=16, device="cpu", fence_timeout=None,
-                      aux_size=0, alloc="arena", max_slot_size=0, max_slot_count=0,
+                      mirror_to_ros=False, mirror_qos=None, aux_size=0, alloc="arena",
+                      max_slot_size=0, max_slot_count=0,
                       alloc_on_subscriber=False, image_slots="auto", image_encoding="",
                       image_width=0, image_height=0, growth="power_of_two",
                       commit_after_callback=False)
 ```
 
-- `node`와 `topic`은 C++ `flux::create_publisher`의 앞 두 인자와 같다. 그 뒤의 인자는 이름으로만 받는다. `fingerprint` 말고는 C++ `PublisherOptions`의 필드와 이름이 같다. C++가 enum으로 받는 값(`alloc`, `growth`, `device`, `memory`, `image_slots`, `image_encoding`)은 문자열로 받는다. `flux.Publisher(node, topic, ...)` 생성자도 같은 인자를 받는다.
+- `node`와 `topic`은 C++ `flux::create_publisher`의 앞 두 인자와 같다. 그 뒤의 인자는 이름으로만 받는다. `fence_timeout`, `mirror_to_ros`, `mirror_qos`는 C++에서 생성한 뒤 호출하는 `set_fence_timeout()`, `mirror_to_ros(qos)`에 해당하고, `fingerprint`와 이 셋 말고는 C++ `PublisherOptions`의 필드와 이름이 같다. C++가 enum으로 받는 값(`alloc`, `growth`, `device`, `memory`, `image_slots`, `image_encoding`)은 문자열로 받는다. `flux.Publisher(node, topic, ...)` 생성자도 같은 인자를 받는다.
 - 기본값은 C++와 같고, 모듈 상수 `flux.DEFAULT_SLOT_SIZE`, `flux.DEFAULT_SLOT_COUNT`, `flux.DEFAULT_MAX_SUBSCRIBERS`, `flux.UNTYPED_SLOT_SIZE`, `flux.SLOT_STRING_BYTES`로도 읽기 가능하다.
 - `publish(array)`는 numpy 배열이나 `bytes`를 dtype, shape와 함께 슬롯에 한 번 복사한다.
 - 같은 채널에 실행 중인 발행자가 있으면 생성자가 `flux.Error`(`status`는 `Status.PUBLISHER_EXISTS`)를 던진다.
-- `pub.mirror_to_ros(qos=None)`은 C++ `Publisher::mirror_to_ros(qos)`와 같다. 발행한 프레임을 같은 이름의 ROS 2 토픽에도 발행한다. `qos`는 rclpy `QoSProfile`이나 depth를 받고, `None`이면 depth 1, best effort, volatile이다. 두 번째 호출은 아무것도 하지 않는다([ros2_tools.md](ros2_tools.md#발행자의-ros-2-mirror)).
-- `fence_timeout`은 `datetime.timedelta`이고 `pub.set_fence_timeout(timeout)`도 같다. `None`과 0은 상한 없음이다. 뜻은 [gpu.md](gpu.md#대기-상한과-해제-방식)에 있다.
+- `mirror_qos`는 `mirror_to_ros=True`일 때 ROS 2 토픽의 QoS다. rclpy `QoSProfile`이나 depth를 받고, `None`이면 depth 1, best effort, volatile이다([ros2_tools.md](ros2_tools.md#발행자의-ros-2-mirror)).
+- `fence_timeout`은 초 단위 `float`이고 `None`이면 상한이 없다. 0 이하는 `flux.InvalidArgument`다. 뜻은 [gpu.md](gpu.md#대기-상한과-해제-방식)에 있다.
 - `growth`는 `"power_of_two"`, `"best_fit"`, `"static"` 중 하나이고 뜻은 C++ `flux::Growth`와 같다([concepts.md](concepts.md#발행자와-슬롯)).
 - `commit_after_callback=True`이면 flux 구독과 `Join`의 콜백 안에서 한 발행을 그 콜백이 반환할 때 발행한다. 뜻은 C++와 같다([cpp.md](cpp.md#콜백이-끝난-뒤-발행)). rclpy가 실행하는 콜백(타이머, ROS 구독)은 flux가 범위를 열지 않으므로, `flux.callback_scope`로 연다.
 
@@ -121,9 +121,10 @@ flux.create_subscription(node, topic, qos, callback, *, fingerprint=flux.NO_SCHE
                          device="cpu", fence_timeout=None, release="wait")
 ```
 
-- 앞의 네 인자는 C++ `flux::create_subscription`과 같은 순서다. `qos`가 `None`이면 `flux.QoS()`이고, 정수면 그 depth의 QoS다(C++ `QoS(depth)`와 같다). `callback`이 `None`이면 `take()`로 받는다. `callback` 뒤의 인자는 이름으로만 받는다. `flux.Subscription(node, topic, qos=None, callback=None, *, ...)` 생성자도 같은 순서로 받는다.
-- `fence_timeout`은 `datetime.timedelta`이고 `sub.set_fence_timeout(timeout)`도 같다([gpu.md](gpu.md#대기-상한과-해제-방식)).
-- 콜백과 `take()`는 `flux.Frame`을 준다. `frame.array`는 슬롯을 가리키는 읽기 전용 numpy 배열이다. `np.asarray(frame)`도 같은 배열이고, `bytes(frame)`은 복사본이다. `shape`, `dtype`, `nbytes`, `aux`(aux 바이트)도 읽는다. `frame.stamp_ns()`는 header의 stamp(ns)이고, C++ `Frame::stamp_ns()`가 없음을 주는 프레임과 해제한 Frame에서는 `None`이다. `frame.ticket()`과 `frame.publish_ns()`는 C++ `Frame::ticket()`, `Frame::publish_ns()`와 같은 프레임 번호와 commit 시각(`CLOCK_MONOTONIC`)이고, 해제한 Frame에서는 0이다. `bfloat16` 프레임은 bit가 같은 `uint16` 배열로 읽힌다.
+- 앞의 네 인자는 C++ `flux::create_subscription`과 같은 순서다. `qos`가 `None`이면 `flux.QoS()`이고, 정수면 그 depth의 QoS다(C++ `QoS(depth)`와 같다). `callback`이 `None`이면 `take()`로 받는다. `callback` 뒤의 인자는 이름으로만 받는다.
+- `flux.Subscription(node, topic, callback=None, *, qos=None, ...)` 생성자는 rclpy처럼 `callback`이 `qos` 앞이고, `qos`는 이름으로만 받는다. 나머지 인자는 `create_subscription`과 같다.
+- `fence_timeout`은 C++ `set_fence_timeout()`에 해당하고 발행자의 것과 같다([gpu.md](gpu.md#대기-상한과-해제-방식)).
+- 콜백과 `take()`는 `flux.Frame`을 준다. `frame.array`는 슬롯을 가리키는 읽기 전용 numpy 배열이다. `np.asarray(frame)`도 같은 배열이고, `bytes(frame)`은 복사본이다. `shape`, `dtype`, `nbytes`, `aux`(aux 바이트)도 읽는다. `frame.stamp_ns`는 header의 stamp(ns)이고, C++ `Frame::stamp_ns()`가 없음을 주는 프레임과 해제한 Frame에서는 `None`이다. `frame.ticket`과 `frame.publish_ns`는 C++ `Frame::ticket()`, `Frame::publish_ns()`와 같은 프레임 번호와 commit 시각(`CLOCK_MONOTONIC`)이고, 해제한 Frame에서는 0이다. `bfloat16` 프레임은 bit가 같은 `uint16` 배열로 읽힌다.
 - Frame이나 그 배열(과 slice, view)이 남아 있는 동안 구독은 그 슬롯을 점유한다. `frame.release()`나 `with frame:` 블록의 끝에서 Frame은 슬롯을 놓지만, 이미 내준 배열은 자기가 사라질 때까지 슬롯을 점유한다. 콜백 밖에서 쓸 값은 `frame.array.copy()`처럼 복사한다. 동시에 보유 가능한 프레임 수는 QoS `max_borrow`(기본 4)다. 장치 메모리 프레임의 `__cuda_array_interface__`를 한 번이라도 읽으면(`hasattr`로 확인만 해도) `release()`와 `with` 블록의 끝은 슬롯을 놓지 않고, Frame 객체가 사라질 때 놓는다. 받는 쪽이 그 메모리를 언제까지 읽을지 알 수 없기 때문이다([gpu.md](gpu.md)). torch는 `torch.from_dlpack()`으로 받는다.
 - CPU 구독의 Frame은 `np.array(frame, copy=..., dtype=...)`의 `copy`와 `dtype`을 numpy의 규칙대로 따른다. `__dlpack__`은 `frame.array`의 것과 같다. 읽기 전용 배열이라서 numpy 2는 DLPack 1.0을 요청한 소비자(`max_version`)에게만 읽기 전용 표시와 함께 내주고, numpy 1.x는 항상 거절한다. GPU 구독의 Frame은 [gpu.md](gpu.md)에 있다.
 - QoS에 거절되는 값이 있으면 생성자가 `flux.Error`를 던진다.
@@ -158,14 +159,14 @@ sub = flux.create_subscription(node, "image", flux.QoS(), None)
 while (frame := sub.take()) is not None:
     print("frame of", frame.nbytes, "bytes")
     del frame
-frame = sub.take_blocking(timedelta(milliseconds=100))
+frame = sub.take_blocking(0.1)
 ```
 
 - `take()`는 아직 받지 않은 가장 오래된 프레임을 반환하고, 없으면 `None`이다.
 - 루프의 `del frame`(또는 `frame.release()`)은 필수다. 변수가 앞 프레임을 점유한 채로 `take()`를 계속 호출하면 점유한 프레임이 쌓이고, `max_borrow`(기본 4)개가 되면 `None`이 나온다.
 - executor가 처리하는 구독의 `take()`와 `take_blocking()`은 `flux.UsageError`를 던진다. executor가 그 구독을 처음 처리한 뒤부터다.
 
-`take_blocking(timeout=None)`은 프레임이 도착할 때까지 GIL을 해제하고 기다린다. `timeout`은 `datetime.timedelta`이고, `None`이나 음수이면 무한히 기다린다(C++ `take_blocking`의 음수와 같다). 발행자가 아직 없으면 발행자도 기다린다.
+`take_blocking(timeout_sec=None)`은 프레임이 도착할 때까지 GIL을 해제하고 기다린다. 초 단위이고 `None`이나 음수이면 무한히 기다린다(rclpy의 `timeout_sec`과 같다). 발행자가 아직 없으면 발행자도 기다린다.
 
 | 경우 | 결과 |
 | --- | --- |
@@ -257,7 +258,7 @@ if flux.faulted(b.commit__()):
 copy = frame_to_msg(Image.View(frame))
 ```
 
-ROS 2 노드도 같은 토픽을 구독해야 하면 발행자의 `mirror_to_ros()`를 호출해 같은 이름의 ROS 2 토픽에도 발행한다([ros2_tools.md](ros2_tools.md#발행자의-ros-2-mirror)).
+ROS 2 노드도 같은 토픽을 구독해야 하면 발행자를 `mirror_to_ros=True`로 생성해 같은 이름의 ROS 2 토픽에도 발행한다([ros2_tools.md](ros2_tools.md#발행자의-ros-2-mirror)).
 
 ### 콜백 감싸기
 
@@ -266,7 +267,7 @@ ROS 2 노드도 같은 토픽을 구독해야 하면 발행자의 `mirror_to_ros
 ```python doc:py_on_callback
 def hook(frames, latest, run):
     consumed = frames[: len(frames) - latest]  # a Join's latest inputs left out
-    stamps = [s for f in consumed if f is not None and (s := f.stamp_ns()) is not None]
+    stamps = [s for f in consumed if f is not None and (s := f.stamp_ns) is not None]
     print("oldest stamp", min(stamps, default=0), "ns")
     run()  # the callback, once
 
@@ -353,20 +354,17 @@ ex.spin()
 ## Join
 
 ```python
-from datetime import timedelta
-
-flux.Join(each, callback, options=None)
-flux.JoinOptions(latest=[], key=None, tolerance=timedelta(0), timeout=None)
+flux.Join(each, callback, *, latest=(), key=None, tolerance_sec=0.0, timeout_sec=None)
 flux.stamp_of(adapter)
 
 # 영상마다 한 번, 그때의 가장 새 자세와 함께
-flux.Join([image], on_image_and_pose, flux.JoinOptions(latest=[pose]))
+flux.Join([image], on_image_and_pose, latest=[pose])
 ```
 
-`flux.Join`은 콜백 없이 만든 구독 여러 개에 콜백 하나를 붙인다. `each`의 프레임이 언제 실행할지를 정하고, `JoinOptions`의 `latest`는 그때의 최신 값을 더한다. 둘 다 구독의 목록을 받는다. 콜백은 프레임의 목록 하나를 받는다. 목록에는 `each`의 순서로, 이어서 `latest`의 순서로 프레임이 들어 있다. 인자와 필드의 이름, 순서, 기본값은 C++의 `flux::Join`, `flux::JoinOptions`와 같다.
+`flux.Join`은 콜백 없이 만든 구독 여러 개에 콜백 하나를 붙인다. `each`의 프레임이 언제 실행할지를 정하고, `latest`는 그때의 최신 값을 더한다. 둘 다 구독의 목록을 받는다. 콜백은 프레임의 목록 하나를 받는다. 목록에는 `each`의 순서로, 이어서 `latest`의 순서로 프레임이 들어 있다. `callback` 뒤의 인자는 이름으로만 받고, C++ `flux::JoinOptions`의 필드와 순서와 기본값의 뜻이 같다. 시간은 초 단위 `float`이고 이름이 `_sec`로 끝난다. `timeout_sec`의 `None`은 C++ `timeout`의 기본값인 음수와 같이 제한이 없다는 뜻이다.
 
 - 실행 조건, `key`가 없으면 stamp를 비교하지 않는 것, 슬롯 점유, 빠른 `each` 입력의 프레임이 `lost`에 쌓이는 것, 콜백이 예외를 내면 그 프레임들을 사용한 것으로 보는 것은 C++와 같다([cpp.md](cpp.md#join)).
-- `tolerance`가 음수이거나, `key` 없이 `tolerance`나 `timeout`을 넘기거나, `key`를 `latest`와 함께 넘기면 `flux.InvalidArgument`다. `key`가 반환한 값이 범위 밖이거나 `stamp_of`의 어댑터에 header가 없으면 `TypeError`다.
+- `tolerance_sec`이 음수이거나, `key` 없이 `tolerance_sec`이나 0 이상의 `timeout_sec`을 넘기거나, `key`를 `latest`와 함께 넘기면 `flux.InvalidArgument`다. `key`가 반환한 값이 범위 밖이거나 `stamp_of`의 어댑터에 header가 없으면 `TypeError`다.
 - `latest` 입력에는 새 프레임이 올 때까지 같은 `Frame` 객체를 넘긴다.
 - 입력은 `each`와 `latest`를 합쳐 2개부터 16개까지다. 입력 수가 이 범위를 벗어나거나, `each`가 비어 있거나, 같은 구독이 두 번 있거나(`each`와 `latest`에 하나씩 있는 경우 포함), 콜백이 있는 구독이면 `flux.InvalidArgument`, `flux.Subscription`이 아닌 입력이나 호출할 수 없는 `callback`은 `TypeError`다.
 - `Executor.add(join, priority=0)`나 `PartitionedExecutor.add(join, group, priority=0)`로 넣고, 입력 구독을 따로 넣지 않는다.
@@ -375,7 +373,7 @@ flux.Join([image], on_image_and_pose, flux.JoinOptions(latest=[pose]))
 
 ### 번호로 짝짓기
 
-`JoinOptions`의 `key`를 지정해 두 영상을 stamp로 묶고, 한쪽이 오지 않으면 50 ms 뒤에 온 것만으로 실행하는 예다. 콜백이 받는 목록에는 빠진 입력의 자리에 `None`이 들어 있다.
+`key`를 지정해 두 영상을 stamp로 묶고, 한쪽이 오지 않으면 50 ms 뒤에 온 것만으로 실행하는 예다. 콜백이 받는 목록에는 빠진 입력의 자리에 `None`이 들어 있다.
 
 ```python doc:py_join_by_key
 def on_images(frames):
@@ -384,25 +382,22 @@ def on_images(frames):
 
 left = flux.Subscription(node, "left/image", fingerprint=Image.FINGERPRINT__)
 right = flux.Subscription(node, "right/image", fingerprint=Image.FINGERPRINT__)
-options = flux.JoinOptions(
-    key=flux.stamp_of(Image),
-    tolerance=timedelta(milliseconds=10),
-    timeout=timedelta(milliseconds=50),
+join = flux.Join(
+    [left, right], on_images, key=flux.stamp_of(Image), tolerance_sec=0.01, timeout_sec=0.05
 )
-join = flux.Join([left, right], on_images, options)
 
 ex = flux.Executor()
 ex.add(join)
 ex.spin()
 ```
 
-| 필드 | 기본값 | 뜻 |
+| 인자 | 기본값 | 뜻 |
 | --- | --- | --- |
 | `key` | `None` | 프레임의 번호를 0 이상의 `int`로 반환하는 함수. `None`을 반환하면 그 프레임을 버린다 |
-| `tolerance` | `timedelta(0)` | 한 세트로 묶는 번호의 차이. 나노초로 바꾼 값을 번호와 비교한다. 0이면 번호가 같은 프레임끼리만 묶는다 |
-| `timeout` | `None` | 한 세트를 기다리는 시간. `None`이거나 음수이면 제한이 없다 |
+| `tolerance_sec` | `0.0` | 한 세트로 묶는 번호의 차이(초). 나노초로 반올림한 값을 번호와 비교한다. 0이면 번호가 같은 프레임끼리만 묶는다 |
+| `timeout_sec` | `None` | 한 세트를 기다리는 시간(초). `None`이거나 음수이면 제한이 없다 |
 
-`timedelta`의 단위는 마이크로초이므로 `tolerance`는 1000 ns의 배수다. `flux.stamp_of(adapter)`는 header의 stamp를 나노초로 반환하는 `key`다. `tolerance`는 입력 사이의 stamp 차이보다 크고 발행 주기의 절반보다 작게 둔다. 기다리지 않는 경우, 늦은 프레임, 발행자가 재시작했을 때의 동작은 C++와 같다([cpp.md](cpp.md#번호로-짝짓기)).
+`flux.stamp_of(adapter)`는 header의 stamp를 나노초로 반환하는 `key`다. `tolerance`는 입력 사이의 stamp 차이보다 크고 발행 주기의 절반보다 작게 둔다. 기다리지 않는 경우, 늦은 프레임, 발행자가 재시작했을 때의 동작은 C++와 같다([cpp.md](cpp.md#번호로-짝짓기)).
 
 순번으로 묶으려면 순번을 반환하는 함수를 `key`에 지정한다. 발행자가 aux에 8 bytes 순번을 쓴 경우의 예다.
 
@@ -412,8 +407,7 @@ def count_of(frame):
         return None
     return int(frame.aux.view(np.uint64)[0])
 
-options = flux.JoinOptions(key=count_of, timeout=timedelta(milliseconds=50))
-join = flux.Join([left, right], on_frames, options)
+join = flux.Join([left, right], on_frames, key=count_of, timeout_sec=0.05)
 ```
 
 입력을 받았지만 결과를 만들지 못한 노드는 입력의 stamp만 채운 메시지를 발행한다. 그러면 `Join`이 `timeout`까지 기다리지 않는다. 주의할 점은 C++와 같다([cpp.md](cpp.md#결과가-없는-프레임-알리기)).
@@ -434,10 +428,10 @@ def state(frame):
 
 ### 실행 기록
 
-`join.stats()`는 센 값을 `flux.JoinStats`로 반환한다. 필드의 이름과 순서는 C++의 `flux::JoinStats`와 같다. executor가 그 `Join`을 실행하는 중에도 어느 스레드에서든 부를 수 있다.
+속성 `join.stats`는 센 값을 `flux.JoinStats`로 준다. C++ `Join::stats()`에 해당하고, 필드의 이름과 순서는 C++의 `flux::JoinStats`와 같다. executor가 그 `Join`을 실행하는 중에도 어느 스레드에서든 읽을 수 있다.
 
 ```python
-stats = join.stats()
+stats = join.stats
 print(stats.sets, stats.timed_out, stats.late)
 ```
 
@@ -460,10 +454,10 @@ flux가 던지는 예외는 모두 `flux.Error`의 하위 클래스이고 `statu
 | 예외 | 발생 경우 |
 | --- | --- |
 | `flux.Error`(`Exception`) | 채널이 거절했다. `status` 값의 뜻은 C++와 같다([cpp.md](cpp.md#오류)) |
-| `flux.InvalidArgument`(`flux.Error`, `ValueError`) | 잘못된 인자(슬롯보다 큰 loan, `device`, `memory`, `release` 값 등). `status`는 `INVALID_ARGUMENT` |
+| `flux.InvalidArgument`(`flux.Error`, `ValueError`) | 잘못된 인자(슬롯보다 큰 loan, `device`, `memory`, `fence_timeout`, `release` 값 등). `status`는 `INVALID_ARGUMENT` |
 | `flux.UsageError`(`flux.Error`, `RuntimeError`) | 상태가 허락하지 않는 호출. 두 스레드가 한 구독을 동시에 사용, executor가 처리하는 구독의 take, fork한 자식에서 부모의 구독 사용, 해제한 frame이나 끝난 loan의 사용, spin 중의 `add()` |
 | `flux.WireError`(`flux.Error`, `ValueError`) | 어댑터의 `View`가 스키마와 맞지 않는 프레임을 읽었거나 `Builder`의 쓰기가 슬롯을 넘었다 |
-| `TypeError` | 받지 않는 dtype, 콜백이 아닌 값, `datetime.timedelta`가 아닌 시간 |
+| `TypeError` | 받지 않는 dtype, 콜백이 아닌 값 |
 | `OverflowError` | `Builder`의 정수 필드에 범위를 넘는 값을 넣었다 |
 
 ## 채널 목록
