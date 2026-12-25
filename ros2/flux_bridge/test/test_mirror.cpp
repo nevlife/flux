@@ -9,6 +9,7 @@
 
 #include <dirent.h>
 #include <gtest/gtest.h>
+#include <rmw/rmw.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -217,6 +218,13 @@ void send(flux::Publisher & pub, double z)
   ASSERT_FALSE(flux::faulted(b.commit__()));
 }
 
+// The DDS rmws do not connect a reliable subscriber to a best-effort publisher; rmw_zenoh does,
+// whatever the reliability of either.
+auto matches_reliability() -> bool
+{
+  return std::string(rmw_get_implementation_identifier()) != "rmw_zenoh_cpp";
+}
+
 auto reliable_qos() -> rclcpp::QoS
 {
   return rclcpp::QoS(10);
@@ -263,6 +271,16 @@ protected:
     return done();
   }
 
+  // The reliability of each publisher of `topic`: two for a moment while one is made again.
+  auto offers(const std::string & topic) -> std::vector<rclcpp::ReliabilityPolicy>
+  {
+    std::vector<rclcpp::ReliabilityPolicy> r;
+    for (const auto & info : node_->get_publishers_info_by_topic(topic)) {
+      r.push_back(info.qos_profile().reliability());
+    }
+    return r;
+  }
+
   auto offered(const std::string & topic) -> rclcpp::QoS
   {
     const auto infos = node_->get_publishers_info_by_topic(topic);
@@ -285,7 +303,8 @@ TEST_F(MirrorQos, ByDefaultAReliableAndABestEffortSubscriberBothReceive)
 }
 
 // A mirror made while only a best-effort subscriber exists is made again as reliable once a
-// reliable one appears, and stays reliable when that one leaves.
+// reliable one appears, and stays reliable when that one leaves. It waits for the offer: rmw_zenoh
+// hands the reliable subscriber the best-effort mirror's messages before the next look remakes it.
 TEST_F(MirrorQos, AReliableSubscriberMakesTheMirrorReliable)
 {
   flux::Publisher pub(*node_, topic("upgrade"), slots(), Imu::kFingerprint);
@@ -295,8 +314,9 @@ TEST_F(MirrorQos, AReliableSubscriberMakesTheMirrorReliable)
   EXPECT_EQ(offered(pub.topic_name()).reliability(), rclcpp::ReliabilityPolicy::BestEffort);
   {
     Received reliable(*node_, pub.topic_name(), reliable_qos());
-    EXPECT_TRUE(sending(pub, 2.0, [&] { return reliable.has(2.0); }));
-    EXPECT_EQ(offered(pub.topic_name()).reliability(), rclcpp::ReliabilityPolicy::Reliable);
+    const std::vector<rclcpp::ReliabilityPolicy> reliable_only{rclcpp::ReliabilityPolicy::Reliable};
+    EXPECT_TRUE(sending(pub, 2.0, [&] { return offers(pub.topic_name()) == reliable_only; }));
+    EXPECT_TRUE(sending(pub, 2.5, [&] { return reliable.has(2.5); }));
   }
   EXPECT_TRUE(sending(pub, 3.0, [&] { return best_effort.has(3.0); }));
   std::this_thread::sleep_for(300ms);
@@ -320,7 +340,8 @@ TEST_F(MirrorQos, AFramePublishedBeforeAnySubscriberReachesLaterTransientLocalOn
   EXPECT_EQ(second.zs(), std::vector<double>{42.0});
 }
 
-// A QoS given to mirror_to_ros is the one offered, whatever the subscribers ask.
+// A QoS given to mirror_to_ros is the one offered, whatever the subscribers ask. A reliable
+// subscriber then gets nothing on the DDS rmws and the messages on rmw_zenoh.
 TEST_F(MirrorQos, AnExplicitQosStillWins)
 {
   flux::Publisher pub(*node_, topic("explicit"), slots(), Imu::kFingerprint);
@@ -330,7 +351,11 @@ TEST_F(MirrorQos, AnExplicitQosStillWins)
   EXPECT_TRUE(sending(pub, 1.0, [&] { return best_effort.has(1.0); }));
   spinning([] { return false; }, 300ms);
   EXPECT_EQ(offered(pub.topic_name()).reliability(), rclcpp::ReliabilityPolicy::BestEffort);
-  EXPECT_TRUE(reliable.zs().empty());
+  if (matches_reliability()) {
+    EXPECT_TRUE(reliable.zs().empty());
+  } else {
+    EXPECT_TRUE(sending(pub, 1.0, [&] { return reliable.has(1.0); }));
+  }
 }
 
 }  // namespace

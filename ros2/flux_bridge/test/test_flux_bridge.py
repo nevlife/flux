@@ -30,6 +30,9 @@ BRIDGE = os.path.join(get_package_prefix("flux_bridge"), "lib", "flux_bridge", "
 BEST_EFFORT = QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT)
 # rclpy's default for a subscription: reliable, volatile.
 RELIABLE = QoSProfile(depth=10)
+# The DDS rmws do not connect a reliable subscriber to a best-effort publisher; rmw_zenoh does,
+# whatever the reliability of either.
+MATCHES_RELIABILITY = rclpy.get_rmw_implementation_identifier() != "rmw_zenoh_cpp"
 
 
 def device_fill(span, value, nbytes, stream):
@@ -529,9 +532,9 @@ def spin_for(node, seconds):
         rclpy.spin_once(node, timeout_sec=0.01)
 
 
-# DDS does not match a subscriber that asks for reliable with a best-effort publisher, so a relay
-# told to be best-effort reaches only the best-effort one of two subscribers.
-def test_a_best_effort_relay_reaches_only_a_best_effort_subscriber(node, start_bridge):
+# A relay told to be best-effort reaches a reliable subscriber only on an rmw that does not match
+# reliability: DDS does not connect the two, rmw_zenoh does.
+def test_a_best_effort_relay_reaches_a_reliable_subscriber_only_on_rmw_zenoh(node, start_bridge):
     _, log = start_bridge(extra=("--qos-reliability", "best_effort"))
     pub = flux.Publisher(node, topic("qos_default"), fingerprint=imu.FINGERPRINT__, **SMALL)
     reliable, best_effort = [], []
@@ -545,7 +548,10 @@ def test_a_best_effort_relay_reaches_only_a_best_effort_subscriber(node, start_b
         send_imu(node, pub, float(z))
     spin_for(node, 0.5)
     assert len(best_effort) >= 3
-    assert reliable == []
+    if MATCHES_RELIABILITY:
+        assert reliable == []
+    else:
+        assert mirrored(node, pub, reliable, 13.0)
     for s in subs:
         node.destroy_subscription(s)
 
@@ -701,6 +707,11 @@ def test_a_frame_published_before_any_subscriber_reaches_a_later_transient_local
     node.destroy_subscription(sub)
 
 
+def offers(node, name):
+    """The reliability of each publisher of `name`: two for a moment while one is made again."""
+    return [i.qos_profile.reliability for i in node.get_publishers_info_by_topic(name)]
+
+
 def offered(node, name):
     infos = node.get_publishers_info_by_topic(name)
     assert len(infos) == 1, infos
@@ -722,7 +733,8 @@ def test_by_default_a_mirror_reaches_a_reliable_and_a_best_effort_subscriber(nod
 
 
 # A mirror made while only a best-effort subscriber exists is made again as reliable once a
-# reliable one appears, and stays reliable when that one leaves.
+# reliable one appears, and stays reliable when that one leaves. It waits for the offer: rmw_zenoh
+# hands the reliable subscriber the best-effort mirror's messages before the next look remakes it.
 def test_a_reliable_subscriber_makes_the_mirror_reliable(node):
     name = topic("mirror_upgrade")
     best_effort = []
@@ -732,8 +744,11 @@ def test_a_reliable_subscriber_makes_the_mirror_reliable(node):
     assert offered(node, name).reliability == ReliabilityPolicy.BEST_EFFORT
     reliable = []
     rel_sub = node.create_subscription(Imu, name, reliable.append, RELIABLE)
-    assert mirrored(node, pub, reliable, 2.0)
-    assert offered(node, name).reliability == ReliabilityPolicy.RELIABLE
+    assert eventually(
+        lambda: offers(node, name) == [ReliabilityPolicy.RELIABLE],
+        each=lambda: send_imu(node, pub, 2.0),
+    )
+    assert mirrored(node, pub, reliable, 2.5)
     node.destroy_subscription(rel_sub)
     assert mirrored(node, pub, best_effort, 3.0)
     spin_for(node, 0.3)
@@ -769,7 +784,8 @@ def test_a_frame_published_before_any_subscriber_reaches_later_transient_local_o
     node.destroy_subscription(sub)
 
 
-# A mirror_qos is the QoS offered, whatever the subscribers ask.
+# A mirror_qos is the QoS offered, whatever the subscribers ask. A reliable subscriber then gets
+# nothing on the DDS rmws and the messages on rmw_zenoh.
 def test_an_explicit_mirror_qos_still_wins(node):
     name = topic("mirror_explicit")
     reliable, best_effort = [], []
@@ -789,6 +805,9 @@ def test_an_explicit_mirror_qos_still_wins(node):
     assert mirrored(node, pub, best_effort, 1.0)
     spin_for(node, 0.3)
     assert offered(node, name).reliability == ReliabilityPolicy.BEST_EFFORT
-    assert reliable == []
+    if MATCHES_RELIABILITY:
+        assert reliable == []
+    else:
+        assert mirrored(node, pub, reliable, 1.0)
     for s in subs:
         node.destroy_subscription(s)
