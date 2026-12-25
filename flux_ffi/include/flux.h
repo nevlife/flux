@@ -4,8 +4,8 @@
  * its loan. timeout_ns < 0 waits forever. flux_last_error() is per thread. Callbacks must not
  * unwind. One call at a time per channel: others get *_IN_USE; getters are unchecked, must not
  * overlap; commits may. A struct with a `size` first is read up to that size. flux_watch_*,
- * _open_watched, _stamp_offset*, _layout_register, _arena_scope_*, flux_callback_*, flux_join_* and
- * _frame_trace_channel serve flux's own bindings, not a stable API. */
+ * _open_watched, _stamp_offset*, _layout_register, _arena_scope_*, flux_callback_*, flux_join_*,
+ * _frame_trace_channel and _refused_epoch serve flux's own bindings, not a stable API. */
 
 #ifndef FLUX_H
 #define FLUX_H
@@ -611,6 +611,8 @@ uint64_t flux_channel_resizes(const struct flux_channel *ch);
 
 // Why takes find nothing until the publisher restarts: it refused us, or a slot missed our policy.
 flux_status flux_channel_attach_status(struct flux_channel *ch);
+
+uint32_t flux_channel_refused_epoch(const struct flux_channel *ch);
 
 bool flux_channel_orphaned(const struct flux_channel *ch);
 

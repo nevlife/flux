@@ -947,6 +947,11 @@ public:
       detail::check(flux_channel_attach_status(ch_));
     }
   }
+  // The epoch check_attach() speaks of, read before that attach; 0 for none.
+  [[nodiscard]] auto refused_epoch() const noexcept -> std::uint32_t
+  {
+    return ch_ ? flux_channel_refused_epoch(ch_) : 0;
+  }
   [[nodiscard]] auto inherited() const noexcept -> bool
   {
     return ch_ && flux_channel_inherited(ch_);

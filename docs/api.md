@@ -54,7 +54,7 @@ PYTHON=~/venvs/flux-docs/bin/python src/flux/scripts/build_docs.sh
 - `size`가 첫 필드인 구조체(`flux_publisher_config`, `flux_source`)는 그 크기까지만 읽는다. `flux_publisher_config_default()`가 채운 값을 고쳐 쓰거나 `size = sizeof(...)`로 둔다. 나중 버전이 필드를 더해도 예전 호출자의 구조체를 읽고, 라이브러리가 모르는 필드가 0이 아니면 `FLUX_UNSUPPORTED`다.
 - loan은 `flux_published`로 이유를 돌려준다(빈 슬롯 없음 `BACKPRESSURE`, 구독자 채널 `NOT_PUBLISHER`, 사용 중 `IN_USE`, GPU 고장 `GPU_WEDGED`). take는 `flux_status`로 `FLUX_OK`, `FLUX_NO_FRAME`, `FLUX_IN_USE`를 돌려준다. 두 enum에서 같은 뜻의 값은 같은 번호다.
 - 값이 없을 수 있는 접근자는 `bool`을 반환하고 값을 `out`에 쓴다(`flux_frame_image_layout`, `flux_frame_stamp_ns`). `flux_frame_stamp_ns`는 header의 stamp(ns)를 쓰고, 최상위 `std_msgs/Header`가 없는 타입, 짧거나 GPU 메모리에 있는 프레임, 음수 stamp, 빈 frame에서는 `false`를 반환하고 `out`을 건드리지 않는다.
-- `flux_watch_*`, `flux_channel_open_watched`, `flux_stamp_offset*`, `flux_layout_register`, `flux_arena_scope_*`, `flux_frame_trace_channel`, `flux_callback_*`, `flux_join_*`은 flux의 바인딩과 생성 코드가 쓰는 함수다. 안정된 API로 약속하지 않는다.
+- `flux_watch_*`, `flux_channel_open_watched`, `flux_stamp_offset*`, `flux_layout_register`, `flux_arena_scope_*`, `flux_frame_trace_channel`, `flux_channel_refused_epoch`, `flux_callback_*`, `flux_join_*`은 flux의 바인딩과 생성 코드가 쓰는 함수다. 안정된 API로 약속하지 않는다.
 - `flux_executor_new`는 `futex_waitv`가 없는 Linux 5.16 미만 커널과, seccomp가 그 호출을 막은 곳에서 `FLUX_UNSUPPORTED`를 반환한다([concepts.md](concepts.md#메모리와-컨테이너)).
 - 오류는 `flux_status` 반환값과 스레드별 `flux_last_error()`로 알린다. 예외와 panic은 C ABI 경계를 넘지 않는다.
 - 채널 하나에서 발행, loan, take, QoS 설정은 한 번에 한 호출만 실행된다. 겹친 호출은 `*_IN_USE`를 받는다. commit은 겹쳐도 된다.

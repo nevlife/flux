@@ -285,17 +285,18 @@ private:
     }
   }
 
-  // An attach refused at the epoch its open armed: a publisher that restarts after the attempt is
-  // tried, not taken for the refused one. A refusal a take found (re-attached inside the take)
-  // reads the epoch now.
+  // The refused epoch is the one read before the refused attempt, the open's or the take's
+  // re-attach's: a publisher that restarts after the attempt is tried, not taken for the refused
+  // one. Without a watch, opening the signpost itself failed, which no restart changes.
   void refuse(const Error & e)
   {
     refusal_ = e.what();
     refusal_reported_ = false;
     if (!watch_) {
       refused_epoch_ = publisher_epoch();
-    } else if (std::exchange(refused_by_take_, false)) {
-      refused_epoch_ = watch_->arm();
+    } else if (const auto by_take = std::exchange(take_refused_epoch_, std::nullopt)) {
+      refused_epoch_ = *by_take;
+      (void)watch_->arm();
     } else {
       refused_epoch_ = watch_->armed();
     }
@@ -457,8 +458,8 @@ private:
     try {
       ch_->check_attach();
     } catch (const Error &) {
+      take_refused_epoch_ = ch_->refused_epoch();
       drop_channel();
-      refused_by_take_ = true;
       throw;
     }
   }
@@ -469,7 +470,7 @@ private:
   MemoryPolicy mem_;
   gpu::Stream stream_;
   std::optional<Watch> watch_;
-  bool refused_by_take_ = false;
+  std::optional<std::uint32_t> take_refused_epoch_;
   std::optional<Channel> ch_;
   std::uint32_t min_slots_ = 0;
   std::uint64_t lost_before_ = 0;

@@ -1420,6 +1420,227 @@ mod channel {
         );
     }
 
+    const FLOOD_AT: &str = "FLUX_TEST_FLOOD_AT";
+    const FLOOD_NAME: &str = "FLUX_TEST_FLOOD_NAME";
+    const FLOOD_EXECUTOR: &str = "FLUX_TEST_FLOOD_EXECUTOR";
+
+    fn env_or<T: std::str::FromStr>(var: &str, default: T) -> T {
+        std::env::var(var)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    }
+
+    /// Sleeps to 2 ms before `at`, then spins: the attaches of a flood start within microseconds.
+    fn sleep_until(at: u64) {
+        let now = crate::sys::monotonic_ns();
+        if at > now + 2_000_000 {
+            std::thread::sleep(std::time::Duration::from_nanos(at - now - 2_000_000));
+        }
+        while crate::sys::monotonic_ns() < at {
+            std::hint::spin_loop();
+        }
+    }
+
+    fn outcome(r: &crate::Result<Channel>) -> String {
+        match r {
+            Ok(_) => "ok".into(),
+            // The endpoint's name differs per run; what follows it says why.
+            Err(Error::NotReady(m)) => format!("not ready:{}", m.rsplit('\'').next().unwrap_or(m)),
+            Err(e) => format!("error: {e}"),
+        }
+    }
+
+    /// An executor's only source: a device-payload subscription through a watch, first asked at
+    /// the flood's time.
+    struct FloodSource {
+        watch: crate::PublisherWatch,
+        ch: Option<Channel>,
+        stream: Stream,
+        at: u64,
+        first: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+        asked: std::sync::Arc<AtomicU32>,
+        delivered: std::sync::Arc<AtomicU32>,
+    }
+
+    impl crate::executor::Source for FloodSource {
+        fn attach(&mut self) -> crate::Result<bool> {
+            let _route = Forced::route(super::Route::DeviceHandle);
+            if self.asked.fetch_add(1, Ordering::Relaxed) == 0 {
+                sleep_until(self.at);
+            }
+            let r = Channel::open_watched_on(
+                &self.watch,
+                NO_SCHEMA,
+                QoS::new(4).unwrap(),
+                MemoryPolicy::default(),
+                self.stream.clone(),
+                crate::trace::NO_STAMP,
+            );
+            self.first
+                .lock()
+                .unwrap()
+                .get_or_insert_with(|| outcome(&r));
+            match r {
+                Ok(ch) => self.ch = Some(ch),
+                Err(Error::NotReady(_)) => return Ok(false),
+                Err(e) => return Err(e),
+            }
+            Ok(true)
+        }
+        fn deliver_one(&mut self) -> crate::Result<bool> {
+            let got = self.ch.as_mut().and_then(Channel::take).is_some();
+            self.delivered.fetch_add(u32::from(got), Ordering::Relaxed);
+            Ok(got)
+        }
+        fn channel(&self) -> Option<&Channel> {
+            self.ch.as_ref()
+        }
+        fn watch(&self) -> Option<&crate::PublisherWatch> {
+            Some(&self.watch)
+        }
+    }
+
+    /// A child of the flood: at the `CLOCK_MONOTONIC` time the parent names, opens a device-payload
+    /// subscriber, or with `FLOOD_EXECUTOR` spins an executor whose only source is one, and prints
+    /// how the attach went and, for the executor, when it first delivered.
+    #[test]
+    #[ignore = "a child of a_flood_of_attaches_can_find_a_live_publisher_not_ready"]
+    fn flood_child() {
+        let (Ok(at), Ok(name)) = (std::env::var(FLOOD_AT), std::env::var(FLOOD_NAME)) else {
+            return;
+        };
+        let at: u64 = at.parse().unwrap();
+        let _route = Forced::route(super::Route::DeviceHandle);
+        let stream = Stream::create().unwrap();
+        if std::env::var_os(FLOOD_EXECUTOR).is_none() {
+            sleep_until(at);
+            let r = subscriber(&name, stream);
+            println!("flood attach: {}", outcome(&r));
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            return;
+        }
+        let first = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let asked = std::sync::Arc::new(AtomicU32::new(0));
+        let delivered = std::sync::Arc::new(AtomicU32::new(0));
+        let mut ex = crate::executor::Executor::new().unwrap();
+        ex.add(
+            FloodSource {
+                watch: crate::PublisherWatch::open(&name).unwrap(),
+                ch: None,
+                stream,
+                at,
+                first: std::sync::Arc::clone(&first),
+                asked: std::sync::Arc::clone(&asked),
+                delivered: std::sync::Arc::clone(&delivered),
+            },
+            0,
+        )
+        .unwrap();
+        let handle = ex.handle();
+        let came = std::thread::scope(|sc| {
+            let spin = sc.spawn(|| ex.spin(-1));
+            let end = at + 2_500_000_000;
+            while delivered.load(Ordering::Relaxed) == 0 && crate::sys::monotonic_ns() < end {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let came = crate::sys::monotonic_ns();
+            handle.stop();
+            spin.join().unwrap().unwrap();
+            came
+        });
+        let delivered = if delivered.load(Ordering::Relaxed) == 0 {
+            "never".to_owned()
+        } else {
+            format!("{} ms", came.saturating_sub(at) / 1_000_000)
+        };
+        println!(
+            "flood executor: first {}, asked {}, delivered {delivered}",
+            first.lock().unwrap().clone().unwrap_or_default(),
+            asked.load(Ordering::Relaxed)
+        );
+    }
+
+    /// Dozens of processes attach to one device-payload publisher at once. Its endpoint accepts one
+    /// connection at a time behind a listen backlog of 16, so a connect can find the backlog full
+    /// (EAGAIN) while the publisher is up at an unchanged epoch. Some of the children run an
+    /// executor whose only source is such a subscription; each prints how its first attach went
+    /// and when it delivered. `FLUX_TEST_FLOOD_{TRIALS,CHILDREN,EXECUTORS,LEAD_S}`.
+    #[test]
+    #[ignore = "starts dozens of CUDA processes; run by hand"]
+    fn a_flood_of_attaches_can_find_a_live_publisher_not_ready() {
+        if gpu().is_none() || !(probe(0).vmm && probe(0).posix_fd_handle) {
+            return;
+        }
+        let _route = Forced::route(super::Route::DeviceHandle);
+        let trials: usize = env_or("FLUX_TEST_FLOOD_TRIALS", 1);
+        let plain: usize = env_or("FLUX_TEST_FLOOD_CHILDREN", 50);
+        let executors: usize = env_or("FLUX_TEST_FLOOD_EXECUTORS", 10);
+        let lead_s: u64 = env_or("FLUX_TEST_FLOOD_LEAD_S", 8);
+        let mut tally = std::collections::BTreeMap::<String, usize>::new();
+        for _ in 0..trials {
+            let name = topic("flood");
+            let mut p = Channel::create_on(
+                &name,
+                1 << 16,
+                4,
+                256,
+                0,
+                NO_SCHEMA,
+                MemoryPolicy::default(),
+                Stream::create().unwrap(),
+                crate::trace::NO_STAMP,
+                None,
+            )
+            .unwrap();
+            let at = crate::sys::monotonic_ns() + lead_s * 1_000_000_000;
+            let children: Vec<_> = (0..plain + executors)
+                .map(|i| {
+                    let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+                    c.args(["gpu::tests::channel::flood_child", "--exact", "--ignored"])
+                        .args(["--nocapture"])
+                        .env(FLOOD_AT, at.to_string())
+                        .env(FLOOD_NAME, &name)
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::null());
+                    // Spread among the plain children, so some connect inside the burst.
+                    if i % (plain / executors.max(1) + 1) == 0 {
+                        c.env(FLOOD_EXECUTOR, "1");
+                    }
+                    c.spawn().unwrap()
+                })
+                .collect();
+            sleep_until(at);
+            while crate::sys::monotonic_ns() < at + 3_000_000_000 {
+                let w = loan_soon(&mut p);
+                assert_eq!(w.commit_len(64), Published::Ok);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            for c in children {
+                let out = c.wait_with_output().unwrap();
+                for l in String::from_utf8_lossy(&out.stdout).lines() {
+                    if let Some(r) = l.strip_prefix("flood attach: ") {
+                        *tally.entry(format!("plain {r}")).or_default() += 1;
+                    } else if let Some(r) = l.strip_prefix("flood executor: ") {
+                        println!("{r}");
+                        let first = r.split(", asked").next().unwrap_or(r);
+                        let late = if r.ends_with("never") {
+                            "never"
+                        } else {
+                            "delivered"
+                        };
+                        *tally
+                            .entry(format!("executor {first}, {late}"))
+                            .or_default() += 1;
+                    }
+                }
+            }
+        }
+        for (what, n) in &tally {
+            println!("{n:4} {what}");
+        }
+    }
+
     #[test]
     fn a_bounded_wait_ends_soon_after_the_work_does() {
         if gpu().is_none() || !alone("a_bounded_wait_ends_soon_after_the_work_does") {

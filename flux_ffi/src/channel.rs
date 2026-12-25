@@ -1234,6 +1234,13 @@ pub unsafe extern "C" fn flux_channel_attach_status(ch: *mut flux_channel) -> fl
     ch.attach_error().map_or(flux_status::FLUX_OK, status_of)
 }
 
+// The epoch `flux_channel_attach_status` speaks of, read before that attach; 0 for none.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_channel_refused_epoch(ch: *const flux_channel) -> u32 {
+    // SAFETY: valid handle.
+    unsafe { chan_ref(ch) }.refused_epoch()
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_channel_orphaned(ch: *const flux_channel) -> bool {
     // SAFETY: valid handle.

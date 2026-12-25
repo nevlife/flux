@@ -7,6 +7,7 @@
 #include "flux/detail/manifest.hpp"
 #include "flux/topics.hpp"
 
+#include <dlfcn.h>
 #include <gtest/gtest.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -17,11 +18,34 @@
 #include <csignal>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <string>
 #include <thread>
 #include <utility>
+
+// Runs once, at the next refused flux_channel_attach_status call from libflux_cpp, which comes
+// here first: between the take whose re-attach was refused and the refusal.
+auto in_take_refusal_window() -> std::function<void()> &
+{
+  static std::function<void()> f;
+  return f;
+}
+
+extern "C" auto flux_channel_attach_status(flux_channel * ch) -> flux_status
+{
+  using Real = flux_status (*)(flux_channel *);
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): dlsym gives a function this way.
+  static const auto real = reinterpret_cast<Real>(dlsym(RTLD_NEXT, "flux_channel_attach_status"));
+  const flux_status st = real(ch);
+  if (st != FLUX_OK) {
+    if (const auto f = std::exchange(in_take_refusal_window(), nullptr)) {
+      f();
+    }
+  }
+  return st;
+}
 
 namespace
 {
@@ -337,6 +361,53 @@ TEST(Subscriber, ARefusedReAttachLeavesItOutUntilThePublisherRestarts)
   pub.emplace(flux::detail::Channel::create(name, 64, 2, flux::kNoSchema, {}, 2));
   std::this_thread::sleep_for(std::chrono::milliseconds(150));
   EXPECT_TRUE(sub.attach_for_executor()) << sub.refusal();
+  close(ready[0]);
+  close(ready[1]);
+}
+
+// The refusal keeps the epoch the take's re-attach was refused at, so a publisher that restarts
+// between that take and the refusal is tried, not left out until it restarts again.
+TEST(Subscriber, APublisherRestartingAsATakeFindsItsReAttachRefusedIsTried)
+{
+  const std::string name = unique_name("leftout_window");
+  flux::detail::Subscriber sub(name, flux::kNoSchema, flux::QoS{}, {});
+  std::optional<flux::detail::Channel> pub;
+  pub.emplace(flux::detail::Channel::create(name, 64, 2, flux::kNoSchema, {}, 1));
+  ASSERT_TRUE(sub.attach_for_executor());
+  pub.reset();
+  pub.emplace(flux::detail::Channel::create(name, 64, 2, flux::kNoSchema, {}, 1));
+  std::array<int, 2> ready{};
+  ASSERT_EQ(pipe(ready.data()), 0);
+  const pid_t child = fork();
+  if (child == 0) {
+    const auto held = flux::detail::Channel::open(name);
+    const char c = 1;
+    if (write(ready[1], &c, 1) != 1) {
+      _exit(1);
+    }
+    pause();
+    _exit(0);
+  }
+  char c = 0;
+  ASSERT_EQ(read(ready[0], &c, 1), 1);
+  // The take finds the refusal; before it is recorded the publisher restarts with room.
+  in_take_refusal_window() = [&] {
+    kill(child, SIGKILL);
+    waitpid(child, nullptr, 0);
+    pub.reset();
+    pub.emplace(flux::detail::Channel::create(name, 64, 2, flux::kNoSchema, {}, 2));
+  };
+  for (int i = 0; i < 3 && sub.refusal().empty(); ++i) {
+    EXPECT_FALSE(sub.take_for_executor());
+  }
+  EXPECT_FALSE(in_take_refusal_window()) << "no take reached the window";
+  EXPECT_NE(sub.refusal().find("no free subscriber number"), std::string::npos) << sub.refusal();
+  bool attached = false;
+  for (int i = 0; i < 20 && !attached; ++i) {
+    attached = sub.attach_for_executor();
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  EXPECT_TRUE(attached) << sub.refusal();
   close(ready[0]);
   close(ready[1]);
 }

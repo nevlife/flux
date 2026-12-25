@@ -1288,6 +1288,10 @@ impl Channel {
     pub fn attach_error(&self) -> Option<&Error> {
         self.attach_error.as_ref().map(|(_, e)| e)
     }
+    /// The epoch `attach_error` came from, read before the attempt; 0 for none.
+    pub fn refused_epoch(&self) -> u32 {
+        self.attach_error.as_ref().map_or(0, |(epoch, _)| *epoch)
+    }
     /// The publisher is dead and no rotation has come.
     pub fn orphaned(&self) -> bool {
         self.orphaned
