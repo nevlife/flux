@@ -14,6 +14,7 @@ from rclpy.executors import SingleThreadedExecutor
 from rclpy.experimental import EventsExecutor
 from rclpy.impl.implementation_singleton import rclpy_implementation as _rclpy
 from rclpy.node import Node
+from rclpy.task import Future
 from std_msgs.msg import String
 
 import flux
@@ -882,3 +883,105 @@ def test_a_join_by_key_refuses_what_it_cannot_pair_by(node):
     pa.publish(b"1")
     with pytest.raises(TypeError, match="key"):
         ex.spin()
+
+
+@pytest.mark.parametrize("with_node", [False, True])
+def test_spin_until_future_complete_ends_once_a_callback_completes_it(node, with_node):
+    """At once, not at the next tick, which is when the loop asks on its own."""
+    pub = flux.Publisher(node, topic(f"future{with_node:d}"), **SMALL)
+    future = Future()
+    done_at = []
+
+    def complete(frame):
+        done_at.append(time.monotonic())
+        future.set_result(bytes(frame))
+
+    ex = flux.Executor()
+    ex.add(flux.Subscription(node, pub.topic_name, callback=complete))
+    if with_node:
+        ex.add_node(node)
+    threading.Timer(0.13, pub.publish, args=(b"x",)).start()
+    ex.spin_until_future_complete(future, timeout_sec=5)
+    assert future.result() == b"x"
+    assert time.monotonic() - done_at[0] < 0.03
+
+
+def test_spin_until_future_complete_ends_once_a_ros_callback_completes_it(node):
+    other = Node("flux_exec_future")
+    future = Future()
+    other.create_timer(0.01, lambda: future.done() or future.set_result("tick"))
+    ex = flux.Executor()
+    ex.add_node(other)
+    ex.spin_until_future_complete(future, timeout_sec=5)
+    other.destroy_node()
+    assert future.result() == "tick"
+
+
+@pytest.mark.parametrize("with_node", [False, True])
+def test_spin_until_future_complete_ends_at_its_timeout_in_seconds(node, with_node):
+    ex = flux.Executor()
+    ex.add(flux.Subscription(node, topic(f"never{with_node:d}"), callback=print))
+    if with_node:
+        ex.add_node(node)
+    start = time.monotonic()
+    ex.spin_until_future_complete(Future(), timeout_sec=0.05)
+    assert 0.05 <= time.monotonic() - start < 0.09
+
+
+def test_spin_until_future_complete_returns_at_once_for_a_done_or_cancelled_future(node):
+    ex = flux.Executor()
+    ex.add(flux.Subscription(node, topic("donefuture"), callback=print))
+    done = Future()
+    done.set_result(1)
+    ex.spin_until_future_complete(done)
+    cancelled = Future()
+    cancelled.cancel()
+    ex.spin_until_future_complete(cancelled)
+    later = Future()
+    threading.Timer(0.05, later.cancel).start()
+    ex.spin_until_future_complete(later, timeout_sec=5)
+    assert later.cancelled()
+
+
+def test_a_future_done_after_its_spin_ended_does_not_end_the_next_spin(node):
+    ex = flux.Executor()
+    ex.add(flux.Subscription(node, topic("latefuture"), callback=print))
+    future = Future()
+    ex.spin_until_future_complete(future, timeout_sec=0.01)
+    future.set_result(1)
+    t = threading.Thread(target=ex.spin)
+    t.start()
+    time.sleep(0.3)
+    assert t.is_alive()
+    ex.cancel()
+    t.join()
+
+
+def test_remove_node_stops_its_ros_callbacks_while_spinning_and_keeps_the_flux_ones(node):
+    other = Node("flux_exec_removed")
+    ticks = []
+    other.create_timer(0.005, lambda: ticks.append(1))
+    pub = flux.Publisher(node, topic("removed"), **SMALL)
+    got = []
+    ex = flux.Executor()
+    ex.remove_node(other)  # never added: nothing, as rclpy
+    ex.add(flux.Subscription(node, pub.topic_name, callback=got.append))
+    ex.add_node(other)
+    never = Node("flux_exec_never_added")
+    ex.remove_node(never)
+    t = threading.Thread(target=ex.spin)
+    t.start()
+    end = time.monotonic() + 3
+    while not ticks and time.monotonic() < end:
+        time.sleep(0.005)
+    ex.remove_node(other)
+    time.sleep(0.05)
+    seen = len(ticks)
+    pub.publish(b"x")
+    time.sleep(0.1)
+    ex.cancel()
+    t.join()
+    other.destroy_node()
+    never.destroy_node()
+    assert seen > 0 and len(ticks) == seen
+    assert len(got) == 1

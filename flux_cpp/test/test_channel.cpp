@@ -211,7 +211,7 @@ TEST(Channel, ThePublisherSetsHowManyProcessesMaySubscribe)
 TEST(Channel, TheChannelChecksQoS)
 {
   flux::detail::Channel ch(8, 4);
-  ch.qos(flux::QoS(3).transient_local(2).max_borrow(1));
+  ch.qos(flux::QoS(3).replay(2).max_borrow(1));
   EXPECT_EQ(ch.qos().depth(), 3u);
   EXPECT_EQ(ch.qos().replay(), 2u);
   EXPECT_EQ(ch.qos().max_borrow(), 1u);
@@ -223,6 +223,8 @@ TEST(Channel, TheChannelChecksQoS)
     EXPECT_NE(std::string(e.what()), "");
   }
   EXPECT_EQ(ch.qos().depth(), 3u);
+  // rclcpp's name for the same setter.
+  EXPECT_EQ(flux::QoS(3).transient_local(2).replay(), 2u);
 }
 
 TEST(Channel, AMovedFromChannelIsEmpty)

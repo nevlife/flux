@@ -124,7 +124,7 @@ flux.create_subscription(node, topic, qos, callback, *, fingerprint=flux.NO_SCHE
 - 앞의 네 인자는 C++ `flux::create_subscription`과 같은 순서다. `qos`가 `None`이면 `flux.QoS()`이고, 정수면 그 depth의 QoS다(C++ `QoS(depth)`와 같다). `callback`이 `None`이면 `take()`로 받는다. `callback` 뒤의 인자는 이름으로만 받는다.
 - `flux.Subscription(node, topic, callback=None, *, qos=None, ...)` 생성자는 rclpy처럼 `callback`이 `qos` 앞이고, `qos`는 이름으로만 받는다. 나머지 인자는 `create_subscription`과 같다.
 - `fence_timeout`은 C++ `set_fence_timeout()`에 해당하고 발행자의 것과 같다([gpu.md](gpu.md#대기-상한과-해제-방식)).
-- 콜백과 `take()`는 `flux.Frame`을 준다. `frame.array`는 슬롯을 가리키는 읽기 전용 numpy 배열이다. `np.asarray(frame)`도 같은 배열이고, `bytes(frame)`은 복사본이다. `shape`, `dtype`, `nbytes`, `aux`(aux 바이트)도 읽는다. `frame.stamp_ns`는 header의 stamp(ns)이고, C++ `Frame::stamp_ns()`가 없음을 주는 프레임과 해제한 Frame에서는 `None`이다. `frame.ticket`과 `frame.publish_ns`는 C++ `Frame::ticket()`, `Frame::publish_ns()`와 같은 프레임 번호와 commit 시각(`CLOCK_MONOTONIC`)이고, 해제한 Frame에서는 0이다. `bfloat16` 프레임은 bit가 같은 `uint16` 배열로 읽힌다.
+- 콜백과 `take()`는 `flux.Frame`을 준다. `frame.array`는 슬롯을 가리키는 읽기 전용 numpy 배열이다. `np.asarray(frame)`도 같은 배열이고, `bytes(frame)`은 복사본이다. `shape`, `dtype`, `nbytes`, `aux`(aux 바이트)도 읽는다. `frame.stamp_ns`는 header의 stamp(ns)이고, C++ `Frame::stamp_ns()`가 없음을 주는 프레임과 해제한 Frame에서는 `None`이다. `frame.ticket`과 `frame.publish_ns`는 C++ `Frame::ticket()`, `Frame::publish_ns()`와 같은 프레임 번호와 commit 시각(`CLOCK_MONOTONIC`)이고, 해제한 Frame에서는 0이다. `frame.copy_to(dst, at=0)`은 프레임의 바이트 `at`부터 쓰기 가능한 호스트 버퍼 `dst`(numpy 배열, `bytearray` 등)의 크기만큼 복사하고, C++ `Frame::copy_to(at, dst, n)`처럼 범위가 프레임을 넘거나 복사가 실패하면 `False`다. 길이는 버퍼가 정하고, 기본값이 있는 `at`이 뒤에 온다. `bfloat16` 프레임은 bit가 같은 `uint16` 배열로 읽힌다.
 - Frame이나 그 배열(과 slice, view)이 남아 있는 동안 구독은 그 슬롯을 점유한다. `frame.release()`나 `with frame:` 블록의 끝에서 Frame은 슬롯을 놓지만, 이미 내준 배열은 자기가 사라질 때까지 슬롯을 점유한다. 콜백 밖에서 쓸 값은 `frame.array.copy()`처럼 복사한다. 동시에 보유 가능한 프레임 수는 QoS `max_borrow`(기본 4)다. 장치 메모리 프레임의 `__cuda_array_interface__`를 한 번이라도 읽으면(`hasattr`로 확인만 해도) `release()`와 `with` 블록의 끝은 슬롯을 놓지 않고, Frame 객체가 사라질 때 놓는다. 받는 쪽이 그 메모리를 언제까지 읽을지 알 수 없기 때문이다([gpu.md](gpu.md)). torch는 `torch.from_dlpack()`으로 받는다.
 - CPU 구독의 Frame은 `np.array(frame, copy=..., dtype=...)`의 `copy`와 `dtype`을 numpy의 규칙대로 따른다. `__dlpack__`은 `frame.array`의 것과 같다. 읽기 전용 배열이라서 numpy 2는 DLPack 1.0을 요청한 소비자(`max_version`)에게만 읽기 전용 표시와 함께 내주고, numpy 1.x는 항상 거절한다. GPU 구독의 Frame은 [gpu.md](gpu.md)에 있다.
 - QoS에 거절되는 값이 있으면 생성자가 `flux.Error`를 던진다.
@@ -138,7 +138,9 @@ flux.create_subscription(node, topic, qos, callback, *, fingerprint=flux.NO_SCHE
 | `Executor(rclpy_executor=None)` | 노드를 실행할 rclpy executor를 지정한다. 생략하면 첫 `add_node()`가 `SingleThreadedExecutor`를 생성한다 |
 | `add(source, priority=0)` | 콜백이 있는 `Subscription`, `flux.message_filters.Subscriber`, [`Join`](#join)을 추가한다. 콜백이 없는 구독이면 `flux.InvalidArgument` |
 | `add_node(node)` | rclpy 노드를 추가한다 |
+| `remove_node(node)` | rclpy의 `remove_node`와 같다. spin 중에도 호출 가능하고, 추가하지 않은 노드는 그대로 둔다. `add()`로 넣은 flux 구독은 C++처럼 계속 실행된다 |
 | `spin()` | `cancel()`, 콜백 예외, rclpy context 종료 중 하나가 일어날 때까지 실행한다 |
+| `spin_until_future_complete(future, timeout_sec=None)` | rclpy와 같은 이름과 인자다. `spin()`이 끝나는 경우와, rclpy `Future`가 완료되거나 취소된 때, `timeout_sec`초가 지난 때 끝난다. `None`이나 음수는 제한이 없다. 이미 완료된 `future`면 바로 반환한다 |
 | `cancel()` | 어느 스레드, 콜백, signal handler에서든 spin을 끝낸다. spin 전에 호출하면 다음 `spin()`이 바로 끝난다. C++와 rclcpp의 `cancel()`과 같은 이름이다 |
 | `on_callback(hook)` | flux 콜백마다 콜백 대신 `hook(frames, latest, run)`을 부른다([아래](#콜백-감싸기)) |
 
@@ -186,7 +188,7 @@ frame = sub.take_blocking(0.1)
 | `resizes` | 발행자가 슬롯을 키워 새 공유 메모리로 옮겨 간 횟수([concepts.md](concepts.md#발행자와-슬롯)) |
 | `slot_size`, `slot_count`, `aux_size` | 연결된 발행자의 슬롯 크기, 개수, aux 크기. 연결 전에는 0이다 |
 | `refusal` | 발행자가 연결을 거절한 이유. 거절되지 않았으면 빈 문자열이다 |
-| `qos`, `topic_name`, `signpost_name` | 생성 시 정한 값 |
+| `qos`, `topic_name`, `signpost_name`, `has_callback` | 생성 시 정한 값. `has_callback`은 콜백을 주고 생성했는지다(C++ `has_callback()`) |
 
 - `sub.require_publisher_slots(n)`은 슬롯이 `n`개보다 적은 발행자를 거절한다. executor에 넣기 전에 호출한다. C++와 같다.
 - 생성한 뒤에 연결되는 발행자가 구독을 거절하면 take는 `None`을 반환하고 `refusal`이 이유를 담는다. 발행자가 재시작할 때까지 다시 붙지 않는다. C++와 같다.
@@ -308,15 +310,20 @@ ex.spin()
 | 멤버 | 뜻 |
 | --- | --- |
 | `add(source, group, priority=0)` | 구독, `flux.message_filters.Subscriber`, [`Join`](#join)을 그룹에 추가한다. Reentrant 그룹은 `flux.InvalidArgument`다 |
-| `add_node(node)` | 노드의 ROS 엔티티를 그 노드의 스레드에서 실행한다 |
+| `add_node(node)` | 노드의 ROS 엔티티를 그 노드의 스레드에서 실행한다. spin 중에 호출하면 그 노드의 스레드가 시작된 뒤 반환한다. 노드의 ROS 엔티티가 flux 구독을 넣은 그룹에 있으면 스레드를 시작하지 않고 `flux.InvalidArgument`를 낸다 |
+| `remove_node(node)` | 노드의 스레드를 멈추고 join한 뒤 반환하고, 그 노드의 `on_thread_start(unit, init)` 등록을 지운다. 추가하지 않은 노드는 rclpy의 `remove_node`처럼 그대로 둔다. 그 노드의 스레드 안에서 호출하면 `flux.UsageError`다. 그룹 스레드는 계속 실행된다. rclpy 콜백 그룹은 노드에 속하지 않으므로 그룹 스레드가 어느 노드의 것인지 정해지지 않기 때문이다 |
 | `on_thread_start(unit, init)` | 그룹이나 노드의 스레드가 실행되기 전에 `init()`을 그 스레드에서 호출한다 |
-| `on_callback(group, hook)` | flux 구독을 넣은 rclpy 그룹 스레드의 [`on_callback`](#콜백-감싸기)이다. 그룹마다 하나이고, 그룹이 아니면 `TypeError`, flux 구독이 없는 그룹이면 `spin()`이 `flux.InvalidArgument`로 거절한다. 노드 스레드는 rclpy 콜백만 실행하므로 받지 않는다. C++의 `on_callback(make)`는 없다 |
+| `on_thread_start(init)` | 모든 스레드가 실행되기 전에 `init(node, group)`을 그 스레드에서 호출한다. 그룹 스레드는 `(None, group)`, 노드 스레드는 `(node, None)`을 받는다. `on_thread_start(unit, init)`의 훅보다 먼저 실행된다. 하나만 설정 가능하다 |
+| `on_callback(group, hook)` | flux 구독을 넣은 rclpy 그룹 스레드의 [`on_callback`](#콜백-감싸기)이다. 그룹마다 하나이고, 그룹이 아니면 `TypeError`, flux 구독이 없는 그룹이면 `spin()`이 `flux.InvalidArgument`로 거절한다. 노드 스레드는 rclpy 콜백만 실행하므로 받지 않는다 |
+| `on_callback(make)` | 자기 훅이 없는 그룹마다, 그 그룹의 스레드에서 thread-start 훅보다 먼저 `make(None, group)`을 호출한다. 반환한 훅이 그 그룹의 훅이고, `None`이면 훅이 없다. 노드 스레드에서는 호출하지 않는다. 하나만 설정 가능하다 |
 | `add_sync_group(*inputs)` | 한 synchronizer의 입력들을 알린다. 입력은 모두 flux 입력이고 한 그룹에 있어야 한다 |
 | `spin()` | 어느 스레드에서든 첫 오류가 발생하면 모든 스레드를 멈추고 그 오류를 여기서 낸다 |
 | `cancel()` | 어느 스레드에서든 spin을 끝낸다 |
 
 - flux 구독을 넣은 그룹에 ROS 엔티티(구독, 타이머, 서비스 등)가 있으면 `spin()`이 거절한다. rclpy executor에는 엔티티를 그룹 단위로 넣는 것이 불가능해서, 그 엔티티가 노드의 스레드에서 실행되어 그룹의 상호 배제가 깨지기 때문이다.
 - flux 입력과 ROS 입력이 섞인 synchronizer는 `flux.Executor`로 실행한다.
+- Python에는 overload가 없으므로 C++의 두 `on_thread_start`와 두 `on_callback`은 인자 수로 구별한다. 인자 하나는 모든 스레드나 모든 그룹의 훅이다. 그 훅이 호출 가능한 값이 아니면 `TypeError`, `None`이거나 두 번째이면 `flux.InvalidArgument`다. 네 형태 모두 spin 중에는 `flux.UsageError`다.
+- 훅의 예외는 콜백의 예외와 같이 모든 스레드를 멈추고 `spin()`에서 다시 낸다.
 - 모든 스레드가 GIL 하나를 나눠 쓰므로 Python 콜백은 동시에 실행되지 않는다. 노드 스레드는 rclpy 콜백을 하나 실행할 때마다, GIL을 기다리는 그룹 스레드가 있으면 그 스레드에 GIL을 넘긴다. 그래서 쉬지 않고 콜백을 실행하는 노드 옆에서도 그룹 스레드가 프레임을 받고 반납한다.
 
 ## 여러 토픽 묶기
@@ -455,7 +462,7 @@ flux가 던지는 예외는 모두 `flux.Error`의 하위 클래스이고 `statu
 | --- | --- |
 | `flux.Error`(`Exception`) | 채널이 거절했다. `status` 값의 뜻은 C++와 같다([cpp.md](cpp.md#오류)) |
 | `flux.InvalidArgument`(`flux.Error`, `ValueError`) | 잘못된 인자(슬롯보다 큰 loan, `device`, `memory`, `fence_timeout`, `release` 값 등). `status`는 `INVALID_ARGUMENT` |
-| `flux.UsageError`(`flux.Error`, `RuntimeError`) | 상태가 허락하지 않는 호출. 두 스레드가 한 구독을 동시에 사용, executor가 처리하는 구독의 take, fork한 자식에서 부모의 구독 사용, 해제한 frame이나 끝난 loan의 사용, spin 중의 `add()` |
+| `flux.UsageError`(`flux.Error`, `RuntimeError`) | 상태가 허락하지 않는 호출. 두 스레드가 한 구독을 동시에 사용, executor가 처리하는 구독의 take, fork한 자식에서 부모의 구독 사용, 해제한 frame이나 끝난 loan의 사용, spin 중의 `add()`, 노드 자신의 스레드에서 부른 `PartitionedExecutor.remove_node()` |
 | `flux.WireError`(`flux.Error`, `ValueError`) | 어댑터의 `View`가 스키마와 맞지 않는 프레임을 읽었거나 `Builder`의 쓰기가 슬롯을 넘었다 |
 | `TypeError` | 받지 않는 dtype, 콜백이 아닌 값 |
 | `OverflowError` | `Builder`의 정수 필드에 범위를 넘는 값을 넣었다 |
@@ -468,4 +475,6 @@ for t in flux.enumerate_topics():
     print(t.key, "up" if s.live else "down", len(t.endpoints), "endpoints")
 ```
 
-`flux.ros_type_of(fingerprint)`는 그 fingerprint에 해당하는 설치된 ROS 메시지 타입의 이름(예: `sensor_msgs/msg/Image`)을 반환하고, 없으면 `None`이다.
+`flux.read_channel_stats()`가 반환하는 `flux.ChannelStats`의 필드는 C++ `flux::ChannelStats`와 같다. `storage_kind`는 슬롯 데이터의 위치이고, 0은 공유 메모리, 1은 GPU 메모리(`DeviceHandle`, [gpu.md](gpu.md)), 2는 이미지 슬롯이다. `flux` 명령의 `storage`와 같은 값이다([cli.md](cli.md)).
+
+`flux.ros_type_of(fingerprint)`는 그 fingerprint에 해당하는 설치된 ROS 메시지 타입의 이름(예: `sensor_msgs/msg/Image`)을 반환하고, 없으면 `None`이다. GPU 메모리 채널의 fingerprint(`flux.gpu_fingerprint`)도 그 타입의 이름을 반환한다. C++ `flux::ros_type_of`와 같다.

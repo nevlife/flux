@@ -15,6 +15,7 @@
 * 컴포넌트 컨테이너 `flux_components`(`component_container`). 로드한 노드의 콜백 그룹마다 스레드 하나를 생성하고, 컴포넌트의 flux 구독도 처리한다
 * C++ flux 구독을 콜백 그룹에 넣으면, 그 그룹을 실행하는 flux executor가 구독도 처리한다. 노드 코드에서 executor를 알 필요가 없다
 * C++ `PartitionedExecutor`에 spin 중에도 노드를 추가, 제거 가능하고, 모든 그룹 스레드에서 실행되는 훅을 지정 가능하다. 다른 executor가 이미 실행하는 그룹은 건드리지 않는다
+* Python `PartitionedExecutor`도 spin 중에 노드를 추가, 제거 가능하다. 전에는 spin 중의 `add_node()`가 `flux.UsageError`였다. `remove_node()`는 노드의 스레드만 멈추고 그룹 스레드는 그대로 둔다. rclpy 콜백 그룹은 노드에 속하지 않기 때문이다
 * `flux` 명령의 bash Tab 자동완성. 하위 명령과 이 호스트에 보이는 채널 이름을 채운다
 * 외장 GPU에서 CPU와 GPU의 네 조합을 모두 받는다. GPU 메모리 채널의 CPU 구독과 호스트 메모리 채널의 GPU 구독은 구독자가 take마다 한 번 복사한다. GPU 메모리 채널의 `publish(호스트 배열)`은 슬롯으로 복사해 발행한다. 전에는 각각 `MISMATCH`, `INVALID_ARGUMENT`, `WrongDevice`였다
 * C ABI가 기본값 상수 `FLUX_DEFAULT_SLOT_SIZE`, `FLUX_DEFAULT_SLOT_COUNT`, `FLUX_DEFAULT_TURN_NS`를 내보낸다
@@ -136,6 +137,7 @@
 * `flux_wrapper`: `Device`, `PublisherOptions::device`, `SubscriptionOptions::device`, `Buffer`, `Loan<Image>`와 `Loan<PointCloud2>`의 `alloc_buffer`, `View<Image>`와 `View<PointCloud2>`의 `on_device`·`device_ptr`·`size`·`stream`, `Publisher::uses_device`, `Subscription::uses_device`, `Subscription::rejected`. Python `Publisher(device=...)`, `Publisher.uses_device`, `Subscription(device=...)`, `Subscription.uses_device`, `Subscription.rejected`, `Loan.alloc_buffer`, `View.on_device`, `View.device_data`, `View.stream`
 * `flux::Subscription::require_publisher_slots`
 * C++와 같은 Python API: 속성 `Frame.ticket`, `Frame.publish_ns`, `Subscription`의 `slot_size`, `slot_count`, `aux_size`, `refusal`, 함수 `require_publisher_slots()`. `qos` 자리에 depth 정수를 받는다(C++ `QoS(depth)`와 같다). `flux.message_filters.Subscriber`는 `qos`를 순서로도 받는다
+* C++와 같은 Python API: 속성 `ChannelStats.storage_kind`, `Subscription.has_callback`, 함수 `Frame.copy_to(dst, at=0)`, `Executor.remove_node()`, `Executor.spin_until_future_complete(future, timeout_sec=None)`, `PartitionedExecutor.remove_node()`, `PartitionedExecutor.on_thread_start(init)`, `PartitionedExecutor.on_callback(make)`. Python과 같은 C++ API: `flux::ros_type_of`, `QoS::replay(n)`
 * 기본 슬롯 크기: C `FLUX_UNTYPED_SLOT_SIZE`, `FLUX_SLOT_STRING_BYTES`. Python `flux.UNTYPED_SLOT_SIZE`, `flux.SLOT_STRING_BYTES`. `flux_wrapper`: `PublisherOptions`의 `slot_size`, `max_slot_size`, `max_slot_count`, Python `Publisher(slot_size=...)`
 * GPU 메모리 채널: C++ `flux::gpu::fingerprint`, `Schemas::contains_gpu`, `Schemas::at_gpu`, `Schemas::Type::with_data`. Python `flux.gpu_fingerprint`. C `flux_gpu_fingerprint`, `flux_schemas_find_gpu`, `flux_schema_with_data`
 * `flux_wrapper`: `SubscriptionOptions::max_borrow`, `Subscription::HeldCallback`, `View::after`

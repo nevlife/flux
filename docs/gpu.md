@@ -94,7 +94,7 @@ if frame is not None:
 - 받은 frame에서는 반대 순서도 건다. 소비자 스트림의 다음 작업은 take가 frame의 스트림에 올린 복사 뒤에 돈다.
 - 이 대기가 실패하면 view나 loan은 `fence_failed`에 세지 않고 점유를 유지하며, 그 뒤의 take는 `refused.max_borrow`로 거절된다.
 - GPU 배열을 `publish()`에 넘기면 `TypeError`다. GPU 데이터는 loan에 쓴다.
-- 호스트 배열은 `loan.copy_from(array, at=0)`으로 loan의 바이트 `at`부터 복사한다. 길이는 배열이 정하고, 기본값이 있는 `at`이 C++ `Loan::copy_from(at, src, n)`과 달리 뒤에 온다. bytes처럼 buffer protocol을 가진 객체도 받는다. 반환값은 C++와 같다. `frame.copy_to_host()`는 프레임의 dtype과 shape를 가진 새 numpy 배열을 반환하고, `with` 블록 밖에서도 호출 가능하다.
+- 호스트 배열은 `loan.copy_from(array, at=0)`으로 loan의 바이트 `at`부터 복사한다. 길이는 배열이 정하고, 기본값이 있는 `at`이 C++ `Loan::copy_from(at, src, n)`과 달리 뒤에 온다. bytes처럼 buffer protocol을 가진 객체도 받는다. 반환값은 C++와 같다. `frame.copy_to(dst, at=0)`은 프레임의 바이트 `at`부터 쓰기 가능한 호스트 버퍼 `dst`의 크기만큼 복사한다. 인자 순서는 `loan.copy_from`과 같은 규칙이고, 반환값은 C++ `Frame::copy_to(at, dst, n)`과 같다. `frame.copy_to_host()`는 프레임의 dtype과 shape를 가진 새 numpy 배열을 반환한다. 둘 다 `with` 블록 밖에서도 호출 가능하다.
 
 `Frame`의 메모리는 범위가 끝나는 시점에 반납하고, 제공한 메모리가 아직 사용 중이면 늦춘다.
 

@@ -1,6 +1,7 @@
 #include "flux/executor.hpp"
 #include "flux/join.hpp"
 #include "flux/publisher.hpp"
+#include "flux/schemas.hpp"
 #include "flux/subscription.hpp"
 #include "flux/topics.hpp"
 #include "flux/trace.h"
@@ -154,6 +155,15 @@ protected:
   std::shared_ptr<rclcpp::Node> node_;
   std::optional<flux::Executor> ex_;
 };
+
+TEST(RosTypeOf, NamesTheInstalledTypeOfAChannelsFingerprint)
+{
+  using Image = sensor_msgs::flux_msg::Image;
+  EXPECT_EQ(flux::ros_type_of(Image::kFingerprint), "sensor_msgs/msg/Image");
+  EXPECT_EQ(
+    flux::ros_type_of(flux::gpu::fingerprint(Image::kFingerprint)), "sensor_msgs/msg/Image");
+  EXPECT_EQ(flux::ros_type_of(0xB21D6E), std::nullopt);
+}
 
 TEST_F(Ros, AFrameReachesTheCallback)
 {

@@ -269,3 +269,100 @@ def test_frames_reach_a_group_beside_a_busy_node_thread(node):
     time.sleep(0.1)
     assert s.stop() is None
     assert len(got) >= 95
+
+
+def test_a_thread_start_hook_for_every_thread_runs_ahead_of_the_units_own(node):
+    """rclpy groups belong to no node: a group's thread gets (None, group), a node's (node, None)."""
+    pa = flux.Publisher(node, topic("every"), **SMALL)
+    group = MutuallyExclusiveCallbackGroup()
+    got = []
+    ex = flux.PartitionedExecutor()
+    ex.add(flux.Subscription(node, pa.topic_name, callback=got.append), group)
+    ex.add_node(node)
+    ran = []
+    ex.on_thread_start(lambda n, g: ran.append(("every", n, g, threading.get_ident())))
+    ex.on_thread_start(group, lambda: ran.append(("group", None, group, threading.get_ident())))
+    ex.on_thread_start(node, lambda: ran.append(("node", node, None, threading.get_ident())))
+    with pytest.raises(flux.InvalidArgument):
+        ex.on_thread_start(lambda n, g: None)
+    with pytest.raises(flux.InvalidArgument):
+        ex.on_thread_start(None)
+    with pytest.raises(TypeError):
+        ex.on_thread_start(group)
+    with pytest.raises(TypeError):
+        ex.on_thread_start(group, print, print)
+    s = Spinning(ex)
+    assert eventually(lambda: len(ran) == 4)
+    assert s.stop() is None
+    for unit, n, g in (("group", None, group), ("node", node, None)):
+        (own,) = [r for r in ran if r[0] == unit]
+        (every,) = [r for r in ran if r[0] == "every" and r[3] == own[3]]
+        assert (every[1], every[2]) == (n, g)
+        assert ran.index(every) < ran.index(own)
+
+
+def test_a_node_added_while_spinning_has_its_thread_or_is_refused_with_none(node):
+    pa = flux.Publisher(node, topic("late_node"), **SMALL)
+    group = MutuallyExclusiveCallbackGroup()
+    started = []
+    ex = flux.PartitionedExecutor()
+    ex.add(flux.Subscription(node, pa.topic_name, callback=print), group)
+    ex.on_thread_start(lambda n, g: started.append(n))
+    s = Spinning(ex)
+    assert eventually(lambda: started == [None])
+    refused = Node("flux_part_refused")
+    refused.create_subscription(String, topic("ros_in_flux_group"), print, 10, callback_group=group)
+    with pytest.raises(flux.InvalidArgument):
+        ex.add_node(refused)
+    late = Node("flux_part_late")
+    ticks = []
+    late.create_timer(0.005, lambda: ticks.append(threading.current_thread().name))
+    ex.add_node(late)
+    assert eventually(lambda: ticks)
+    assert s.stop() is None
+    assert started == [None, late]
+    assert ticks[0].startswith("flux-n")
+    refused.destroy_node()
+    late.destroy_node()
+
+
+def test_remove_node_joins_the_nodes_thread_and_leaves_the_groups(node):
+    pa = flux.Publisher(node, topic("remove"), **SMALL)
+    got = []
+    ex = flux.PartitionedExecutor()
+    ex.add(
+        flux.Subscription(node, pa.topic_name, callback=got.append),
+        MutuallyExclusiveCallbackGroup(),
+    )
+    other = Node("flux_part_removed")
+    threads, refused = [], []
+
+    def tick():
+        threads.append(threading.current_thread())
+        if len(threads) == 1:
+            try:
+                ex.remove_node(other)
+            except flux.UsageError as e:
+                refused.append(e)
+
+    other.create_timer(0.005, tick)
+    ex.add_node(other)
+    ex.on_thread_start(other, lambda: None)
+    never = Node("flux_part_never_added")
+    ex.remove_node(never)
+    s = Spinning(ex)
+    assert eventually(lambda: len(threads) > 1)
+    assert len(refused) == 1
+    ex.remove_node(other)
+    assert not threads[0].is_alive()
+    seen = len(threads)
+    pa.publish(b"x")
+    assert eventually(lambda: got)
+    assert len(threads) == seen
+    assert s.stop() is None
+    # Its thread-start hook went with it, so no spin refuses a hook for a node no thread serves.
+    s = Spinning(ex)
+    time.sleep(0.05)
+    assert s.stop() is None
+    other.destroy_node()
+    never.destroy_node()

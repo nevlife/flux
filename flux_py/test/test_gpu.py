@@ -111,7 +111,7 @@ def test_a_frame_written_on_the_device_reaches_host_and_device_subscribers(node)
 
 def test_host_bytes_copied_into_a_loan_are_copied_back_to_the_host(node):
     """Into a slot of device or host memory alike; the frame's copy keeps its dtype and shape and
-    needs no `with` block."""
+    needs no `with` block, as does its copy into a host buffer from a byte offset."""
     pub = flux.Publisher(node, topic("copy"), device="cuda", **SMALL)
     dev = flux.Subscription(node, topic("copy"), qos=flux.QoS(depth=4), device="cuda")
     want = np.arange(256, dtype=np.float32).reshape(16, 16)
@@ -127,6 +127,10 @@ def test_host_bytes_copied_into_a_loan_are_copied_back_to_the_host(node):
     got = frame.copy_to_host()
     assert got.dtype == np.float32 and got.shape == (16, 16)
     np.testing.assert_array_equal(got, want)
+    rows = np.empty((8, 16), np.float32)
+    assert frame.copy_to(rows, at=want[:8].nbytes)
+    np.testing.assert_array_equal(rows, want[8:])
+    assert not frame.copy_to(rows, at=want[:9].nbytes)
 
 
 def test_a_callback_is_a_frames_scope(node):

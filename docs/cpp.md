@@ -275,7 +275,7 @@ const flux::QoS qos = flux::QoS(4).transient_local(2).max_borrow(2);
 auto sub = flux::create_subscription(*node, "cmd", qos, {});
 ```
 
-값의 뜻은 [qos.md](qos.md)에 있다.
+`replay(n)`과 `transient_local(n)`은 같은 값을 정한다. 앞의 것은 Python `QoS(replay=n)`과 같은 이름이고, 뒤의 것은 rclcpp의 이름이다. 값의 뜻은 [qos.md](qos.md)에 있다.
 
 ## 생성 메시지 사용
 
@@ -712,4 +712,6 @@ for (const flux::Topic & t : flux::enumerate_topics()) {
 }
 ```
 
-목록에는 현재 사용자가 접근 가능한 채널만 나온다. 읽기만 하므로 대상 프로세스에 영향이 없다. 같은 정보를 `flux` 명령이 보여 준다([cli.md](cli.md)).
+목록에는 현재 사용자가 접근 가능한 채널만 나온다. 읽기만 하므로 대상 프로세스에 영향이 없다. 같은 정보를 `flux` 명령이 보여 준다([cli.md](cli.md)). `ChannelStats::storage_kind`는 슬롯 데이터의 위치이고, 0은 공유 메모리, 1은 GPU 메모리(`DeviceHandle`, [gpu.md](gpu.md)), 2는 이미지 슬롯이다.
+
+`flux::ros_type_of(fingerprint)`(`flux/schemas.hpp`)는 그 fingerprint에 해당하는 설치된 ROS 메시지 타입의 이름(예: `sensor_msgs/msg/Image`)을 `std::optional<std::string>`으로 반환하고, 없으면 `std::nullopt`다. GPU 메모리 채널의 fingerprint(`flux::gpu::fingerprint`)도 그 타입의 이름을 반환한다. 부를 때마다 설치된 타입을 읽으므로, 여러 번 찾을 때는 `flux::Schemas`를 한 번 만들어 쓴다. Python `flux.ros_type_of`와 같다.

@@ -45,11 +45,13 @@ def test_executor_on_callback_takes_the_cpp_parameters():
     assert python_params(flux.Executor.on_callback) == ["hook"]
 
 
-# The C++ overload for every group (`make`) has no Python twin, as on_thread_start(ThreadStart).
-def test_partitioned_on_callback_takes_the_cpp_parameters_of_the_group_overload():
+# Python has no overloads: one function takes either form by its count of arguments, and its
+# docstring names both.
+def test_partitioned_on_callback_takes_the_cpp_parameters_of_each_overload():
     cpp = overloads(class_body("partitioned_executor.hpp", "PartitionedExecutor"), "on_callback")
     assert sorted(cpp) == [["group", "hook"], ["make"]]
-    assert python_params(flux.PartitionedExecutor.on_callback) == ["group", "hook"]
+    for params in cpp:
+        assert f"on_callback({', '.join(params)})" in flux.PartitionedExecutor.on_callback.__doc__
 
 
 def test_frame_stamp_ns_is_a_cpp_accessor_and_a_python_property():

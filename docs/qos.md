@@ -39,7 +39,7 @@ sub = flux.create_subscription(node, "cmd", qos, None)
 
 ## replay
 
-volatile(`replay = 0`) 구독은 연결 후 발행된 프레임부터 받는다. `replay = n`이면 연결 시점에 링에 남아 있는 최신 n개를 먼저 받고, 이어서 새 프레임을 받는다.
+volatile(`replay = 0`) 구독은 연결 후 발행된 프레임부터 받는다. `replay = n`이면 연결 시점에 링에 남아 있는 최신 n개를 먼저 받고, 이어서 새 프레임을 받는다. C++는 `QoS::replay(n)`이나 rclcpp의 이름인 `transient_local(n)`으로 정하고, Python은 `QoS(replay=n)`으로 정한다.
 
 - 발행자가 이미 있으면 구독은 생성자에서 연결된다. 발행자가 없으면 발행자가 시작된 뒤, executor가 깨어나는 시점이나 다음 `take()` 호출 시 연결된다([concepts.md](concepts.md#시작-순서와-재시작)).
 - 발행자가 재시작하면 연결된 구독은 새 발행자의 첫 프레임부터 읽는다. 그 프레임은 모두 구독의 합류 후 발행된 것이기 때문이다. `depth`보다 오래된 프레임은 `lost`로 센다.

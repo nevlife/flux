@@ -553,3 +553,33 @@ def test_an_int_where_a_qos_goes_is_its_depth(node):
     assert flux.Subscription(node, topic("depth"), qos=6).qos.depth == 6
     with pytest.raises(TypeError):
         flux.Subscription(node, topic("depth"), qos="3")
+
+
+def test_a_frame_copies_its_bytes_from_at_into_a_buffer_as_cpp_does(node):
+    """Frame::copy_to(at, dst, n), with the buffer giving n."""
+    pub = flux.Publisher(node, topic("copy_to"), **SMALL)
+    sub = flux.Subscription(node, topic("copy_to"))
+    assert pub.publish(b"abcdef")
+    frame = sub.take()
+    whole = np.zeros(6, np.uint8)
+    assert frame.copy_to(whole) is True
+    assert bytes(whole) == b"abcdef"
+    tail = bytearray(2)
+    assert frame.copy_to(tail, at=4)
+    assert tail == b"ef"
+    assert not frame.copy_to(bytearray(3), at=4)
+    with pytest.raises(TypeError):
+        frame.copy_to(b"xx")  # read-only
+    frame.release()
+    with pytest.raises(flux.UsageError, match="already released"):
+        frame.copy_to(whole)
+
+
+def test_a_subscription_says_whether_it_has_a_callback(node):
+    assert flux.Subscription(node, topic("has_cb"), callback=print).has_callback is True
+    assert flux.Subscription(node, topic("has_cb")).has_callback is False
+
+
+def test_channel_stats_give_the_storage_kind(node):
+    pub = flux.Publisher(node, topic("storage"), **SMALL)
+    assert flux.read_channel_stats(pub.signpost_name).storage_kind == 0  # host memory

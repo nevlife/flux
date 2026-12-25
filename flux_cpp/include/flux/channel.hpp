@@ -419,11 +419,13 @@ public:
   QoS() : q_(flux_qos_default()) {}
   QoS(std::uint32_t depth) : QoS() { q_.depth = depth; }  // NOLINT(runtime/explicit): QoS q = 4;
 
-  auto transient_local(std::uint32_t replay) -> QoS &
+  auto replay(std::uint32_t n) -> QoS &
   {
-    q_.replay = replay;
+    q_.replay = n;
     return *this;
   }
+  // rclcpp's name for replay(n).
+  auto transient_local(std::uint32_t n) -> QoS & { return replay(n); }
   auto max_borrow(std::uint32_t n) -> QoS &
   {
     q_.max_borrow = n;

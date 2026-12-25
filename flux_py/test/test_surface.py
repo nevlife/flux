@@ -51,6 +51,7 @@ COMPARED = (
     "message_filters/subscriber.hpp",
     "partitioned_executor.hpp",
     "publisher.hpp",
+    "schemas.hpp",
     "subscription.hpp",
     "topics.hpp",
 )
@@ -58,7 +59,6 @@ NOT_COMPARED = {
     "node_ref.hpp": "how C++ takes any rclcpp node type; Python takes the rclpy node",
     "nvbufsurface.hpp": "NvBufSurface for Jetson engines, a C++ API",
     "ros_adapter.hpp": "finds a generated C++ adapter by its ROS type at compile time",
-    "schemas.hpp": "the schema registry of the ROS tools; Python has ros_type_of (pending 16)",
     "wire.hpp": "the frame layout generated C++ code reads; generated Python has its own",
 }
 
@@ -90,9 +90,11 @@ CONSTRUCTED = ("JoinStats", *OPTIONS)
 INHERITED = {"Executor": ("add_node", "remove_node", "spin_once", "spin_until_future_complete")}
 
 # Differences no rule of the docstring explains, each with its reason, which starts with its kind:
-# "language", forced by the language; "idiom", judged the language's way.
+# "language", forced by the language; "idiom", judged the language's way; "scope", a C++ feature
+# Python is not given.
 FORCED = "language"
 IDIOM = "idiom"
+SCOPE = "scope"
 ALLOWED = {
     ("spelling", "ArenaScope"): f"{FORCED}: no destructor; a context manager yields open()",
     ("name", "CallbackHook"): f"{FORCED}: any Python callable",
@@ -104,20 +106,34 @@ ALLOWED = {
     ("member", "Executor.spin_some"): f"{FORCED}: inherited from rclcpp::Executor, refused",
     ("overloads", "Executor.add"): f"{FORCED}: no overloads in Python",
     ("overloads", "Executor.add_node"): f"{FORCED}: rclcpp::Executor's, for each node type",
+    ("overloads", "Executor.remove_node"): f"{FORCED}: rclcpp::Executor's, for each node type",
+    ("overloads", "Executor.spin_until_future_complete"): (
+        f"{FORCED}: rclcpp::Executor's template, for any future and duration"
+    ),
     ("member", "Frame.after"): f"{FORCED}: __dlpack__(stream=) orders the streams",
     ("member", "Frame.array"): f"{FORCED}: numpy",
     ("member", "Frame.before"): f"{FORCED}: __dlpack__(stream=) orders the streams",
+    ("params", "Frame.copy_to"): (
+        f"{IDIOM}: a buffer carries its length, and the defaulted `at` goes last"
+    ),
+    (
+        "member",
+        "Frame.copy_to_host",
+    ): f"{FORCED}: numpy, a new array of the frame's shape and dtype",
     ("member", "Frame.data"): f"{FORCED}: numpy, through array",
     ("member", "Frame.device_ptr"): f"{FORCED}: DLPack and __cuda_array_interface__",
+    ("member", "Frame.dmabuf_fd"): f"{SCOPE}: image slots, refused unless image_slots is on",
     ("member", "Frame.dtype"): f"{FORCED}: numpy",
     ("member", "Frame.gpu_heap"): f"{FORCED}: what generated C++ reads; Python's is internal",
     ("member", "Frame.heap"): f"{FORCED}: what generated C++ reads; Python's is internal",
+    ("member", "Frame.image_layout"): f"{SCOPE}: image slots, refused unless image_slots is on",
     ("member", "Frame.meta"): f"{FORCED}: numpy, through shape, dtype and nbytes",
     ("member", "Frame.nbytes"): f"{FORCED}: numpy",
     ("member", "Frame.shape"): f"{FORCED}: numpy",
     ("member", "Frame.size"): f"{FORCED}: numpy, through nbytes",
     ("member", "Frame.trace_channel"): f"{FORCED}: what C++ trace reads; Python's is internal",
     ("name", "FrameMeta"): f"{FORCED}: Frame.shape, dtype and nbytes, as a numpy array",
+    ("name", "ImageLayout"): f"{SCOPE}: image slots, refused unless image_slots is on",
     ("name", "InvalidArgument"): f"{FORCED}: Python's ValueError, as an exception type",
     ("member", "Join.add_to_callback_group"): f"{FORCED}: rclpy executors take nodes",
     ("member", "Join.callback"): f"{FORCED}: C++ keeps it private",
@@ -128,7 +144,9 @@ ALLOWED = {
     ("member", "Loan.array"): f"{FORCED}: numpy",
     ("member", "Loan.data"): f"{FORCED}: numpy, through array",
     ("member", "Loan.device_ptr"): f"{FORCED}: DLPack and __cuda_array_interface__",
+    ("member", "Loan.dmabuf_fd"): f"{SCOPE}: image slots, refused unless image_slots is on",
     ("member", "Loan.heap"): f"{FORCED}: what generated C++ writes; Python's is internal",
+    ("member", "Loan.image_layout"): f"{SCOPE}: image slots, refused unless image_slots is on",
     ("member", "Loan.resize"): f"{FORCED}: the arrays handed out carry the length",
     ("member", "Loan.set_aux_len"): f"{FORCED}: a property, aux_len",
     ("form", "Loan.aux"): f"{IDIOM}: a property as on a Frame; not const in C++ for the C call",
@@ -136,6 +154,13 @@ ALLOWED = {
     ("overloads", "Loan.commit"): f"{FORCED}: no overloads in Python",
     ("overloads", "PartitionedExecutor.add"): f"{FORCED}: no overloads in Python",
     ("overloads", "PartitionedExecutor.add_node"): f"{FORCED}: C++ takes any node type",
+    ("overloads", "PartitionedExecutor.on_callback"): (
+        f"{FORCED}: no overloads in Python; the factory alone, or a group and its hook"
+    ),
+    ("overloads", "PartitionedExecutor.on_thread_start"): (
+        f"{FORCED}: no overloads in Python; the hook for every thread alone, or a unit and its hook"
+    ),
+    ("overloads", "PartitionedExecutor.remove_node"): f"{FORCED}: C++ takes any node type",
     ("overloads", "Publisher.loan"): f"{FORCED}: no overloads in Python",
     ("overloads", "Publisher.publish"): f"{FORCED}: no overloads in Python",
     ("member", "PublisherOptions.mirror_qos"): f"{IDIOM}: the qos of C++ mirror_to_ros(qos)",
@@ -144,16 +169,33 @@ ALLOWED = {
     ),
     ("overloads", "QoS.__init__"): f"{FORCED}: keyword arguments, as C++ chains setters",
     ("overloads", "QoS.max_borrow"): f"{FORCED}: set by the constructor, read as a property",
+    ("overloads", "QoS.replay"): f"{FORCED}: set by the constructor, read as a property",
+    ("member", "QoS.transient_local"): f"{IDIOM}: rclcpp's name for replay(n), kept beside it",
+    ("name", "Schemas"): f"{SCOPE}: the ROS tools' schema registry; Python has ros_type_of",
+    ("name", "Schemas::Type"): f"{SCOPE}: the ROS tools' schema registry; Python has ros_type_of",
     ("params", "Subscription.__init__"): (
         f"{IDIOM}: rclpy's order, callback then qos by name; create_subscription takes C++'s"
     ),
     ("member", "Subscription.add_to_callback_group"): f"{FORCED}: rclpy executors take nodes",
+    ("member", "Subscription.callback"): (
+        f"{IDIOM}: rclpy's Subscription.callback; C++ keeps it private"
+    ),
     ("member", "SubscriptionOptions.qos"): (
         f"{IDIOM}: the constructor takes qos by name, after the callback"
+    ),
+    ("name", "UsageError"): (
+        f"{IDIOM}: C++ throws std::logic_error; Python raises it as UsageError, a flux.Error"
     ),
     ("name", "WireError"): f"{FORCED}: an exception type; a C++ View answers ok__()",
     ("name", "aux"): f"{FORCED}: also reads the arrays a Frame handed out",
     ("name", "dtype_size"): f"{FORCED}: numpy's itemsize",
+    ("name", "in_arena"): f"{SCOPE}: what Schemas::Type::inline_arena asks of a frame",
+    ("spelling", "gpu::FenceWait"): f"{IDIOM}: one flat module, no gpu submodule",
+    ("spelling", "gpu::Platform"): f"{IDIOM}: one flat module, no gpu submodule",
+    ("spelling", "gpu::Route"): f"{IDIOM}: one flat module, no gpu submodule",
+    ("spelling", "gpu::fingerprint"): f"{IDIOM}: one flat module, where gpu_ marks the GPU one",
+    ("spelling", "gpu::probe"): f"{IDIOM}: one flat module, no gpu submodule",
+    ("spelling", "gpu::wedged"): f"{IDIOM}: one flat module, where gpu_ marks the GPU one",
     ("spelling", "kNoSchema"): f"{FORCED}: Python spells a constant in capitals",
     ("params", "stamp_of"): f"{FORCED}: C++ takes the adapter as a template argument",
     ("name", "to_string"): f"{FORCED}: str(published)",
@@ -174,46 +216,22 @@ ALLOWED = {
 
 # Differences not aligned yet: "pending <n>", <n> numbering the change that is to align it.
 PENDING = {
-    ("member", "ChannelStats.storage_kind"): "pending 13",
     ("name", "DEFAULT_MAX_SUBSCRIBERS"): "pending 24: C++ uses the FLUX_ macro",
     ("name", "DEFAULT_SLOT_COUNT"): "pending 24: C++ uses the FLUX_ macro",
     ("name", "DEFAULT_SLOT_SIZE"): "pending 24: C++ uses the FLUX_ macro",
-    ("member", "Executor.remove_node"): "pending 18",
-    ("member", "Executor.spin_until_future_complete"): "pending 19",
-    ("member", "Frame.copy_to"): "pending 15: copy_to(at, dst)",
-    ("member", "Frame.copy_to_host"): "pending 15: copy_to(at, dst)",
-    ("member", "Frame.dmabuf_fd"): "pending 20: image slots",
-    ("member", "Frame.image_layout"): "pending 20: image slots",
     ("member", "Frame.on_device"): "pending 24",
-    ("name", "ImageLayout"): "pending 20: image_layout",
     ("member", "Loan.aux_len"): "pending 24: C++ has no aux length read",
-    ("member", "Loan.dmabuf_fd"): "pending 20: image slots",
-    ("member", "Loan.image_layout"): "pending 20: image slots",
-    ("member", "PartitionedExecutor.remove_node"): "pending 18",
-    ("overloads", "PartitionedExecutor.on_callback"): "pending 17: no hook for every thread",
-    ("overloads", "PartitionedExecutor.on_thread_start"): "pending 17: no hook for every thread",
     ("member", "Publisher.stream"): "pending 21: C++ has Loan::stream() and Frame::stream()",
     ("member", "PublisherOptions.stream"): "pending 21: caller-made streams",
-    ("member", "QoS.transient_local"): "pending 22",
     ("name", "SLOT_STRING_BYTES"): "pending 24: C++ uses the FLUX_ macro",
-    ("member", "Subscription.callback"): "pending 14: has_callback",
-    ("member", "Subscription.has_callback"): "pending 14: has_callback",
     ("member", "Subscription.set_release_mode"): "pending 9: the name, Python's release=",
     ("member", "Subscription.stream"): "pending 21: C++ has Frame::stream()",
     ("member", "SubscriptionOptions.release"): "pending 9: the name, C++ set_release_mode()",
     ("member", "SubscriptionOptions.stream"): "pending 21: caller-made streams",
     ("name", "UNTYPED_SLOT_SIZE"): "pending 24: C++ uses the FLUX_ macro",
-    ("name", "UsageError"): "pending 23: C++ throws std::logic_error",
-    ("spelling", "gpu::FenceWait"): "pending 11: the gpu namespace",
-    ("spelling", "gpu::Platform"): "pending 11: the gpu namespace",
-    ("spelling", "gpu::Route"): "pending 11: the gpu namespace",
     ("name", "gpu::Stream"): "pending 21: caller-made streams",
-    ("spelling", "gpu::fingerprint"): "pending 11: the gpu namespace, and its gpu_ prefix",
-    ("spelling", "gpu::probe"): "pending 11: the gpu namespace",
     ("name", "gpu::stream_for"): "pending 21: caller-made streams",
-    ("spelling", "gpu::wedged"): "pending 11: the gpu namespace, and its gpu_ prefix",
     ("name", "kMaxDims"): "pending 24: constant names",
-    ("name", "ros_type_of"): "pending 16: C++ has Schemas",
 }
 
 
@@ -671,7 +689,9 @@ def py_params(func, method=False):
     inner = text[text.index("(") + 1 : text.rindex(")")]
     out = []
     for p in split_top(inner, ","):
-        name, _, default = p.partition("=")
+        # The `=` outside brackets: a type such as ndarray[order='C'] holds some.
+        name, *default = split_top(p, "=")
+        default = default[0] if default else ""
         name = name.split(":")[0].strip()
         if name in ("self", "*", "/"):
             continue
@@ -788,7 +808,7 @@ def test_every_listed_difference_still_differs():
 
 
 def test_each_list_holds_its_kind():
-    assert all(r.startswith((f"{FORCED}:", f"{IDIOM}:")) for r in ALLOWED.values())
+    assert all(r.startswith((f"{FORCED}:", f"{IDIOM}:", f"{SCOPE}:")) for r in ALLOWED.values())
     assert all(r.startswith("pending ") for r in PENDING.values())
 
 

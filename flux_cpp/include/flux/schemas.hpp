@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -155,6 +156,20 @@ private:
   };
   std::unique_ptr<flux_schemas, Free> s_;
 };
+
+// The installed type (pkg/msg/Name) a channel's fingerprint names, a GPU memory channel's
+// (gpu::fingerprint) too; nullopt for none. Reads the installed types each call, as Schemas().
+inline auto ros_type_of(std::uint64_t fingerprint) -> std::optional<std::string>
+{
+  const Schemas schemas;
+  if (schemas.contains(fingerprint)) {
+    return schemas.at(fingerprint).ros_type();
+  }
+  if (schemas.contains_gpu(fingerprint)) {
+    return schemas.at_gpu(fingerprint).ros_type();
+  }
+  return std::nullopt;
+}
 
 }  // namespace flux
 

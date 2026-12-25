@@ -367,3 +367,46 @@ def test_a_callback_hook_for_a_group_no_thread_serves_is_refused(node):
     ex.on_callback(MutuallyExclusiveCallbackGroup(), lambda frames, latest, run: run())
     with pytest.raises(flux.InvalidArgument, match="no thread serves"):
         ex.spin()
+
+
+def test_a_callback_hook_factory_is_asked_on_each_group_without_a_hook_before_its_start_hook(node):
+    """As C++ on_callback(make), with no node: rclpy groups belong to none."""
+    pubs = [flux.Publisher(node, topic(f"pm_{n}"), **SMALL) for n in "abc"]
+    groups = [MutuallyExclusiveCallbackGroup() for _ in pubs]
+    got, hooked, asked, ran = [], [], [], []
+    ex = flux.PartitionedExecutor()
+    for name, pub, group in zip("abc", pubs, groups, strict=True):
+        cb = (lambda name: lambda f: got.append((name, threading.get_ident())))(name)
+        ex.add(flux.Subscription(node, pub.topic_name, callback=cb), group)
+
+    def own(frames, latest, run):
+        hooked.append("a")
+        run()
+
+    def b_hook(frames, latest, run):
+        hooked.append("b")
+        run()
+
+    def make(n, g):
+        asked.append((n, g, threading.get_ident()))
+        return b_hook if g is groups[1] else None
+
+    ex.on_callback(groups[0], own)
+    ex.on_callback(make)
+    ex.on_thread_start(lambda n, g: ran.append((g, threading.get_ident(), len(asked))))
+    with pytest.raises(flux.InvalidArgument):
+        ex.on_callback(make)
+    with pytest.raises(flux.InvalidArgument):
+        ex.on_callback(None)
+    with pytest.raises(TypeError):
+        ex.on_callback(groups[2])
+    for pub in pubs:
+        pub.publish(b"x")
+    assert partitioned_spin_until(ex, lambda: len(got) == 3)
+    assert hooked == ["a", "b"] or hooked == ["b", "a"]
+    assert {(n, g) for n, g, _ in asked} == {(None, groups[1]), (None, groups[2])}
+    threads = dict(got)
+    for n, g, ident in asked:
+        assert ident == threads["abc"[groups.index(g)]]
+        (start,) = [r for r in ran if r[0] is g]
+        assert start[1] == ident and start[2] >= 1 + [a[1] for a in asked].index(g)

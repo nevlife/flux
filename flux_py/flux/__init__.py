@@ -11,6 +11,7 @@ import contextlib
 import dataclasses
 import functools
 import threading
+import time
 import weakref
 
 from rclpy.callback_groups import CallbackGroup, ReentrantCallbackGroup
@@ -431,6 +432,10 @@ class Subscription(_flux._Subscription):
         self._set_fence_timeout(bound)
         self._set_release_deferred(release == "deferred")
 
+    @property
+    def has_callback(self):
+        return self.callback is not None
+
     def take_blocking(self, timeout_sec=None):
         """With no publisher yet it also waits for one; None or a negative timeout waits forever,
         as rclpy's. None at the timeout, once the node's context is shut down, and at once while
@@ -605,27 +610,60 @@ class Executor:
                 self._ros.add_node(node)
                 self._nodes.append(node)
 
+    def remove_node(self, node):
+        """As rclpy's, at any time, and a node never added is left as it is. The flux sources given
+        to add() keep running, as in C++."""
+        with self._lock:
+            if node in self._nodes:
+                self._ros.remove_node(node)
+                self._nodes.remove(node)
+
     def __len__(self):
         return len(self._flux)
 
     def spin(self):
         """Runs until cancel(), a callback raises, or the rclpy context shuts down."""
+        self._spin(None, None)
+
+    def spin_until_future_complete(self, future, timeout_sec=None):
+        """As rclpy's: spin() that also ends once `future`, an rclpy Future, is done or cancelled,
+        or timeout_sec seconds have passed (None or negative: no limit)."""
+        end = None if timeout_sec is None or timeout_sec < 0 else time.monotonic() + timeout_sec
+        self._spin(future, end)
+
+    def _spin(self, future, end):
         with self._lock:
             if self._spinning:
                 raise UsageError("flux: spin() while already spinning")
             self._spinning = True
         self._ended.clear()
         _live.add(self)
+        timer = None
         try:
+            if future is not None and future.done():
+                return
             if self._ros is not None:
-                self._spin_with_ros()
+                if future is not None:
+                    future.add_done_callback(lambda _: self._ros.wake())
+                self._spin_with_ros(future, end)
             else:
-                self._flux.serve(self._contexts_ok)
+                if future is not None:
+                    future.add_done_callback(lambda _: self._flux.ask())
+                if end is not None:
+                    timer = threading.Timer(max(0.0, end - time.monotonic()), self._flux.ask)
+                    timer.daemon = True
+                    timer.start()
+                self._flux.serve(functools.partial(self._running, future, end))
         finally:
+            if timer is not None:
+                timer.cancel()
             self._stop = False
             self._spinning = False
             _live.discard(self)
             self._ended.set()
+
+    def _running(self, future, end):
+        return self._contexts_ok() and not _over(future, end)
 
     def cancel(self):
         """Ends spin() from any thread, callback or signal handler. Held if spin() has not
@@ -636,7 +674,7 @@ class Executor:
     def _contexts_ok(self):
         return _all_ok(self._contexts)
 
-    def _spin_with_ros(self):
+    def _spin_with_ros(self, future, end):
         generation = self._flux.open_bridge()
         self._error = None
         post = functools.partial(self._post, generation)
@@ -647,10 +685,13 @@ class Executor:
         for h in helpers:
             h.start()
         try:
-            while not self._stop and self._ros.context.ok():
+            while not self._stop and self._ros.context.ok() and not _over(future, end):
                 self._flux.dispatch_pending(_TURN_NS)
+                wait = _TICK_NS / 1e9
+                if end is not None:
+                    wait = max(0.0, min(wait, end - time.monotonic()))
                 try:
-                    self._ros.spin_once(timeout_sec=_TICK_NS / 1e9)
+                    self._ros.spin_once(timeout_sec=wait)
                 except ExternalShutdownException:
                     break
                 except _RCLError:
@@ -684,19 +725,25 @@ class PartitionedExecutor:
 
     rclpy executors take nodes, not groups. So a group given flux subscriptions must hold no ROS
     entity: that entity would run on its node's thread, and the group's callbacks would no longer
-    exclude each other. spin() refuses such a group, also one that gains an entity later.
+    exclude each other. spin() refuses such a group, also one that gains an entity later. Nor does
+    an rclpy group belong to a node, so a group's thread is no node's: remove_node() leaves it.
     """
 
     def __init__(self):
         self._groups = {}
         self._nodes = []
         self._init = {}
+        self._any_init = None
         self._hooks = {}
+        self._any_hook = None
         self._sync = []
         self._spinning = False
         self._stop = False
         self._failure = None
         self._lock = threading.Lock()
+        # Under _lock: {id(node): its thread} while spin() serves, None otherwise.
+        self._node_threads = None
+        self._spawned = 0
         self._wake = threading.Event()
         self._ended = threading.Event()
 
@@ -716,21 +763,64 @@ class PartitionedExecutor:
         self._groups.setdefault(id(group), (group, []))[1].append((source, priority))
 
     def add_node(self, node):
-        self._idle("add_node")
-        if node not in self._nodes:
+        """While spinning too: returns with the node's thread started, or raises with none started,
+        as for a node with a ROS entity in a group given flux sources."""
+        with self._lock:
+            if node in self._nodes:
+                return
+            if self._node_threads is not None:
+                self._check_flux_only([node])
+                self._spawn(node)
             self._nodes.append(node)
 
-    def on_thread_start(self, unit, init):
-        """Runs `init` on the thread of `unit`, a group or a node, before it serves."""
+    def remove_node(self, node):
+        """Returns once the node's thread has ended, and drops its on_thread_start() hook. A node
+        never added is left as it is, as by rclpy's. The group threads go on, since an rclpy group
+        belongs to no node. Not from the node's own thread: UsageError."""
+        with self._lock:
+            thread = (self._node_threads or {}).get(id(node))
+            if thread is not None and thread.is_current():
+                raise UsageError("flux: remove_node() on the thread of the node it removes")
+            if node in self._nodes:
+                self._nodes.remove(node)
+            self._init.pop(id(node), None)
+            if thread is not None:
+                del self._node_threads[id(node)]
+        if thread is not None:
+            thread.cancel()
+            thread.join()
+
+    def on_thread_start(self, *args):
+        """on_thread_start(unit, init) runs init() on the thread of `unit`, a group or a node,
+        before it serves. on_thread_start(init) runs init(node, group) on every thread, ahead of
+        that: (None, group) on a group's thread and (node, None) on a node's, since an rclpy group
+        belongs to no node. Not while spinning; one of each."""
         self._idle("on_thread_start")
+        if len(args) == 1:
+            self._any_init = _hook_for_every(
+                "on_thread_start", "thread-start", self._any_init, *args
+            )
+            return
+        if len(args) != 2:
+            raise TypeError("flux: on_thread_start() takes (init) or (unit, init)")
+        unit, init = args
         if id(unit) in self._init:
             raise InvalidArgument("flux: this group or node already has a thread-start hook")
         self._init[id(unit)] = (unit, init)
 
-    def on_callback(self, group, hook):
-        """Executor.on_callback() for the thread of `group`, an rclpy CallbackGroup given flux
-        sources, under the rules of on_thread_start()."""
+    def on_callback(self, *args):
+        """on_callback(group, hook) is Executor.on_callback() for the thread of `group`, an rclpy
+        CallbackGroup given flux sources, under the rules of on_thread_start(). on_callback(make)
+        asks make(None, group) on the thread of every such group without a hook of its own, ahead
+        of the thread-start hooks: its hook, None for none. A node's thread runs only rclpy
+        callbacks, which have no frame."""
         self._idle("on_callback")
+        if len(args) == 1:
+            self._any_hook = _hook_for_every("on_callback", "callback", self._any_hook, *args)
+            return
+        if len(args) != 2:
+            raise TypeError("flux: on_callback() takes (make) or (group, hook)")
+        group, hook = args
         if group is None or hook is None:
             raise InvalidArgument("flux: on_callback() needs both")
         if not isinstance(group, CallbackGroup):
@@ -754,25 +844,40 @@ class PartitionedExecutor:
         self._failure = None
         self._ended.clear()
         _live.add(self)
-        children = []
+        groups = []
         try:
             self._check()
-            children = [
-                _FluxThread(self, f"flux-g{i}", subs, self._hook(group), self._callback_hook(group))
+            groups = [
+                _FluxThread(
+                    self,
+                    f"flux-g{i}",
+                    group,
+                    subs,
+                    self._any_init,
+                    self._hook(group),
+                    self._callback_hook(group),
+                    self._any_hook,
+                )
                 for i, (group, subs) in enumerate(self._groups.values())
-            ] + [
-                _RosThread(self, f"flux-n{i}", node, self._hook(node))
-                for i, node in enumerate(self._nodes)
             ]
-            for c in children:
+            # Serving from here: a node added from now on gets its thread from add_node().
+            with self._lock:
+                self._node_threads = {}
+                self._spawned = 0
+                for node in self._nodes:
+                    self._spawn(node)
+            for c in groups:
                 c.start()
             while not self._stop and self._failure is None and self._contexts_ok():
                 self._wake.wait(_TICK_NS / 1e9)
                 self._wake.clear()
-                self._check_flux_only()
+                self._check_flux_only(self._nodes_now())
         except BaseException as e:  # noqa: B036 raised below, after the threads stop
             self._fail(e)
         finally:
+            with self._lock:
+                children = groups + list((self._node_threads or {}).values())
+                self._node_threads = None
             for c in children:
                 c.cancel()
             for c in children:
@@ -805,8 +910,23 @@ class PartitionedExecutor:
     def _callback_hook(self, group):
         return self._hooks.get(id(group), (None, None))[1]
 
+    # Under _lock.
+    def _spawn(self, node):
+        thread = _RosThread(self, f"flux-n{self._spawned}", node, self._any_init, self._hook(node))
+        try:
+            thread.start()
+        except BaseException:
+            thread.release()
+            raise
+        self._spawned += 1
+        self._node_threads[id(node)] = thread
+
+    def _nodes_now(self):
+        with self._lock:
+            return list(self._nodes)
+
     def _contexts_ok(self):
-        contexts = [weakref.ref(node.context) for node in self._nodes]
+        contexts = [weakref.ref(node.context) for node in self._nodes_now()]
         for _, entries in self._groups.values():
             for source, _ in entries:
                 for sub in _inputs(source):
@@ -820,14 +940,15 @@ class PartitionedExecutor:
         raise InvalidArgument("flux: a synchronizer input was never assigned to a group")
 
     def _check(self):
-        served = set(self._groups) | {id(n) for n in self._nodes}
+        nodes = self._nodes_now()
+        served = set(self._groups) | {id(n) for n in nodes}
         if any(key not in served for key in self._init):
             raise InvalidArgument(
                 "flux: a thread-start hook names a group or node no thread serves"
             )
         if any(key not in self._groups for key in self._hooks):
             raise InvalidArgument("flux: a callback hook names a group no thread serves")
-        self._check_flux_only()
+        self._check_flux_only(nodes)
         for inputs in self._sync:
             if not all(isinstance(i, Subscription) or hasattr(i, "subscription") for i in inputs):
                 raise InvalidArgument(
@@ -839,9 +960,9 @@ class PartitionedExecutor:
                     "flux: a synchronizer's inputs are in different callback groups; put them in one"
                 )
 
-    def _check_flux_only(self):
+    def _check_flux_only(self, nodes):
         kinds = ("subscriptions", "timers", "clients", "services", "guards", "waitables")
-        for node in self._nodes:
+        for node in nodes:
             for kind in kinds:
                 for entity in getattr(node, kind):
                     if id(entity.callback_group) in self._groups:
@@ -851,19 +972,36 @@ class PartitionedExecutor:
                         )
 
 
+def _hook_for_every(what, kind, held, hook):
+    if hook is None:
+        raise InvalidArgument(f"flux: {what}() needs a hook")
+    if not callable(hook):
+        raise TypeError(f"flux: {what}() takes a callable, alone or after its group or node")
+    if held is not None:
+        raise InvalidArgument(f"flux: every thread already has a {kind} hook")
+    return hook
+
+
 class _FluxThread:
-    def __init__(self, owner, name, subs, init, hook):
+    def __init__(self, owner, name, group, subs, every, init, hook, make):
         self._ex = _flux._Executor()
         for source, priority in subs:
             _add_to(self._ex, source, priority)
         if hook is not None:
             self._ex.on_callback(hook)
+            make = None
         self._thread = threading.Thread(
-            target=self._run, args=(owner, init), name=name, daemon=True
+            target=self._run, args=(owner, group, every, init, make), name=name, daemon=True
         )
 
-    def _run(self, owner, init):
+    # As flux::PartitionedExecutor: the hook asked of `make`, then the hook for every thread,
+    # then the group's own.
+    def _run(self, owner, group, every, init, make):
         try:
+            if make is not None and (hook := make(None, group)) is not None:
+                self._ex.on_callback(hook)
+            if every is not None:
+                every(None, group)
             if init is not None:
                 init()
             self._ex.serve()
@@ -877,21 +1015,25 @@ class _FluxThread:
         self._ex.cancel()
 
     def join(self):
-        self._thread.join()
+        # Left unstarted when spin() failed before it got here.
+        if self._thread.ident is not None:
+            self._thread.join()
 
 
 class _RosThread:
-    def __init__(self, owner, name, node, init):
+    def __init__(self, owner, name, node, every, init):
         self._node = node
         self._ex = SingleThreadedExecutor(context=node.context)
         self._ex.add_node(node)
         self._stop = False
         self._thread = threading.Thread(
-            target=self._run, args=(owner, init), name=name, daemon=True
+            target=self._run, args=(owner, every, init), name=name, daemon=True
         )
 
-    def _run(self, owner, init):
+    def _run(self, owner, every, init):
         try:
+            if every is not None:
+                every(self._node, None)
             if init is not None:
                 init()
             while not self._stop and self._ex.context.ok():
@@ -908,6 +1050,9 @@ class _RosThread:
     def start(self):
         self._thread.start()
 
+    def is_current(self):
+        return self._thread is threading.current_thread()
+
     def cancel(self):
         self._stop = True
         if self._ex.context.ok():
@@ -915,6 +1060,9 @@ class _RosThread:
 
     def join(self):
         self._thread.join()
+        self.release()
+
+    def release(self):
         self._ex.remove_node(self._node)
         # After its context is gone rclpy can no longer release the executor's guards.
         if self._ex.context.ok():
@@ -925,6 +1073,13 @@ def _dispatch(ref, generation):
     ex = ref()
     if ex is not None:
         ex._dispatch(generation)
+
+
+def _over(future, end):
+    """Whether spin_until_future_complete() is done: rclpy's test, then the deadline."""
+    if future is not None and (future.done() or future.cancelled()):
+        return True
+    return end is not None and time.monotonic() >= end
 
 
 def _add_context(contexts, context):

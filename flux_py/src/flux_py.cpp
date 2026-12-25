@@ -630,6 +630,18 @@ public:
     return a;
   }
 
+  // Frame::copy_to(at, dst, n) into a writable host buffer, n its size: false past the frame or
+  // when the copy failed. As copy_to_host(), it needs no `with` block.
+  [[nodiscard]] auto copy_to(nb::ndarray<nb::c_contig, nb::device::cpu> dst, std::size_t at) const
+    -> bool
+  {
+    if (!valid()) {
+      throw flux_py::UsageError("flux: the frame is already released");
+    }
+    const std::shared_ptr<FrameHold> h = held_;
+    return without_gil([&] { return h->v.copy_to(at, dst.data(), dst.nbytes()); });
+  }
+
   // Host memory whatever the payload is, so readable outside a `with` block too.
   [[nodiscard]] auto aux() const -> nb::object
   {
@@ -1783,15 +1795,23 @@ public:
   // Held if serve() has not started, so a stop racing its start is not lost.
   void stop() const noexcept { handle_.stop(); }
 
+  // From any thread: serve() asks `running` now rather than at the next tick. Unlike stop(), one
+  // that comes after serve() returned only has the next serve() ask at its first pass, as it does.
+  void ask() noexcept
+  {
+    asked_.store(true, std::memory_order_relaxed);
+    handle_.interrupt();
+  }
+
   // dispatch and wait in turn until stop(). The GIL is released for the whole loop and taken
-  // per callback, and once a tick to raise a pending signal such as Ctrl-C and to ask `running`,
-  // whose False ends the loop.
+  // per callback, and once a tick or after ask() to raise a pending signal such as Ctrl-C and to
+  // ask `running`, whose False ends the loop.
   void serve(const nb::object & running)
   {
     auto next = std::chrono::steady_clock::now();
     core_->on_pass([&] {
       const auto now = std::chrono::steady_clock::now();
-      if (now < next) {
+      if (now < next && !asked_.exchange(false, std::memory_order_relaxed)) {
         return;
       }
       next = now + std::chrono::nanoseconds(FLUX_DEFAULT_TICK_NS);
@@ -1982,6 +2002,7 @@ private:
   bool dispatching_ = false;
   bool closed_ = false;
   std::uint64_t generation_ = 0;
+  std::atomic<bool> asked_{false};
 };
 
 auto executor_traverse(PyObject * self, visitproc visit, void * arg) -> int
@@ -2101,7 +2122,7 @@ NB_MODULE(_flux, m)
         std::optional<std::uint32_t> max_borrow) {
         new (q) flux::QoS(depth ? flux::QoS(*depth) : flux::QoS());
         if (replay) {
-          q->transient_local(*replay);
+          q->replay(*replay);
         }
         if (max_borrow) {
           q->max_borrow(*max_borrow);
@@ -2109,7 +2130,7 @@ NB_MODULE(_flux, m)
       },
       "depth"_a = nb::none(), nb::kw_only(), "replay"_a = nb::none(), "max_borrow"_a = nb::none())
     .def_prop_ro("depth", &flux::QoS::depth)
-    .def_prop_ro("replay", &flux::QoS::replay)
+    .def_prop_ro("replay", [](const flux::QoS & q) { return q.replay(); })
     .def_prop_ro("max_borrow", [](const flux::QoS & q) { return q.max_borrow(); });
 
   nb::enum_<flux::MemoryPolicy>(m, "MemoryPolicy")
@@ -2171,6 +2192,7 @@ NB_MODULE(_flux, m)
     .def("__dlpack__", [](Frame & f, const nb::kwargs & kw) { return f.dlpack(kw); })
     .def("__dlpack_device__", &Frame::dlpack_device)
     .def("_host", &Frame::host)
+    .def("copy_to", &Frame::copy_to, "dst"_a, "at"_a = 0)
     .def("copy_to_host", &Frame::copy_to_host)
     .def(
       "_tensor_dlpack",
@@ -2332,6 +2354,7 @@ NB_MODULE(_flux, m)
       "add_join", &Executor::add_join, "subs"_a, "consumed"_a, "callback"_a, "key"_a.none(),
       "tolerance_ns"_a, "timeout_ns"_a, "priority"_a = 0)
     .def("cancel", &Executor::stop)
+    .def("ask", &Executor::ask)
     .def("serve", &Executor::serve, "running"_a = nb::none())
     .def("open_bridge", &Executor::open_bridge)
     .def("close_bridge", &Executor::close_bridge)
@@ -2363,25 +2386,14 @@ NB_MODULE(_flux, m)
     .def_ro("slot_size", &flux::ChannelStats::slot_size)
     .def_ro("slot_count", &flux::ChannelStats::slot_count)
     .def_ro("max_subscribers", &flux::ChannelStats::max_subscribers)
+    .def_ro("storage_kind", &flux::ChannelStats::storage_kind)
     .def_ro("epoch", &flux::ChannelStats::epoch)
     .def_ro("fingerprint", &flux::ChannelStats::fingerprint)
     .def_ro("publish_seq", &flux::ChannelStats::publish_seq)
     .def_ro("waiters", &flux::ChannelStats::waiters);
   m.def("enumerate_topics", &flux::enumerate_topics);
   m.def("read_channel_stats", &flux::read_channel_stats, "signpost"_a);
-  m.def(
-    "ros_type_of",
-    [](std::uint64_t fingerprint) -> std::optional<std::string> {
-      const flux::Schemas schemas;
-      if (schemas.contains(fingerprint)) {
-        return schemas.at(fingerprint).ros_type();
-      }
-      if (schemas.contains_gpu(fingerprint)) {
-        return schemas.at_gpu(fingerprint).ros_type();
-      }
-      return std::nullopt;
-    },
-    "fingerprint"_a);
+  m.def("ros_type_of", &flux::ros_type_of, "fingerprint"_a);
 
   bind_wire(m, error);
   // Throws what the join would when it is served, at the line that makes it.
