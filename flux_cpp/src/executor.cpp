@@ -74,11 +74,18 @@ auto on_ros_time(const rclcpp::TimerBase::SharedPtr & timer, const Poke & poke)
 
 }  // namespace
 
+// rclcpp triggers the guard conditions of notify_waitable_ when a node or group is added to this
+// executor or taken out, a group is made in an added node, or an entity in a served group: the
+// rescan runs on that, not on a timer. Both distributions (rclcpp 28 and 32) trigger them alike.
 Executor::Executor()
 : rclcpp::Executor(rclcpp::ExecutorOptions()),
   handle_(core_.handle()),
   on_shutdown_(context_->add_on_shutdown_callback([this] { cancel(); }))
 {
+  notify_waitable_->set_on_ready_callback([h = handle_, r = rescan_](std::size_t, int) {
+    r->store(true, std::memory_order_release);
+    h.wake();
+  });
 }
 
 Executor::~Executor()
@@ -137,7 +144,7 @@ void Executor::on_callback(CallbackHook hook)
 
 void Executor::spin()
 {
-  run(std::chrono::nanoseconds(-1), [] { return false; });
+  run(std::chrono::nanoseconds(-1), {});
 }
 
 auto Executor::spin_until_future_complete_impl(
@@ -169,19 +176,18 @@ auto Executor::run(std::chrono::nanoseconds timeout, const std::function<bool()>
   });
 
   const auto start = std::chrono::steady_clock::now();
-  std::chrono::steady_clock::time_point rescanned{};
   while (!stop_.load() && rclcpp::ok(context_)) {
-    std::int64_t wait = detail::kRescanNs - since_ns(rescanned);
-    if (wait <= 0) {
+    if (rescan_->exchange(false, std::memory_order_acq_rel)) {
       rebridge_ros();
-      rescanned = std::chrono::steady_clock::now();
-      wait = detail::kRescanNs;
     }
+    // A future completed on another thread wakes no one.
+    std::int64_t wait = done ? detail::kPollNs : -1;
     if (timeout.count() >= 0) {
-      wait = std::min(wait, std::max<std::int64_t>(0, timeout.count() - since_ns(start)));
+      const std::int64_t left = std::max<std::int64_t>(0, timeout.count() - since_ns(start));
+      wait = wait < 0 ? left : std::min(wait, left);
     }
     pass(wait);
-    if (done()) {
+    if (done && done()) {
       return rclcpp::FutureReturnCode::SUCCESS;
     }
     // After the pass, as in rclcpp: a zero timeout still runs the work that is ready.
@@ -263,7 +269,9 @@ auto Executor::pump_ros() -> bool
       return true;
     }
   }
-  return n == kRosBudget;
+  // The wait that found a new entity only marked rclcpp's wait set for a rebuild: its work, already
+  // announced by its hook, runs after the next one.
+  return n == kRosBudget || entities_need_rebuild_.load();
 }
 
 // Every hook replays what arrived before it was set, so nothing waiting is missed.
@@ -339,13 +347,15 @@ void Executor::bridge_group(const rclcpp::CallbackGroup::SharedPtr & group)
       cli->set_on_new_response_callback(poke);
       clients_[cli.get()] = cli;
     },
-    // A steady or system timer has no readiness event: next_ros_timeout() serves it.
+    // A timer has no readiness event: next_ros_timeout() serves it, told of a reset.
     [&](const rclcpp::TimerBase::SharedPtr & timer) {
       seen_.insert(timer.get());
       if (hooked(timers_, timer)) {
         return;
       }
-      timers_[timer.get()] = {timer, on_ros_time(timer, poke)};
+      timer->set_on_reset_callback(poke);
+      const bool wall = timer->get_clock()->get_clock_type() == RCL_SYSTEM_TIME;
+      timers_[timer.get()] = {timer, on_ros_time(timer, poke), wall};
     },
     // Action servers and clients are waitables, and so are flux sources put in the group.
     [&](const rclcpp::Waitable::SharedPtr & wt) {
@@ -379,19 +389,26 @@ void Executor::unhook_unseen()
   unhook_if(services_, seen_, [](rclcpp::ServiceBase & s) { s.clear_on_new_request_callback(); });
   unhook_if(clients_, seen_, [](rclcpp::ClientBase & c) { c.clear_on_new_response_callback(); });
   unhook_if(waitables_, seen_, [](rclcpp::Waitable & w) { w.clear_on_ready_callback(); });
-  unhook_if(timers_, seen_, [](rclcpp::TimerBase &) {});
+  unhook_if(timers_, seen_, [](rclcpp::TimerBase & t) { t.clear_on_reset_callback(); });
 }
 
+// Nothing tells of a jump of the system clock, which rcl_wait misses too: a timer on it, or on ROS
+// time while that follows the system clock, is looked at every kPollNs.
 auto Executor::next_ros_timeout(std::int64_t limit_ns) -> std::int64_t
 {
   std::int64_t best = limit_ns;
   for (const auto & entry : timers_) {
     const auto timer = entry.second.lock();
-    if (!timer || (entry.second.jump && timer->get_clock()->ros_time_is_active())) {
+    if (
+      !timer || timer->is_canceled() ||
+      (entry.second.jump && timer->get_clock()->ros_time_is_active())) {
       continue;
     }
     const std::int64_t due = timer->time_until_trigger().count();
-    const std::int64_t wait = due > 0 ? due : 0;
+    std::int64_t wait = due > 0 ? due : 0;
+    if (entry.second.wall || entry.second.jump) {
+      wait = std::min(wait, detail::kPollNs);
+    }
     if (best < 0 || wait < best) {
       best = wait;
     }

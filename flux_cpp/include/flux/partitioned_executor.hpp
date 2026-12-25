@@ -43,8 +43,7 @@ public:
   PartitionedExecutor(PartitionedExecutor &&) = delete;
   auto operator=(PartitionedExecutor &&) -> PartitionedExecutor & = delete;
 
-  // `sub` outlives this executor, and `group` belongs to a node given to add_node(). Not while
-  // spinning.
+  // `sub` outlives this executor; `group` is of a node given to add_node(). Not while spinning.
   void add(
     Subscription & sub, const rclcpp::CallbackGroup::SharedPtr & group, std::int32_t priority = 0);
   // Any other source, such as a flux::message_filters::Subscriber.
@@ -68,9 +67,8 @@ public:
   {
     remove_node(node->get_node_base_interface());
   }
-  // The inputs of one message_filters synchronizer: flux or rclcpp message_filters
-  // subscribers. spin() refuses them in different groups, since the synchronizer would then call
-  // back on whichever thread delivered last.
+  // The flux or rclcpp message_filters inputs of one synchronizer. spin() refuses them in
+  // different groups: the synchronizer would call back on whichever thread delivered last.
   template <class... Inputs>
   void add_sync_group(Inputs &... inputs)
   {

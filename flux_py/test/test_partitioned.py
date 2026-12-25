@@ -366,3 +366,71 @@ def test_remove_node_joins_the_nodes_thread_and_leaves_the_groups(node):
     assert s.stop() is None
     other.destroy_node()
     never.destroy_node()
+
+
+def wakeups(tid):
+    """Each return from a blocking wait is one voluntary context switch of the waiting thread."""
+    with open(f"/proc/self/task/{tid}/status") as f:
+        for line in f:
+            if line.startswith("voluntary_ctxt_switches:"):
+                return int(line.split()[1])
+    return -1
+
+
+def kernel_ids(*names, limit=3.0):
+    """{name: kernel thread id} of the threads with these names, once every one has started."""
+    end = time.monotonic() + limit
+    while True:
+        ids = {
+            t.name: t.native_id
+            for t in threading.enumerate()
+            if t.name in names and t.native_id is not None
+        }
+        if len(ids) == len(names) or time.monotonic() >= end:
+            break
+        time.sleep(0.001)
+    missing = sorted(set(names) - set(ids))
+    assert not missing, f"threads {missing} had not started after {limit} s"
+    return ids
+
+
+def test_idle_node_and_group_threads_sleep_until_there_is_work():
+    # Every rclpy node subscribes to /parameter_events, so a process making nodes on the same
+    # domain gives an idle executor real work: the count is taken on a domain of its own.
+    ctx = rclpy.Context()
+    rclpy.init(context=ctx, domain_id=101 + os.getpid() % 100)
+    idle = Node("flux_part_idle", context=ctx)
+    idle.create_subscription(String, topic("idle_ros"), lambda m: None, 10)
+    ex = flux.PartitionedExecutor()
+    ex.add_node(idle)
+    # No publisher has ever come up: the watch's word wakes the group's thread when one does.
+    ex.add(
+        flux.Subscription(idle, topic("idle_flux"), callback=print),
+        MutuallyExclusiveCallbackGroup(),
+    )
+    t = threading.Thread(target=ex.spin, name="spin")
+    t.start()
+    try:
+        threads = kernel_ids("spin", "flux-g0", "flux-n0")
+        time.sleep(0.3)
+        before = {name: wakeups(tid) for name, tid in threads.items()}
+        time.sleep(2.0)
+        counts = {name: wakeups(tid) - before[name] for name, tid in threads.items()}
+        print(f"idle flux.PartitionedExecutor, wake-ups in 2 s: {counts}")
+        assert counts["flux-n0"] <= 2, counts
+        assert counts["flux-g0"] <= 4, counts
+        # The spinning thread still ticks: nothing announces a context that rclpy's SIGTERM
+        # handler shut down, nor a flux group gaining a ROS entity.
+        assert counts["spin"] <= 25, counts
+        ran = []
+        t0 = time.monotonic()
+        timer = idle.create_timer(0.002, lambda: ran.append(time.monotonic()))
+        assert eventually(lambda: ran)
+        print(f"timer made on an idle node thread: first run after {(ran[0] - t0) * 1000:.1f} ms")
+        assert ran[0] - t0 < 0.03
+        idle.destroy_timer(timer)
+    finally:
+        ex.cancel()
+        t.join()
+        idle.destroy_node()
+        rclpy.shutdown(context=ctx)

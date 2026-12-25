@@ -254,6 +254,12 @@ impl SignpostMap {
         self.sp().resized_epoch.load(Ordering::Relaxed)
     }
 
+    /// A publisher holds this signpost: one that is up, or one about to store its epoch. Also
+    /// when the kernel would not say: a wait with no limit needs to know that none is.
+    pub(crate) fn publisher_up(&self) -> bool {
+        sys::lock_state(self.live.raw(), SIGNPOST_PUBLISHER_BYTE) != Some(libc::F_UNLCK)
+    }
+
     /// Woken by every publisher that stores a new epoch.
     pub(crate) fn epoch_word(&self) -> &AtomicU32 {
         &self.sp().epoch

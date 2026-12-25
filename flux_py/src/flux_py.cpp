@@ -1805,7 +1805,8 @@ public:
 
   // dispatch and wait in turn until stop(). The GIL is released for the whole loop and taken
   // per callback, and once a tick or after ask() to raise a pending signal such as Ctrl-C and to
-  // ask `running`, whose False ends the loop.
+  // ask `running`, whose False ends the loop. Without `running` there is no tick: that serve() is a
+  // PartitionedExecutor thread's, which sees no signal.
   void serve(const nb::object & running)
   {
     auto next = std::chrono::steady_clock::now();
@@ -1827,7 +1828,7 @@ public:
     {
       const Released unlocked;
       try {
-        core_->spin(FLUX_DEFAULT_TICK_NS);
+        core_->spin(running.is_none() ? -1 : FLUX_DEFAULT_TICK_NS);
       } catch (...) {
         error = std::current_exception();
       }
@@ -1871,7 +1872,7 @@ public:
       l.unlock();
       // A pass cut short by its budget leaves frames the wait would not see again.
       if (!core_->has_more()) {
-        core_->wait_for_work(FLUX_DEFAULT_TICK_NS);
+        core_->wait_for_work(-1);
       }
       l.lock();
       if (closed_) {

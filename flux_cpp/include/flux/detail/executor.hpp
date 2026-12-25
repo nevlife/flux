@@ -18,8 +18,9 @@
 namespace flux::detail
 {
 
-// Entities created after their node was added are found by this rescan.
-inline constexpr std::int64_t kRescanNs = 100'000'000;
+// How often what tells no executor of itself is looked at: a future completed on another thread, a
+// timer on a clock that can jump, a group its owners dropped (PartitionedExecutor).
+inline constexpr std::int64_t kPollNs = 100'000'000;
 
 // Registered by address, so neither copied nor moved.
 class Source
@@ -39,7 +40,7 @@ public:
   // Null until attached.
   [[nodiscard]] virtual auto channel() const -> const Channel * = 0;
   // While channel() is null: the watch whose publisher ends the wait, armed by the last attach.
-  // Without one, an unattached source is retried once a tick.
+  // Without one, an unattached source is retried every 100 ms.
   [[nodiscard]] virtual auto watch() const -> const Watch * { return nullptr; }
   // The endpoint flux_trace_endpoint_init named, for trace events.
   [[nodiscard]] virtual auto endpoint() const -> const void * { return nullptr; }

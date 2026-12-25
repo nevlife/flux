@@ -1308,7 +1308,8 @@ mod channel {
         }
     }
 
-    /// No frame and no tick: only the waiter's poke can end the wait.
+    /// No frame: only the waiter's poke ends the wait the work finishes in. A look ends a wait every
+    /// 100 ms, so the poke shows in how soon after the work the frame comes.
     #[test]
     fn the_executor_wakes_when_deferred_work_is_done() {
         let me = "the_executor_wakes_when_deferred_work_is_done";
@@ -1341,16 +1342,24 @@ mod channel {
             "the second waits for the first's slot"
         );
         let opener = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let opened = std::time::Instant::now();
             drop(gate);
+            opened
         });
         let t0 = std::time::Instant::now();
-        ex.wait_for_work(10_000_000_000).unwrap();
-        let woke = t0.elapsed();
-        opener.join().unwrap();
-        assert!(woke < std::time::Duration::from_secs(2), "{woke:?}");
-        ex.dispatch().unwrap();
+        while got.load(Ordering::Relaxed) < 2 && t0.elapsed() < std::time::Duration::from_secs(2) {
+            ex.wait_for_work(10_000_000_000).unwrap();
+            ex.dispatch().unwrap();
+        }
+        let came = std::time::Instant::now();
+        let opened = opener.join().unwrap();
         assert_eq!(got.load(Ordering::Relaxed), 2);
+        let late = came - opened;
+        assert!(
+            late < std::time::Duration::from_millis(40),
+            "{late:?} after the work"
+        );
     }
 
     /// As above, with the frame released deferred in the pass whose take re-attached: the channel
@@ -1391,16 +1400,24 @@ mod channel {
             "the second waits for the first's slot"
         );
         let opener = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let opened = std::time::Instant::now();
             drop(gate);
+            opened
         });
         let t0 = std::time::Instant::now();
-        ex.wait_for_work(5_000_000_000).unwrap();
-        let woke = t0.elapsed();
-        opener.join().unwrap();
-        assert!(woke < std::time::Duration::from_secs(2), "{woke:?}");
-        ex.dispatch().unwrap();
+        while got.load(Ordering::Relaxed) < 2 && t0.elapsed() < std::time::Duration::from_secs(2) {
+            ex.wait_for_work(5_000_000_000).unwrap();
+            ex.dispatch().unwrap();
+        }
+        let came = std::time::Instant::now();
+        let opened = opener.join().unwrap();
         assert_eq!(got.load(Ordering::Relaxed), 2);
+        let late = came - opened;
+        assert!(
+            late < std::time::Duration::from_millis(40),
+            "{late:?} after the work"
+        );
     }
 
     #[test]

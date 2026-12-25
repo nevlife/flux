@@ -572,6 +572,12 @@ pub unsafe extern "C" fn flux_watch_arm(w: *const flux_watch) -> u32 {
     unsafe { &(*w).w }.arm()
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_watch_armed(w: *const flux_watch) -> u32 {
+    // SAFETY: valid handle.
+    unsafe { &(*w).w }.armed()
+}
+
 // Until the epoch moves from the armed one, or a signal or stray wake: true asks for a look.
 // False only on a timeout.
 #[unsafe(no_mangle)]
@@ -1009,8 +1015,7 @@ pub unsafe extern "C" fn flux_frame_trace_channel(v: *const flux_frame) -> *cons
         .map_or(std::ptr::null(), Frame::trace_channel)
 }
 
-/// The frame's `header.stamp` in ns in `out`; false for a type without a top-level
-/// `std_msgs/Header`, a frame too short or in device memory, a negative stamp, an empty frame.
+/// The frame's `header.stamp` in ns in `out`; false if it has none in host memory, or it is < 0.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_frame_stamp_ns(v: *const flux_frame, out: *mut u64) -> bool {
     // SAFETY: valid view storage.

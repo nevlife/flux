@@ -35,9 +35,8 @@ class GroupMember;
 }
 
 // One wait for flux subscriptions and the ROS entities of the nodes and groups added the rclcpp
-// way, including the flux subscriptions put in those groups (add_to_callback_group). Ready ROS
-// entities run on rclcpp's own path. spin() and spin_until_future_complete() run
-// it; spin_once(), spin_some() and spin_all() throw.
+// way, including flux subscriptions put in those groups (add_to_callback_group). spin() and
+// spin_until_future_complete() run it; spin_once(), spin_some() and spin_all() throw.
 class Executor : public rclcpp::Executor
 {
 public:
@@ -54,11 +53,8 @@ public:
   void add(detail::Source & src, std::int32_t priority = 0);
   // Every input of `join`.
   void add(Join & join, std::int32_t priority = 0);
-  // Called instead of each callback of a flux subscription, Join or message_filters input this
-  // executor runs, on its thread: `frames` are what the callback is given (one, or a Join's inputs
-  // in its order, empty for a missing one), and the hook runs the callback by calling `run` once
-  // (CallbackHook). Its exception or the callback's ends spin() as a callback's does. ROS callbacks
-  // have no frame and run without it. Not while spinning; one per executor.
+  // Wraps each flux callback this executor runs, on its thread (CallbackHook); its exception ends
+  // spin() as the callback's would. ROS callbacks run without it. Not while spinning; one only.
   void on_callback(CallbackHook hook);
 
   void spin() override;
@@ -79,7 +75,7 @@ private:
   // How long ROS work runs before waiting flux work gets its turn.
   static constexpr std::int64_t kTurnNs = FLUX_DEFAULT_TURN_NS;
 
-  // Spins until cancel(), context shutdown, `done()`, or `timeout` (negative: none).
+  // Spins until cancel(), context shutdown, `done()` (empty: never), or `timeout` (negative: none).
   auto run(std::chrono::nanoseconds timeout, const std::function<bool()> & done)
     -> rclcpp::FutureReturnCode;
   // Waits up to `wait_ns` (negative: no limit) and runs what is ready.
@@ -99,6 +95,8 @@ private:
   // A pump cut short keeps the next wait open: nothing pokes again for what rclcpp holds.
   bool ros_backlog_ = false;
   std::atomic<bool> stop_{false};
+  // Set from rclcpp's guard conditions on any thread; the next pass rescans.
+  std::shared_ptr<std::atomic<bool>> rescan_ = std::make_shared<std::atomic<bool>>(true);
   rclcpp::OnShutdownCallbackHandle on_shutdown_;
 
   // Weak, so a hook never keeps an entity the user dropped alive.
@@ -111,13 +109,13 @@ private:
     rclcpp::TimerBase::WeakPtr timer;
     // Null unless the timer runs on ROS time.
     rclcpp::JumpHandler::SharedPtr jump;
+    bool wall = false;
     [[nodiscard]] auto lock() const -> rclcpp::TimerBase::SharedPtr { return timer.lock(); }
   };
   std::unordered_map<const void *, Timer> timers_;
   // Never taken out again, as core_ has no remove: such a source outlives this executor.
   std::unordered_map<const void *, std::weak_ptr<detail::GroupMember>> members_;
   std::unordered_set<const void *> seen_;
-  // What the last rescan bridged.
   std::vector<rclcpp::CallbackGroup::WeakPtr> groups_;
 };
 

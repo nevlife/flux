@@ -16,7 +16,7 @@ use std::thread::{self, JoinHandle};
 use std::{mem, ptr};
 
 use crate::channel::{Channel, ChannelShared, PublisherWatch, Waiter, hold};
-use crate::discovery::{SKEW_PROBE_NS, SignpostMap};
+use crate::discovery::SignpostMap;
 use crate::error::{Error, Result};
 use crate::sys;
 use crate::trace::{self, event};
@@ -25,6 +25,12 @@ use crate::trace::{self, event};
 /// budget is the only thing that ends its pass.
 pub const MAX_DRAIN: u32 = 64;
 pub const DEFAULT_TICK_NS: i64 = 100_000_000;
+/// How long a wait lasts at most while a source has no word that would end it: an attached one,
+/// whose publisher may die and come back on another segment, or one without a watch.
+const LOOK_NS: i64 = DEFAULT_TICK_NS;
+/// How often a source whose watch has seen no publisher yet is asked to attach. Only another
+/// layout's publisher could change the answer, which becomes an error and not a frame.
+const UNSEEN_LOOK_NS: u64 = 1_000_000_000;
 /// How long a binding's executor runs one side, ROS or flux, before the other gets its turn.
 pub const DEFAULT_TURN_NS: i64 = 1_000_000;
 /// The parker threads, a thread per source, that served a kernel without `futex_waitv`. Closed
@@ -39,14 +45,14 @@ const PARK_NS: i64 = 50_000_000;
 
 pub trait Source: Send {
     /// False while there is nothing to attach to yet. Asked again every pass, and while its watch
-    /// has seen no publisher at all, at most once a `SKEW_PROBE_NS` (100 ms).
+    /// has seen no publisher at all, at most once an `UNSEEN_LOOK_NS` (1 s).
     fn attach(&mut self) -> Result<bool>;
     /// Takes at most one frame and runs its callback. True if it did.
     fn deliver_one(&mut self) -> Result<bool>;
     /// None until `attach` succeeds, and again after the source drops an orphaned channel.
     fn channel(&self) -> Option<&Channel>;
     /// While there is no channel: the watch whose publisher would end the wait, armed by the last
-    /// attach attempt. Without one, an unattached source is retried once a tick.
+    /// attach attempt. Without one, an unattached source is retried once a `LOOK_NS`.
     fn watch(&self) -> Option<&PublisherWatch> {
         None
     }
@@ -355,6 +361,17 @@ struct Entry<'a> {
     idle: bool,
     /// When `attach` was last asked while no publisher had ever come up.
     asked_ns: Option<u64>,
+    retry: Retry,
+}
+
+/// What can change the answer of the last attach that failed. A GPU attach, for one, can fail
+/// while its publisher is up, at an epoch that then stays.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Retry {
+    /// No publisher held the signpost: only a new one, which moves the epoch.
+    OnNewEpoch,
+    /// A publisher held it: asking again may succeed at the same epoch.
+    Again,
 }
 
 pub struct Executor<'a> {
@@ -484,6 +501,7 @@ impl<'a> Executor<'a> {
             blocked: false,
             idle: false,
             asked_ns: None,
+            retry: Retry::OnNewEpoch,
         });
         self.order = (0..self.entries.len()).collect();
         let entries = &self.entries;
@@ -553,15 +571,14 @@ impl<'a> Executor<'a> {
             e.probed = false;
             e.blocked = false;
             e.idle = false;
+            e.retry = Retry::OnNewEpoch;
             if e.src.channel().is_none() {
                 detach(e);
-                // With no publisher ever up, only another layout's could change the answer, and an
-                // attach looks for one at most once a SKEW_PROBE_NS. The epoch a publisher writes
-                // wakes the wait and ends this.
+                // The epoch a publisher writes wakes the wait and ends this.
                 if unattached_watch(e).is_some_and(|w| w.epoch() == 0) {
                     let t = *now.get_or_insert_with(sys::monotonic_ns);
                     if e.asked_ns
-                        .is_some_and(|a| t.saturating_sub(a) < SKEW_PROBE_NS)
+                        .is_some_and(|a| t.saturating_sub(a) < UNSEEN_LOOK_NS)
                     {
                         e.blocked = true;
                         continue;
@@ -570,6 +587,11 @@ impl<'a> Executor<'a> {
                 }
                 if !e.src.attach()? {
                     e.blocked = true;
+                    if unattached_watch(e)
+                        .is_some_and(|w| w.epoch() != 0 && w.signpost().publisher_up())
+                    {
+                        e.retry = Retry::Again;
+                    }
                     continue;
                 }
             }
@@ -661,21 +683,40 @@ impl<'a> Executor<'a> {
         })
     }
 
-    /// `timeout_ns` (negative: none) cut to the earliest `due`.
+    /// `timeout_ns` (negative: none) cut to the earliest `due` and the next look.
     fn until_due(&self, timeout_ns: i64) -> i64 {
-        let Some(due) = self.entries.iter().filter_map(|e| e.src.due()).min() else {
-            return timeout_ns;
+        let cut = |limit: i64, left: i64| if limit < 0 { left } else { limit.min(left) };
+        let mut timeout_ns = timeout_ns;
+        let mut now = None;
+        let mut left_until = |at: u64| {
+            let t = *now.get_or_insert_with(sys::monotonic_ns);
+            i64::try_from(at.saturating_sub(t)).unwrap_or(i64::MAX)
         };
-        let left = i64::try_from(due.saturating_sub(sys::monotonic_ns())).unwrap_or(i64::MAX);
-        if timeout_ns < 0 {
-            left
-        } else {
-            left.min(timeout_ns)
+        if let Some(due) = self.entries.iter().filter_map(|e| e.src.due()).min() {
+            timeout_ns = cut(timeout_ns, left_until(due));
         }
+        for e in &self.entries {
+            let look = if e.bound.is_some() {
+                LOOK_NS
+            } else {
+                match unattached_watch(e) {
+                    None => LOOK_NS,
+                    Some(w) if w.epoch() == 0 => e
+                        .asked_ns
+                        .map_or(0, |a| left_until(a.saturating_add(UNSEEN_LOOK_NS))),
+                    Some(_) if e.retry == Retry::Again => LOOK_NS,
+                    Some(_) => continue,
+                }
+            };
+            timeout_ns = cut(timeout_ns, look);
+        }
+        timeout_ns
     }
 
     /// Waits on every bound word at the seq the last pass sampled, so a frame that came after the
-    /// sample ends the wait at once. Must never overlap `dispatch`. `timeout_ns` < 0 waits forever.
+    /// sample ends the wait at once. Must never overlap `dispatch`. `timeout_ns` < 0 waits until
+    /// work or a look: a source no word speaks for ends the wait by `LOOK_NS`. One waits on its
+    /// watch without a limit only while its publisher is gone, when only a new epoch can help.
     pub fn wait_for_work(&mut self, timeout_ns: i64) -> Result<()> {
         let timeout_ns = if self.a_source_moved() {
             0
@@ -799,7 +840,8 @@ impl<'a> Executor<'a> {
         self.spin_while(&AtomicBool::new(true), tick_ns)
     }
 
-    /// `tick_ns` bounds each wait, which is how often an unattached source retries.
+    /// `tick_ns` (negative: none) bounds each wait, so `run` is read that often; sources bound it
+    /// as `wait_for_work` says.
     pub fn spin_while(&mut self, run: &AtomicBool, tick_ns: i64) -> Result<()> {
         self.ctl.set_spinning(true);
         let r = self.spin_loop(run, tick_ns);
@@ -884,7 +926,8 @@ mod trace_events {
             let ev = wait_and_wake(parked);
             let names: Vec<_> = ev.iter().map(|(n, _)| *n).collect();
             assert_eq!(names, ["wait", "wake"], "parked {parked}");
-            assert_eq!(ev[0].1[1..], [1, (-1i64).word()], "parked {parked}");
+            // The source is attached, so the wait asked to last forever ends by a look.
+            assert_eq!(ev[0].1[1..], [1, super::LOOK_NS.word()], "parked {parked}");
             assert_eq!(
                 ev[1].1[1..],
                 [trace::WAKE_SOURCE.word(), 0],

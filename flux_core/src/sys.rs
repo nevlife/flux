@@ -56,16 +56,18 @@ fn unlock_all(fd: RawFd) {
     unsafe { libc::fcntl(fd, libc::F_OFD_SETLK, &raw const fl) };
 }
 
-/// The lock type another description holds on `byte`, or `F_UNLCK`. Takes nothing.
-pub(crate) fn lock_held(fd: RawFd, byte: i64) -> libc::c_int {
+/// The lock type another description holds on `byte` (`F_UNLCK`: none), None when the kernel
+/// would not say. Takes nothing.
+pub(crate) fn lock_state(fd: RawFd, byte: i64) -> Option<libc::c_int> {
     let mut fl = flock_at(libc::F_WRLCK, byte);
     // SAFETY: fl is a valid flock the kernel fills in.
     let r = unsafe { libc::fcntl(fd, libc::F_OFD_GETLK, &raw mut fl) };
-    if r == 0 {
-        libc::c_int::from(fl.l_type)
-    } else {
-        libc::F_UNLCK
-    }
+    (r == 0).then(|| libc::c_int::from(fl.l_type))
+}
+
+/// `lock_state`, with an unanswered question read as no lock.
+pub(crate) fn lock_held(fd: RawFd, byte: i64) -> libc::c_int {
+    lock_state(fd, byte).unwrap_or(libc::F_UNLCK)
 }
 
 fn cname(name: &str) -> Result<CString> {
@@ -797,6 +799,13 @@ mod tests {
         unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &raw mut now) };
         // SAFETY: a valid set.
         unsafe { libc::sigismember(&raw const now, signal) == 1 }
+    }
+
+    #[test]
+    fn a_lock_the_kernel_will_not_tell_of_is_unknown_and_reads_as_none_only_by_choice() {
+        // No such descriptor: the question fails.
+        assert_eq!(super::lock_state(-1, 0), None);
+        assert_eq!(super::lock_held(-1, 0), libc::F_UNLCK);
     }
 
     #[test]

@@ -219,7 +219,6 @@ typedef struct flux_schemas flux_schemas;
 // A CUDA stream declared on channels; NULL where a function takes one means a host channel.
 typedef struct flux_stream flux_stream;
 
-// Every pointer inside stays valid until `flux_topic_list_free`.
 typedef struct flux_topic_list flux_topic_list;
 
 // A subscription's hold on a signpost while it has no publisher.
@@ -328,8 +327,7 @@ typedef struct flux_fence_wait {
   uint64_t release_max_ns;
 } flux_fence_wait;
 
-// `attach`, `deliver_one`, `channel` required; the first two return 1 for attached or delivered,
-// 0 for not, negative for failed. `drop` runs once, on release or on a failed add.
+// Needs `attach`, `deliver_one` (1 done, 0 not, <0 failed), `channel`. `drop` runs exactly once.
 typedef struct flux_source {
   uint32_t size;
   void *ctx;
@@ -338,7 +336,7 @@ typedef struct flux_source {
   // NULL until attached and after an orphaned channel is dropped. Valid until the next call.
   const struct flux_channel *(*channel)(void *ctx);
   void (*drop)(void *ctx);
-  // Optional: while `channel` is NULL, the watch the last attach armed; else retried per tick.
+  // Optional: while `channel` is NULL, the watch the last attach armed. Without, 100 ms retries.
   const struct flux_watch *(*watch)(void *ctx);
   // The handle `flux_trace_endpoint_init` named this source's endpoint by, or NULL.
   const void *endpoint;
@@ -454,6 +452,8 @@ uint32_t flux_watch_epoch(const struct flux_watch *w);
 
 uint32_t flux_watch_arm(const struct flux_watch *w);
 
+uint32_t flux_watch_armed(const struct flux_watch *w);
+
 bool flux_watch_wait(const struct flux_watch *w, int64_t timeout_ns);
 
 // After a first success through `w`, starts at its publisher's oldest frame. `w` is not kept.
@@ -554,8 +554,7 @@ uint64_t flux_frame_ticket(const struct flux_frame *v);
 // The channel as trace events name it (`flux/trace.h`), NULL for an empty frame.
 const void *flux_frame_trace_channel(const struct flux_frame *v);
 
-// The frame's `header.stamp` in ns in `out`; false for a type without a top-level
-// `std_msgs/Header`, a frame too short or in device memory, a negative stamp, an empty frame.
+// The frame's `header.stamp` in ns in `out`; false if it has none in host memory, or it is < 0.
 bool flux_frame_stamp_ns(const struct flux_frame *v, uint64_t *out);
 
 // `CLOCK_MONOTONIC` at commit.
@@ -676,7 +675,7 @@ flux_status flux_executor_dispatch_yielding(struct flux_executor *ex,
                                             void *ctx,
                                             size_t *delivered);
 
-// Must never overlap a dispatch.
+// Must never overlap a dispatch. A source no word wakes for (an attached one) cuts it to 100 ms.
 flux_status flux_executor_wait_for_work(struct flux_executor *ex, int64_t timeout_ns);
 
 flux_status flux_executor_spin(struct flux_executor *ex, int64_t tick_ns);
@@ -725,8 +724,7 @@ flux_status flux_gpu_probe(int32_t device, struct flux_gpu_platform *out);
 // The sticky `CUresult` after which every GPU channel refuses until a restart; 0 while none.
 int32_t flux_gpu_wedged(void);
 
-// Every join's arguments are checked here; only one by key calls the rest. A negative timeout is
-// none.
+// Checks every join's arguments; only one by key calls the rest. A negative timeout is none.
 flux_status flux_join_create(size_t each,
                              size_t latest,
                              bool by_key,
@@ -736,19 +734,16 @@ flux_status flux_join_create(size_t each,
 
 void flux_join_free(struct flux_join *j);
 
-// Input `i` holds no frame, so its next one is to be taken and offered.
 bool flux_join_wants(const struct flux_join *j, size_t i);
 
 // False for a late frame, to be dropped: its set, or a later one, has run.
 bool flux_join_offer(struct flux_join *j, size_t i, uint64_t key, uint64_t publish_ns);
 
-// Whether a set is to run now. `up` says whether input `i` has a publisher, `probe` asking anew;
-// it does not call back into the join.
+// Whether a set runs now; `up` (must not call the join) says if input `i` has a publisher.
 bool flux_join_ready(struct flux_join *j, uint64_t now_ns, bool (*up)(void *ctx,
                                                                       size_t i,
                                                                       bool probe), void *ctx);
 
-// Input `i`'s frame is in the set `flux_join_ready` found.
 bool flux_join_in_set(const struct flux_join *j, size_t i);
 
 // The set's frames were moved out, or a join without a key ran.
@@ -756,7 +751,6 @@ void flux_join_ran(struct flux_join *j);
 
 void flux_join_no_key(const struct flux_join *j);
 
-// Any thread, also while another runs the join; each count is read alone.
 void flux_join_read_stats(const struct flux_join *j, struct flux_join_stats *out);
 
 // As `flux_source.due`.
@@ -770,7 +764,7 @@ void flux_announcement_free(struct flux_announcement *a);
 // A missing or unreadable channel reads as not live.
 flux_status flux_read_channel_stats(const char *signpost, struct flux_channel_stats *out);
 
-// Sorted by signpost. Free with `flux_topic_list_free`.
+// Sorted by signpost; every pointer inside stays valid until `flux_topic_list_free`.
 struct flux_topic_list *flux_enumerate_topics(void);
 
 size_t flux_topic_list_size(const struct flux_topic_list *l);

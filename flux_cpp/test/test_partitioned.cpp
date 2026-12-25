@@ -11,7 +11,12 @@
 
 #include <atomic>
 #include <chrono>
+#include <csignal>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iostream>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -46,6 +51,34 @@ auto threads() -> std::size_t
 {
   const std::filesystem::directory_iterator tasks("/proc/self/task");
   return static_cast<std::size_t>(std::distance(begin(tasks), end(tasks)));
+}
+
+// Each return from a blocking wait is one voluntary context switch of the waiting thread.
+auto wakeups(const std::string & tid) -> long
+{
+  std::ifstream f("/proc/self/task/" + tid + "/status");
+  const std::string key = "voluntary_ctxt_switches:";
+  for (std::string line; std::getline(f, line);) {
+    if (line.rfind(key, 0) == 0) {
+      return std::stol(line.substr(key.size()));
+    }
+  }
+  return -1;
+}
+
+// The threads of this process whose name starts with `prefix`.
+auto tasks_named(const std::string & prefix) -> std::vector<std::string>
+{
+  std::vector<std::string> found;
+  for (const auto & task : std::filesystem::directory_iterator("/proc/self/task")) {
+    std::ifstream comm(task.path() / "comm");
+    std::string name;
+    std::getline(comm, name);
+    if (name.rfind(prefix, 0) == 0) {
+      found.push_back(task.path().filename().string());
+    }
+  }
+  return found;
 }
 
 template <class P>
@@ -92,6 +125,7 @@ protected:
   public:
     explicit Spinning(flux::PartitionedExecutor & ex)
     : ex_(ex), t_([this] {
+        tid_ = gettid();
         try {
           ex_.spin();
         } catch (const std::exception & e) {
@@ -113,10 +147,22 @@ protected:
       }
       return error_;
     }
+    [[nodiscard]] auto tid() const -> std::string
+    {
+      const auto end = std::chrono::steady_clock::now() + 3s;
+      while (tid_ == 0) {
+        if (std::chrono::steady_clock::now() > end) {
+          throw std::runtime_error("the spinning thread had not started after 3 s");
+        }
+        std::this_thread::yield();
+      }
+      return std::to_string(tid_);
+    }
 
   private:
     flux::PartitionedExecutor & ex_;
     std::string error_;
+    std::atomic<pid_t> tid_{0};
     std::thread t_;
   };
 
@@ -214,6 +260,128 @@ TEST_F(Partitioned, AGroupCreatedWhileSpinningIsServed)
   auto timer = node_->create_wall_timer(5ms, [&] { ++ticks; }, late);
   EXPECT_TRUE(eventually([&] { return ticks > 0; }));
   EXPECT_EQ(spin.stop(), "");
+}
+
+// Every rclcpp node subscribes to /parameter_events, so a process making nodes on the same domain
+// gives an idle executor real work. The count is taken in a child on a domain of its own, which
+// _Exit leaves without unloading the rmw under its threads.
+template <class Body>
+void on_a_quiet_domain(const Body & body)
+{
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  const char * was = std::getenv("ROS_DOMAIN_ID");
+  const std::string saved = was != nullptr ? was : "";
+  setenv("ROS_DOMAIN_ID", std::to_string(101 + getpid() % 100).c_str(), 1);
+  EXPECT_EXIT(
+    {
+      alarm(20);
+      const bool ok = body();
+      std::cout.flush();
+      std::_Exit(ok ? 0 : 1);
+    },
+    ::testing::ExitedWithCode(0), "");
+  if (was != nullptr) {
+    setenv("ROS_DOMAIN_ID", saved.c_str(), 1);
+  } else {
+    unsetenv("ROS_DOMAIN_ID");
+  }
+}
+
+// A group's thread wakes for its own work alone. The thread that spins still looks for groups
+// their owners dropped once per tick: nothing tells of that.
+TEST_F(Partitioned, IdleGroupThreadsSleepUntilThereIsWork)
+{
+  on_a_quiet_domain([&] {
+    std::vector<rclcpp::Subscription<std_msgs::msg::String>::SharedPtr> subs;
+    std::vector<rclcpp::CallbackGroup::SharedPtr> groups;
+    subs.reserve(3);
+    groups.reserve(3);
+    for (int i = 0; i < 3; ++i) {
+      groups.push_back(
+        node_->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive, true));
+      rclcpp::SubscriptionOptions o;
+      o.callback_group = groups.back();
+      subs.push_back(node_->create_subscription<std_msgs::msg::String>(
+        topic("idle") + std::to_string(i), 10, [](const std_msgs::msg::String &) {}, o));
+    }
+    flux::PartitionedExecutor ex;
+    ex.add_node(node_);
+    Spinning spin(ex);
+    if (!eventually([&] { return tasks_named("flux-g").size() == 4; })) {
+      return false;
+    }
+    std::this_thread::sleep_for(300ms);
+    const auto group_threads = tasks_named("flux-g");
+    std::vector<long> before;
+    before.reserve(group_threads.size());
+    for (const auto & t : group_threads) {
+      before.push_back(wakeups(t));
+    }
+    const long spin_before = wakeups(spin.tid());
+    std::this_thread::sleep_for(2s);
+    bool ok = true;
+    for (std::size_t i = 0; i < group_threads.size(); ++i) {
+      const long n = wakeups(group_threads[i]) - before[i];
+      std::cout << "idle PartitionedExecutor group thread " << i << ": " << n << " wake-ups in 2 s"
+                << '\n';
+      ok = ok && n <= 2;
+    }
+    const long n = wakeups(spin.tid()) - spin_before;
+    std::cout << "idle PartitionedExecutor spinning thread: " << n << " wake-ups in 2 s" << '\n';
+    return ok && n <= 25 && spin.stop().empty();
+  });
+}
+
+TEST_F(Partitioned, AnEntityAddedToAServedGroupWhileSpinningRunsAtOnce)
+{
+  auto group = node_->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive, true);
+  flux::PartitionedExecutor ex;
+  ex.add_node(node_);
+  Spinning spin(ex);
+  ASSERT_TRUE(eventually([&] { return tasks_named("flux-g").size() == 2; }));
+  std::this_thread::sleep_for(150ms);
+  std::atomic<bool> ran{false};
+  const auto t0 = std::chrono::steady_clock::now();
+  auto timer = node_->create_wall_timer(2ms, [&] { ran = true; }, group);
+  ASSERT_TRUE(eventually([&] { return ran.load(); }));
+  const auto ms =
+    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0);
+  std::cout << "timer added to a served group while spinning: first run after " << ms.count()
+            << " ms\n";
+  EXPECT_LT(ms, 30ms);
+  EXPECT_EQ(spin.stop(), "");
+}
+
+// rclcpp's handler shuts the context down on SIGINT and SIGTERM; an idle spin ends with it.
+TEST_F(Partitioned, ASignalEndsAnIdleSpin)
+{
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  for (const int sig : {SIGINT, SIGTERM}) {
+    EXPECT_EXIT(
+      {
+        alarm(10);
+        {
+          flux::PartitionedExecutor ex;
+          ex.add_node(node_);
+          std::thread([sig] {
+            std::this_thread::sleep_for(200ms);
+            std::raise(sig);
+          }).detach();
+          const auto t0 = std::chrono::steady_clock::now();
+          ex.spin();
+          if (std::chrono::steady_clock::now() - t0 > 1s) {
+            std::exit(1);
+          }
+        }
+        a_.reset();
+        b_.reset();
+        node_.reset();
+        rclcpp::shutdown();
+        std::exit(0);
+      },
+      ::testing::ExitedWithCode(0), "")
+      << strsignal(sig);
+  }
 }
 
 TEST_F(Partitioned, AThreadStartHookRunsOnTheGroupsThread)

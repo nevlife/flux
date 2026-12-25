@@ -48,7 +48,6 @@ pub struct flux_topic_info {
     pub endpoint_count: usize,
 }
 
-/// Every pointer inside stays valid until `flux_topic_list_free`.
 pub struct flux_topic_list {
     _strings: Vec<CString>,
     _endpoints: Vec<Vec<flux_endpoint_info>>,
@@ -132,7 +131,7 @@ fn keep(strings: &mut Vec<CString>, s: &str) -> *const c_char {
     p
 }
 
-/// Sorted by signpost. Free with `flux_topic_list_free`.
+/// Sorted by signpost; every pointer inside stays valid until `flux_topic_list_free`.
 #[unsafe(no_mangle)]
 pub extern "C" fn flux_enumerate_topics() -> *mut flux_topic_list {
     let mut strings = Vec::new();

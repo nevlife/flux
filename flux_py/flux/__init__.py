@@ -102,6 +102,8 @@ DEFAULT_SLOT_COUNT = _flux.DEFAULT_SLOT_COUNT
 # Subscribing processes, not subscriptions; each adds a counter that every publish reads.
 DEFAULT_MAX_SUBSCRIBERS = _flux.DEFAULT_MAX_SUBSCRIBERS
 _TICK_NS = _flux.DEFAULT_TICK_NS
+# rclpy's SIGTERM handler wakes waits before the shutdown, which a wait begun in between misses.
+_ROS_LOOK_S = 1.0
 # What generated modules expect of flux._wire and the names they import; raised with any change
 # to those, so a module generated against another flux fails at import, not in a frame.
 _ADAPTER_ABI = 1
@@ -644,7 +646,7 @@ class Executor:
                 return
             if self._ros is not None:
                 if future is not None:
-                    future.add_done_callback(lambda _: self._ros.wake())
+                    future.add_done_callback(lambda _: self._ros.create_task(_nothing))
                 self._spin_with_ros(future, end)
             else:
                 if future is not None:
@@ -687,7 +689,7 @@ class Executor:
         try:
             while not self._stop and self._ros.context.ok() and not _over(future, end):
                 self._flux.dispatch_pending(_TURN_NS)
-                wait = _TICK_NS / 1e9
+                wait = _ROS_LOOK_S
                 if end is not None:
                     wait = max(0.0, min(wait, end - time.monotonic()))
                 try:
@@ -1037,7 +1039,7 @@ class _RosThread:
             if init is not None:
                 init()
             while not self._stop and self._ex.context.ok():
-                self._ex.spin_once(timeout_sec=_TICK_NS / 1e9)
+                self._ex.spin_once()
                 _flux._step_aside()
         except ExternalShutdownException:
             pass
@@ -1053,10 +1055,10 @@ class _RosThread:
     def is_current(self):
         return self._thread is threading.current_thread()
 
+    # A task: wake() only has the wait rebuilt.
     def cancel(self):
         self._stop = True
-        if self._ex.context.ok():
-            self._ex.wake()
+        self._ex.create_task(_nothing)
 
     def join(self):
         self._thread.join()
@@ -1067,6 +1069,10 @@ class _RosThread:
         # After its context is gone rclpy can no longer release the executor's guards.
         if self._ex.context.ok():
             self._ex.shutdown()
+
+
+def _nothing():
+    pass
 
 
 def _dispatch(ref, generation):

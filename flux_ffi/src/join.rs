@@ -22,8 +22,7 @@ pub struct flux_join_stats {
     pub no_key: u64,
 }
 
-/// Every join's arguments are checked here; only one by key calls the rest. A negative timeout is
-/// none.
+/// Checks every join's arguments; only one by key calls the rest. A negative timeout is none.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_join_create(
     each: usize,
@@ -61,7 +60,6 @@ unsafe fn counts<'a>(j: *const flux_join) -> &'a JoinCounts {
     unsafe { &(*j).counts }
 }
 
-/// Input `i` holds no frame, so its next one is to be taken and offered.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_join_wants(j: *const flux_join, i: usize) -> bool {
     // SAFETY: valid handle.
@@ -81,8 +79,7 @@ pub unsafe extern "C" fn flux_join_offer(
     j.offer(counts, i, key, publish_ns)
 }
 
-/// Whether a set is to run now. `up` says whether input `i` has a publisher, `probe` asking anew;
-/// it does not call back into the join.
+/// Whether a set runs now; `up` (must not call the join) says if input `i` has a publisher.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_join_ready(
     j: *mut flux_join,
@@ -96,7 +93,6 @@ pub unsafe extern "C" fn flux_join_ready(
     j.ready(now_ns, |i, probe| unsafe { up(ctx, i, probe) })
 }
 
-/// Input `i`'s frame is in the set `flux_join_ready` found.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_join_in_set(j: *const flux_join, i: usize) -> bool {
     // SAFETY: valid handle.
@@ -117,7 +113,6 @@ pub unsafe extern "C" fn flux_join_no_key(j: *const flux_join) {
     unsafe { counts(j) }.no_key();
 }
 
-/// Any thread, also while another runs the join; each count is read alone.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_join_read_stats(j: *const flux_join, out: *mut flux_join_stats) {
     // SAFETY: valid handle.

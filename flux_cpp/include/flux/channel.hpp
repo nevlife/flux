@@ -685,6 +685,8 @@ public:
   [[nodiscard]] auto epoch() const noexcept -> std::uint32_t { return flux_watch_epoch(w_); }
   // Notes the epoch now, for wait() and an executor to wait until it moves. Returns it.
   [[nodiscard]] auto arm() const noexcept -> std::uint32_t { return flux_watch_arm(w_); }
+  // What the last arm() or open saw.
+  [[nodiscard]] auto armed() const noexcept -> std::uint32_t { return flux_watch_armed(w_); }
   // False only on a timeout. A negative timeout waits forever.
   [[nodiscard]] auto wait(std::int64_t timeout_ns) const noexcept -> bool
   {

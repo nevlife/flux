@@ -131,8 +131,7 @@ impl Frame {
             if let Some(heap) = self.heap() {
                 let list = arena::blocks(data, Some(heap))?;
                 // A discrete GPU copies the host arena blocks to the device; registered host
-                // slots read them in place, and without a registration their fields have no
-                // device address.
+                // slots read them in place, and unregistered slots' fields have no device address.
                 let c = if self.sh.stages_to_device() {
                     self.sh
                         .copy_host_blocks(self.slot, self.ticket, heap, list)?

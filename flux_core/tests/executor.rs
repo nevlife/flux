@@ -626,6 +626,169 @@ fn a_source_with_no_publisher_yet_is_not_asked_on_every_pass() {
     assert!(took < 50, "first frame after {took} ms");
 }
 
+/// Answers its first attach with nothing while its publisher is up at an unchanged epoch, as a GPU
+/// attach does when the publisher's endpoint is busy, then attaches through its watch.
+struct NotReadyOnce {
+    watch: PublisherWatch,
+    ch: Option<Channel>,
+    asked: Arc<AtomicU32>,
+    delivered: Arc<AtomicU32>,
+}
+
+impl Source for NotReadyOnce {
+    fn attach(&mut self) -> Result<bool> {
+        if self.asked.fetch_add(1, Ordering::Relaxed) == 0 {
+            self.watch.arm();
+            return Ok(false);
+        }
+        match Channel::open_watched(
+            &self.watch,
+            NO_SCHEMA,
+            QoS::default(),
+            MemoryPolicy::default(),
+        ) {
+            Ok(ch) => self.ch = Some(ch),
+            Err(Error::NotReady(_)) => return Ok(false),
+            Err(e) => return Err(e),
+        }
+        Ok(true)
+    }
+
+    fn deliver_one(&mut self) -> Result<bool> {
+        let got = self.ch.as_mut().and_then(Channel::take).is_some();
+        self.delivered.fetch_add(u32::from(got), Ordering::Relaxed);
+        Ok(got)
+    }
+
+    fn channel(&self) -> Option<&Channel> {
+        self.ch.as_ref()
+    }
+
+    fn watch(&self) -> Option<&PublisherWatch> {
+        Some(&self.watch)
+    }
+}
+
+/// Nothing moves the epoch after an attach that failed with its publisher up, so the wait ends by
+/// itself once a look is due and the source is asked again.
+#[test]
+fn a_source_refused_while_its_publisher_is_up_is_asked_again_within_a_look() {
+    let f = Feed::new("notready_once");
+    let asked = Arc::new(AtomicU32::new(0));
+    let delivered = Arc::new(AtomicU32::new(0));
+    let mut ex = executor();
+    ex.add(
+        NotReadyOnce {
+            watch: PublisherWatch::open(&f.topic).unwrap(),
+            ch: None,
+            asked: Arc::clone(&asked),
+            delivered: Arc::clone(&delivered),
+        },
+        0,
+    )
+    .unwrap();
+    let handle = ex.handle();
+    let publish = f.publisher();
+    let took = thread::scope(|sc| {
+        let spin = sc.spawn(|| ex.spin(-1));
+        let t0 = Instant::now();
+        while delivered.load(Ordering::Relaxed) == 0 && ms_since(t0) < 2000 {
+            publish(1);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let took = ms_since(t0);
+        handle.stop();
+        spin.join().unwrap().unwrap();
+        took
+    });
+    assert!(asked.load(Ordering::Relaxed) >= 2, "asked only once");
+    assert!(took < 500, "first frame after {took} ms");
+}
+
+/// No word tells an attached source that its publisher died and another took its place, so the
+/// wait ends by itself once a look is due: a spin with no tick of its own still follows a restart.
+#[test]
+fn a_spin_with_no_tick_still_follows_a_restarted_publisher() {
+    let f = Feed::new("restart_notick");
+    let (s, st) = f.source(1);
+    let mut ex = executor();
+    ex.add(s, 0).unwrap();
+    let handle = ex.handle();
+    let publish = f.publisher();
+    let took = thread::scope(|sc| {
+        let spin = sc.spawn(|| ex.spin(-1));
+        publish(1);
+        let t0 = Instant::now();
+        while st.delivered() == 0 && ms_since(t0) < 2000 {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(st.last_id(), 1);
+        f.restart();
+        // Idle meanwhile: only a look finds the new segment.
+        thread::sleep(Duration::from_millis(150));
+        let t0 = Instant::now();
+        while st.last_id() != 2 && ms_since(t0) < 2000 {
+            publish(2);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let took = ms_since(t0);
+        handle.stop();
+        spin.join().unwrap().unwrap();
+        took
+    });
+    assert_eq!(st.last_id(), 2, "the restart was never noticed");
+    assert!(took < 500, "followed the restart after {took} ms");
+}
+
+/// A source waiting on a watch has a word that ends the wait, so an idle spin passes no more
+/// than its first time; one whose watch never saw a publisher is asked once a second.
+#[test]
+fn an_idle_spin_with_only_watched_sources_stays_asleep() {
+    let gone = signpost_name(&format!("/x{}_wentaway", std::process::id()), NO_SCHEMA).unwrap();
+    let never = signpost_name(&format!("/x{}_neverup2", std::process::id()), NO_SCHEMA).unwrap();
+    let watched = |topic: &str| WatchedSource {
+        watch: PublisherWatch::open(topic).unwrap(),
+        ch: None,
+        delivered: Arc::new(AtomicU32::new(0)),
+        asked: Arc::new(AtomicU32::new(0)),
+    };
+    for (topic, most) in [(&gone, 1), (&never, 3)] {
+        let source = watched(topic);
+        if topic == &gone {
+            // Its epoch stays on the signpost the watch holds.
+            drop(
+                Channel::create(
+                    topic,
+                    64,
+                    SLOTS,
+                    DEFAULT_MAX_SUBSCRIBERS,
+                    0,
+                    NO_SCHEMA,
+                    MemoryPolicy::default(),
+                )
+                .unwrap(),
+            );
+        }
+        let mut ex = executor();
+        ex.add(source, 0).unwrap();
+        let passes = Arc::new(AtomicU32::new(0));
+        let counted = Arc::clone(&passes);
+        ex.on_pass(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        });
+        let handle = ex.handle();
+        thread::scope(|sc| {
+            let spin = sc.spawn(|| ex.spin(-1));
+            thread::sleep(Duration::from_millis(1500));
+            handle.stop();
+            spin.join().unwrap().unwrap();
+        });
+        let n = passes.load(Ordering::Relaxed);
+        assert!(n <= most + 1, "{topic}: {n} passes in 1.5 s");
+    }
+}
+
 #[test]
 fn a_publish_from_another_thread_ends_the_wait() {
     let f = Feed::new("xthread");

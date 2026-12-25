@@ -13,6 +13,7 @@
 #include "sensor_msgs/flux/image_ros.hpp"
 #include <std_msgs/msg/string.hpp>
 
+#include <dlfcn.h>
 #include <gtest/gtest.h>
 #include <rcl/time.h>
 #include <unistd.h>
@@ -26,7 +27,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <functional>
 #include <future>
+#include <iostream>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -34,6 +38,7 @@
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 // Each endpoint_init call, recorded in place of libflux_ffi's (an executable's definition comes
@@ -56,6 +61,26 @@ extern "C" void flux_trace_endpoint_init(
   std::uint64_t fingerprint, std::int32_t role, std::int32_t lang)
 {
   endpoint_inits().push_back({endpoint, node, key, signpost, fingerprint, role, lang});
+}
+
+// Runs once, at the next flux_channel_slot_count call from libflux_cpp, which comes here first:
+// between an attach that turns out refused (too few slots) and its refusal.
+auto in_refusal_window() -> std::function<void()> &
+{
+  static std::function<void()> f;
+  return f;
+}
+
+extern "C" auto flux_channel_slot_count(const flux_channel * ch) -> std::uint32_t
+{
+  using Real = std::uint32_t (*)(const flux_channel *);
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): dlsym gives a function this way.
+  static const auto real = reinterpret_cast<Real>(dlsym(RTLD_NEXT, "flux_channel_slot_count"));
+  const std::uint32_t n = real(ch);
+  if (const auto f = std::exchange(in_refusal_window(), nullptr)) {
+    f();
+  }
+  return n;
 }
 
 // The frames traced as a join callback's inputs on this thread, since last asked.
@@ -106,6 +131,43 @@ auto eventually(P done, std::chrono::milliseconds limit = 2000ms) -> bool
   return true;
 }
 
+// Each return from a blocking wait is one voluntary context switch of the waiting thread.
+auto wakeups(pid_t tid) -> long
+{
+  std::ifstream f("/proc/self/task/" + std::to_string(tid) + "/status");
+  const std::string key = "voluntary_ctxt_switches:";
+  for (std::string line; std::getline(f, line);) {
+    if (line.rfind(key, 0) == 0) {
+      return std::stol(line.substr(key.size()));
+    }
+  }
+  return -1;
+}
+
+// How often `tid` woke over 2 s, once a spin that started just now has settled.
+auto idle_wakeups(pid_t tid) -> long
+{
+  std::this_thread::sleep_for(300ms);
+  const long before = wakeups(tid);
+  std::this_thread::sleep_for(2s);
+  return wakeups(tid) - before;
+}
+
+// From a call to the first time `ran` is set, with the spin left idle long enough before it that a
+// periodic wake-up would have to be waited for.
+template <class Make>
+auto first_run_after(Make make, const std::atomic<bool> & ran) -> std::chrono::milliseconds
+{
+  std::this_thread::sleep_for(150ms);
+  const auto t0 = std::chrono::steady_clock::now();
+  [[maybe_unused]] const auto made = make();
+  while (!ran && std::chrono::steady_clock::now() - t0 < 2s) {
+    std::this_thread::sleep_for(100us);
+  }
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+    std::chrono::steady_clock::now() - t0);
+}
+
 auto text(const flux::Frame & v) -> std::string
 {
   return std::string(static_cast<const char *>(v.data()), v.size());
@@ -136,7 +198,13 @@ protected:
   class Spinning
   {
   public:
-    explicit Spinning(flux::Executor & ex) : ex_(ex), t_([this] { ex_.spin(); }) {}
+    explicit Spinning(flux::Executor & ex)
+    : ex_(ex), t_([this] {
+        tid_ = gettid();
+        ex_.spin();
+      })
+    {
+    }
     Spinning(const Spinning &) = delete;
     auto operator=(const Spinning &) -> Spinning & = delete;
     Spinning(Spinning &&) = delete;
@@ -146,9 +214,21 @@ protected:
       ex_.cancel();
       t_.join();
     }
+    [[nodiscard]] auto tid() const -> pid_t
+    {
+      const auto end = std::chrono::steady_clock::now() + 3s;
+      while (tid_ == 0) {
+        if (std::chrono::steady_clock::now() > end) {
+          throw std::runtime_error("the spinning thread had not started after 3 s");
+        }
+        std::this_thread::yield();
+      }
+      return tid_;
+    }
 
   private:
     flux::Executor & ex_;
+    std::atomic<pid_t> tid_{0};
     std::thread t_;
   };
 
@@ -315,6 +395,29 @@ TEST_F(Ros, ATakeThePublisherRefusesIsEmptyAndSaysWhy)
   EXPECT_FALSE(sub.take());
   EXPECT_NE(sub.refusal().find("slots"), std::string::npos) << sub.refusal();
   EXPECT_FALSE(sub.take_blocking(std::chrono::nanoseconds(10'000'000)));
+}
+
+// The refusal keeps the epoch its attach armed, so a publisher that restarts between the refused
+// attempt and the refusal is tried, not left out until it restarts again.
+TEST_F(Ros, APublisherRestartingAsItsAttachIsRefusedIsTried)
+{
+  flux::Subscription sub(*node_, topic("refused_window"), flux::QoS{}, {}, {});
+  sub.require_publisher_slots(kSlots + 1);
+  std::optional<flux::Publisher> pub;
+  pub.emplace(*node_, topic("refused_window"), slots(kSlot, kSlots));
+  in_refusal_window() = [&] {
+    pub.reset();
+    pub.emplace(*node_, topic("refused_window"), slots(kSlot, kSlots + 1));
+  };
+  EXPECT_FALSE(sub.take());
+  EXPECT_FALSE(in_refusal_window()) << "no attach reached the window";
+  EXPECT_NE(sub.refusal().find("slots"), std::string::npos) << sub.refusal();
+  EXPECT_TRUE(eventually(
+    [&] {
+      (void)pub->publish("x", 1);
+      return static_cast<bool>(sub.take());
+    },
+    1000ms));
 }
 
 TEST_F(Ros, ASubscriptionInAGroupIsServedWithItsNode)
@@ -613,6 +716,238 @@ TEST_F(Ros, RosAndFluxShareOneSpin)
   const int before = ticks;
   std::this_thread::sleep_for(300ms);
   EXPECT_GE(ticks - before, 15);
+}
+
+// Every rclcpp node subscribes to /parameter_events, so a process making nodes on the same domain
+// gives an idle executor real work. The count is taken in a child on a domain of its own, which
+// _Exit leaves without unloading the rmw under its threads.
+template <class Body>
+void on_a_quiet_domain(const Body & body)
+{
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  const char * was = std::getenv("ROS_DOMAIN_ID");
+  const std::string saved = was != nullptr ? was : "";
+  setenv("ROS_DOMAIN_ID", std::to_string(101 + getpid() % 100).c_str(), 1);
+  EXPECT_EXIT(
+    {
+      alarm(20);
+      const bool ok = body();
+      std::cout.flush();
+      std::_Exit(ok ? 0 : 1);
+    },
+    ::testing::ExitedWithCode(0), "");
+  if (was != nullptr) {
+    setenv("ROS_DOMAIN_ID", saved.c_str(), 1);
+  } else {
+    unsetenv("ROS_DOMAIN_ID");
+  }
+}
+
+// ROS entities wake the executor through their ready hooks, and nothing else does while idle.
+TEST_F(Ros, AnIdleExecutorSleepsUntilThereIsWork)
+{
+  on_a_quiet_domain([&] {
+    std::atomic<int> msgs{0};
+    auto ros_sub = node_->create_subscription<std_msgs::msg::String>(
+      topic("idle"), 10, [&](const std_msgs::msg::String &) { ++msgs; });
+    auto ros_pub = node_->create_publisher<std_msgs::msg::String>(topic("idle"), 10);
+    ex_->add_node(node_);
+    std::optional<Spinning> spin;
+    spin.emplace(*ex_);
+    const long n = idle_wakeups(spin->tid());
+    std::cout << "idle flux::Executor, one node: " << n << " wake-ups in 2 s\n";
+    ros_pub->publish(std_msgs::msg::String());
+    const bool got = eventually([&] { return msgs == 1; });
+    const auto t0 = std::chrono::steady_clock::now();
+    spin.reset();
+    const auto stop = std::chrono::steady_clock::now() - t0;
+    std::cout << "message " << (got ? "came" : "lost") << ", stopped after "
+              << std::chrono::duration_cast<std::chrono::microseconds>(stop).count() << " us"
+              << '\n';
+    return n <= 2 && got && stop < 50ms;
+  });
+}
+
+// An attached subscription is still looked at once per tick: no word tells of a publisher that
+// died and came back.
+TEST_F(Ros, AnIdleExecutorLooksAtAnAttachedSubscriptionOncePerTick)
+{
+  on_a_quiet_domain([&] {
+    flux::Publisher pub(*node_, topic("idle_flux"), slots(kSlot, kSlots));
+    flux::Subscription sub(*node_, topic("idle_flux"), 4, [](const flux::Frame &) {}, {});
+    ex_->add(sub);
+    ex_->add_node(node_);
+    const Spinning spin{*ex_};
+    const long n = idle_wakeups(spin.tid());
+    std::cout << "idle flux::Executor, one node and an attached subscription: " << n << " in 2 s"
+              << '\n';
+    return n <= 25;
+  });
+}
+
+// A subscription its live publisher refused may be tried again without a new epoch, so it is looked
+// at once per tick; once that publisher is gone, only a new one can change the answer.
+TEST_F(Ros, AnIdleExecutorLooksAtARefusedSubscriptionOnlyWhileItsPublisherIsUp)
+{
+  on_a_quiet_domain([&] {
+    flux::Subscription sub(*node_, topic("idle_refused"), 4, [](const flux::Frame &) {}, {});
+    sub.require_publisher_slots(kSlots + 1);
+    std::optional<flux::Publisher> pub;
+    pub.emplace(*node_, topic("idle_refused"), slots(kSlot, kSlots));
+    ex_->add(sub);
+    const Spinning spin{*ex_};
+    const long up = idle_wakeups(spin.tid());
+    pub.reset();
+    const long gone = idle_wakeups(spin.tid());
+    std::cout << "idle flux::Executor, a refused subscription: " << up
+              << " in 2 s with its publisher up, " << gone << " once it is gone\n";
+    return up <= 25 && gone <= 2;
+  });
+}
+
+TEST_F(Ros, ATimerCreatedWhileSpinningRunsWithinItsPeriod)
+{
+  ex_->add_node(node_);
+  const Spinning spin{*ex_};
+  std::atomic<bool> ran{false};
+  const auto ms =
+    first_run_after([&] { return node_->create_wall_timer(2ms, [&] { ran = true; }); }, ran);
+  std::cout << "timer created while spinning: first run after " << ms.count() << " ms\n";
+  EXPECT_LT(ms, 30ms);
+}
+
+TEST_F(Ros, AGroupCreatedWhileSpinningIsServedAtOnce)
+{
+  ex_->add_node(node_);
+  const Spinning spin{*ex_};
+  std::atomic<bool> ran{false};
+  rclcpp::CallbackGroup::SharedPtr group;
+  const auto ms = first_run_after(
+    [&] {
+      group = node_->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive, true);
+      return node_->create_wall_timer(2ms, [&] { ran = true; }, group);
+    },
+    ran);
+  std::cout << "group created while spinning: first run after " << ms.count() << " ms\n";
+  EXPECT_LT(ms, 30ms);
+}
+
+TEST_F(Ros, ANodeAddedWhileSpinningIsServedAtOnce)
+{
+  const Spinning spin{*ex_};
+  auto other = std::make_shared<rclcpp::Node>("flux_test_added");
+  std::atomic<bool> ran{false};
+  auto timer = other->create_wall_timer(2ms, [&] { ran = true; });
+  const auto ms = first_run_after(
+    [&] {
+      ex_->add_node(other);
+      return 0;
+    },
+    ran);
+  std::cout << "node added while spinning: first run after " << ms.count() << " ms\n";
+  EXPECT_LT(ms, 30ms);
+  ex_->remove_node(other);
+}
+
+TEST_F(Ros, ASubscriptionPutInAGroupWhileSpinningIsServedAtOnce)
+{
+  flux::Publisher pub(*node_, topic("member_late"), slots(kSlot, kSlots));
+  std::atomic<bool> ran{false};
+  // Outlives the executor that finds it, as add() asks.
+  std::optional<flux::Subscription> later;
+  ex_->add_node(node_);
+  const Spinning spin{*ex_};
+  std::this_thread::sleep_for(150ms);
+  const auto t0 = std::chrono::steady_clock::now();
+  later.emplace(
+    *node_, topic("member_late"), 4, [&](const flux::Frame &) { ran = true; },
+    flux::SubscriptionOptions());
+  later->add_to_callback_group(*node_);
+  // Republished until one lands after the attach.
+  ASSERT_TRUE(eventually([&] {
+    (void)pub.publish("x", 1);
+    return ran.load();
+  }));
+  const auto ms =
+    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0);
+  std::cout << "subscription put in a group while spinning: first frame after " << ms.count()
+            << " ms\n";
+  EXPECT_LT(ms, 30ms);
+}
+
+// The message comes once, so the pass its hook starts must run it, and not only find the
+// subscription for rclcpp's next wait set.
+TEST_F(Ros, ARosSubscriptionMadeWhileSpinningGetsAMessageSentOnce)
+{
+  auto ros_pub = node_->create_publisher<std_msgs::msg::String>(topic("made_late"), 10);
+  ex_->add_node(node_);
+  const Spinning spin{*ex_};
+  std::this_thread::sleep_for(150ms);
+  std::atomic<int> got{0};
+  auto ros_sub = node_->create_subscription<std_msgs::msg::String>(
+    topic("made_late"), 10, [&](const std_msgs::msg::String &) { ++got; });
+  ASSERT_TRUE(eventually([&] { return ros_pub->get_subscription_count() == 1; }));
+  std::this_thread::sleep_for(150ms);
+  ros_pub->publish(std_msgs::msg::String());
+  EXPECT_TRUE(eventually([&] { return got == 1; }, 1000ms));
+}
+
+TEST_F(Ros, ACanceledTimerResetWhileIdleRunsWithinItsPeriod)
+{
+  std::atomic<bool> ran{false};
+  auto timer = node_->create_wall_timer(2ms, [&] { ran = true; });
+  timer->cancel();
+  ex_->add_node(node_);
+  const Spinning spin{*ex_};
+  const auto ms = first_run_after(
+    [&] {
+      timer->reset();
+      return 0;
+    },
+    ran);
+  std::cout << "canceled timer reset while idle: first run after " << ms.count() << " ms" << '\n';
+  EXPECT_LT(ms, 30ms);
+}
+
+TEST_F(Ros, AFutureCompletedOnAnotherThreadEndsTheSpinWithinATick)
+{
+  ex_->add_node(node_);
+  std::promise<void> done;
+  std::thread t([&] {
+    std::this_thread::sleep_for(150ms);
+    done.set_value();
+  });
+  const auto t0 = std::chrono::steady_clock::now();
+  EXPECT_EQ(
+    ex_->spin_until_future_complete(done.get_future(), 5s), rclcpp::FutureReturnCode::SUCCESS);
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, 400ms);
+  t.join();
+}
+
+// rclcpp's handler shuts the context down on SIGINT and SIGTERM; an idle spin ends with it.
+TEST_F(Ros, ASignalEndsAnIdleSpin)
+{
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  for (const int sig : {SIGINT, SIGTERM}) {
+    EXPECT_EXIT(
+      {
+        alarm(10);
+        ex_->add_node(node_);
+        std::thread([sig] {
+          std::this_thread::sleep_for(200ms);
+          std::raise(sig);
+        }).detach();
+        const auto t0 = std::chrono::steady_clock::now();
+        ex_->spin();
+        const bool prompt = std::chrono::steady_clock::now() - t0 < 1s;
+        ex_.reset();
+        node_.reset();
+        rclcpp::shutdown();
+        std::exit(prompt ? 0 : 1);
+      },
+      ::testing::ExitedWithCode(0), "")
+      << strsignal(sig);
+  }
 }
 
 TEST_F(Ros, OverloadedRosWorkDoesNotStarveFlux)

@@ -245,8 +245,10 @@ void PartitionedExecutor::spin()
       }
       check_sync_groups();
     }
+    // A group's thread wakes for its own work alone. This one looks every kPollNs for groups to
+    // start and end: nothing tells of a group its owners dropped, and new ones wait for it too.
     while (!stop_ && !failed() && rclcpp::ok(context_)) {
-      waiter_.wait_for_work(detail::kRescanNs);
+      waiter_.wait_for_work(detail::kPollNs);
       rescan();
     }
   } catch (...) {

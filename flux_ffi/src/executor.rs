@@ -11,8 +11,7 @@ use crate::status::{flux_status, status};
 /// 0 is success; anything else ends the spin with `FLUX_CALLBACK`.
 pub type flux_hook = Option<unsafe extern "C" fn(ctx: *mut c_void) -> i32>;
 
-/// `attach`, `deliver_one`, `channel` required; the first two return 1 for attached or delivered,
-/// 0 for not, negative for failed. `drop` runs once, on release or on a failed add.
+/// Needs `attach`, `deliver_one` (1 done, 0 not, <0 failed), `channel`. `drop` runs exactly once.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct flux_source {
@@ -23,7 +22,7 @@ pub struct flux_source {
     /// NULL until attached and after an orphaned channel is dropped. Valid until the next call.
     pub channel: Option<unsafe extern "C" fn(ctx: *mut c_void) -> *const flux_channel>,
     pub drop: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
-    /// Optional: while `channel` is NULL, the watch the last attach armed; else retried per tick.
+    /// Optional: while `channel` is NULL, the watch the last attach armed. Without, 100 ms retries.
     pub watch: Option<unsafe extern "C" fn(ctx: *mut c_void) -> *const flux_watch>,
     /// The handle `flux_trace_endpoint_init` named this source's endpoint by, or NULL.
     pub endpoint: *const c_void,
@@ -305,7 +304,7 @@ pub unsafe extern "C" fn flux_executor_dispatch_yielding(
     status(r.map(|n| unsafe { write(delivered, n) }))
 }
 
-/// Must never overlap a dispatch.
+/// Must never overlap a dispatch. A source no word wakes for (an attached one) cuts it to 100 ms.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_executor_wait_for_work(
     ex: *mut flux_executor,

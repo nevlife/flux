@@ -359,17 +359,19 @@ import flux
 rclpy.init()
 node = rclpy.create_node("flux_spin_child")
 sub = flux.Subscription(node, sys.argv[2], callback=print)
-if sys.argv[1] == "partitioned":
+if sys.argv[1].startswith("partitioned"):
     ex = flux.PartitionedExecutor()
     ex.add(sub, MutuallyExclusiveCallbackGroup())
 else:
     ex = flux.Executor()
     ex.add(sub)
+if sys.argv[1].endswith("node"):
+    ex.add_node(node)
 """
 
 
-@pytest.mark.parametrize("kind", ["executor", "partitioned"])
-def test_sigterm_ends_a_flux_only_spin(kind):
+@pytest.mark.parametrize("kind", ["executor", "partitioned", "executor_node", "partitioned_node"])
+def test_sigterm_ends_a_spin(kind):
     # rclpy's SIGTERM handler shuts the context down without running its on_shutdown callbacks.
     code = SPIN + 'print("ready", flush=True)\nex.spin()\nprint("returned", flush=True)\n'
     p = subprocess.Popen(
@@ -378,13 +380,15 @@ def test_sigterm_ends_a_flux_only_spin(kind):
         text=True,
     )
     assert p.stdout.readline() == "ready\n"
-    time.sleep(0.2)
+    time.sleep(0.5)
     p.send_signal(signal.SIGTERM)
+    sent = time.monotonic()
     try:
         out, _ = p.communicate(timeout=5)
     finally:
         p.kill()
     assert p.returncode == 0 and out == "returned\n"
+    assert time.monotonic() - sent < 2.0
 
 
 SERVE = """
@@ -985,3 +989,118 @@ def test_remove_node_stops_its_ros_callbacks_while_spinning_and_keeps_the_flux_o
     never.destroy_node()
     assert seen > 0 and len(ticks) == seen
     assert len(got) == 1
+
+
+def wakeups(tid):
+    """Each return from a blocking wait is one voluntary context switch of the waiting thread."""
+    with open(f"/proc/self/task/{tid}/status") as f:
+        for line in f:
+            if line.startswith("voluntary_ctxt_switches:"):
+                return int(line.split()[1])
+    return -1
+
+
+def idle_wakeups(threads):
+    """How often each of {name: native id} woke over 2 s, once a spin started just now settled."""
+    time.sleep(0.3)
+    before = {name: wakeups(tid) for name, tid in threads.items()}
+    time.sleep(2.0)
+    return {name: wakeups(tid) - before[name] for name, tid in threads.items()}
+
+
+class Spinning:
+    def __init__(self, ex):
+        self.ex = ex
+        self.tid = None
+        self.thread = threading.Thread(target=self._run)
+        self.thread.start()
+        assert eventually_true(lambda: self.tid is not None), "the spin thread had not started"
+
+    def _run(self):
+        self.tid = threading.get_native_id()
+        self.ex.spin()
+
+    def stop(self):
+        self.ex.cancel()
+        self.thread.join()
+
+
+def eventually_true(done, limit=3.0):
+    end = time.monotonic() + limit
+    while not done() and time.monotonic() < end:
+        time.sleep(0.001)
+    return done()
+
+
+def kernel_ids(*names, limit=3.0):
+    """{name: kernel thread id} of the threads with these names, once every one has started."""
+    end = time.monotonic() + limit
+    while True:
+        ids = {
+            t.name: t.native_id
+            for t in threading.enumerate()
+            if t.name in names and t.native_id is not None
+        }
+        if len(ids) == len(names) or time.monotonic() >= end:
+            break
+        time.sleep(0.001)
+    missing = sorted(set(names) - set(ids))
+    assert not missing, f"threads {missing} had not started after {limit} s"
+    return ids
+
+
+def quiet_context():
+    """Every rclpy node subscribes to /parameter_events, so a process making nodes on the same
+    domain gives an idle executor real work: a wake-up count is taken on a domain of its own."""
+    ctx = rclpy.Context()
+    rclpy.init(context=ctx, domain_id=101 + os.getpid() % 100)
+    return ctx
+
+
+def test_an_idle_spin_with_a_node_sleeps_until_there_is_work():
+    ctx = quiet_context()
+    idle = Node("flux_idle", context=ctx)
+    got = []
+    idle.create_subscription(String, topic("idle"), lambda m: got.append(1), 10)
+    pub = idle.create_publisher(String, topic("idle"), 10)
+    ex = flux.Executor()
+    ex.add_node(idle)
+    s = Spinning(ex)
+    try:
+        counts = idle_wakeups({"spin": s.tid, **kernel_ids("flux-bridge", "flux-post")})
+        print(f"idle flux.Executor with an rclpy node, wake-ups in 2 s: {counts}")
+        # The spin thread's rclpy wait still ends once a second (flux._ROS_LOOK_S).
+        assert counts["spin"] <= 6 and counts["flux-bridge"] <= 2 and counts["flux-post"] <= 2, (
+            counts
+        )
+        pub.publish(String())
+        assert eventually_true(lambda: got == [1])
+        # Made while idle: the node wakes its rclpy executor.
+        ran = []
+        t0 = time.monotonic()
+        timer = idle.create_timer(0.002, lambda: ran.append(time.monotonic()))
+        assert eventually_true(lambda: ran)
+        print(f"timer made while idle: first run after {(ran[0] - t0) * 1000:.1f} ms")
+        assert ran[0] - t0 < 0.03
+        idle.destroy_timer(timer)
+    finally:
+        t0 = time.monotonic()
+        s.stop()
+        stopped = time.monotonic() - t0
+        ex.remove_node(idle)
+        idle.destroy_node()
+        rclpy.shutdown(context=ctx)
+    assert stopped < 0.05
+
+
+def test_an_idle_flux_only_spin_still_ticks_for_signals_and_its_context(node):
+    # Ctrl-C and a context that rclpy's SIGTERM handler shut down are seen at the next tick.
+    ex = flux.Executor()
+    ex.add(flux.Subscription(node, topic("idle_flux_only"), callback=print))
+    s = Spinning(ex)
+    try:
+        counts = idle_wakeups({"spin": s.tid})
+    finally:
+        s.stop()
+    print(f"idle flux-only flux.Executor, wake-ups in 2 s: {counts}")
+    assert counts["spin"] <= 25

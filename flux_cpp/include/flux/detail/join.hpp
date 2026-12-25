@@ -94,8 +94,7 @@ public:
     join_.reset(j, flux_join_free);
   }
 
-  // `take(i)` takes a frame of input i and offers it; false when there was none. Bounded, as a
-  // late publisher faster than the takes would keep it going.
+  // `take(i)` takes a frame of input i and offers it; false when there was none. Bounded.
   template <class Take>
   void fill(const Take & take)
   {
