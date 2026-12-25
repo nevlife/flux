@@ -42,7 +42,7 @@ DDS(Fast DDS, CycloneDDS)는 reliable을 요청하는 구독자를 best-effort �
 | --- | --- | --- |
 | `--qos-reliability` | `best_effort` | `reliable`이면 DDS가 발행자의 history(`--qos-depth`개)에 남은 메시지 중 구독자가 받지 못한 것을 다시 보낸다. 느리거나 멈춘 구독자 때문에 DDS 발행이 늦어져도 flux 발행자는 기다리지 않는다. relay는 view를 반납한 뒤 DDS로 발행하므로 그동안 슬롯을 점유하지 않는다. 그동안 들어온 프레임은 relay의 flux 구독 depth만큼 남고, 더 오래된 프레임은 중계하지 않는다. 늦어지는 것은 그 relay뿐이고 다른 채널의 relay는 각자 스레드에서 발행한다 |
 | `--qos-durability` | `volatile` | `transient_local`이면 relay의 DDS 발행자가 마지막으로 중계한 메시지 `--qos-depth`개를 보관하고, 나중에 들어온 transient_local 구독자에게 먼저 보낸다. Fast DDS와 CycloneDDS에서는 `--qos-reliability reliable`도 함께 줘야 보관한 메시지가 전달된다. Fast DDS는 그때도 best-effort로 구독한 구독자에게는 보관한 메시지를 보내지 않는다. rmw_zenoh는 reliability와 관계없이 보낸다. 보관은 relay가 있는 동안만이다. 구독자가 모두 사라지면 다음 poll에서 relay가 멈추고 보관한 메시지도 사라진다. relay의 flux 구독은 volatile이므로 relay가 생기기 전에 발행된 프레임은 중계하지 않는다 |
-| `--qos-depth` | 1 | DDS 발행자의 history depth(KEEP_LAST)이고, relay의 flux 구독 depth다. 1부터 2147483647까지 받는다. `max_borrow`는 1 그대로라서 depth를 늘려도 발행자의 슬롯을 더 점유하지 않는다. `transient_local`이면 relay마다 depth에 메시지 크기를 곱한 만큼 bridge의 메모리를 쓴다(1 MiB 메시지에 depth 1000이면 약 1 GiB). relay가 멈추면 이 메모리는 반환된다 |
+| `--qos-depth` | 1 | DDS 발행자의 history depth(KEEP_LAST)이고, relay의 flux 구독 depth다. 1부터 1000까지 받는다. 상한을 둔 것은 `transient_local` relay가 보관하는 메시지가 bridge의 메모리를 쓰기 때문이다. `max_borrow`는 1 그대로라서 depth를 늘려도 발행자의 슬롯을 더 점유하지 않는다. `transient_local`이면 relay마다 depth에 메시지 크기를 곱한 만큼 bridge의 메모리를 쓴다(1 MiB 메시지에 depth 1000이면 약 1 GiB). relay가 멈추면 이 메모리는 반환된다 |
 
 ### ros2 topic 하위 명령
 

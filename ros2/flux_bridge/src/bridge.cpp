@@ -23,7 +23,6 @@
 #include <cstdint>
 #include <iostream>
 #include <iterator>
-#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -52,7 +51,7 @@ constexpr const char * kUsage =
   "  --qos-reliability R   reliability of every relay's DDS publisher (default: best_effort)\n"
   "  --qos-durability D    durability of every relay's DDS publisher (default: volatile)\n"
   "  --qos-depth N         history depth of every relay's DDS publisher, and the frames its\n"
-  "                        flux subscription may fall behind (default: 1)\n";
+  "                        flux subscription may fall behind, 1 to 1000 (default: 1)\n";
 
 // Global: a signal handler reaches nothing else.
 std::atomic<bool> g_stop{false};  // NOLINT(*-avoid-non-const-global-variables)
@@ -337,7 +336,11 @@ auto invalid_choice(std::string_view option, const std::string & text, std::stri
     std::string(choices) + ")");
 }
 
-// A decimal whole number from 1 to the largest history depth DDS takes (a 32-bit signed int).
+// A transient_local relay keeps depth messages in the bridge's memory: 1 MiB messages at 1000 hold
+// about 1 GiB.
+constexpr std::int64_t kMaxDepth = 1000;
+
+// A decimal whole number from 1 to kMaxDepth.
 auto depth_of(const std::string & text) -> std::size_t
 {
   std::int64_t v = 0;
@@ -346,13 +349,9 @@ auto depth_of(const std::string & text) -> std::size_t
   if (text.empty() || ec == std::errc::invalid_argument || at != end) {
     throw std::invalid_argument("argument --qos-depth: Expects an integer");
   }
-  if (ec == std::errc::result_out_of_range || v > std::numeric_limits<std::int32_t>::max()) {
+  if (ec == std::errc::result_out_of_range || v < 1 || v > kMaxDepth) {
     throw std::invalid_argument(
-      "argument --qos-depth: Value must be at most " +
-      std::to_string(std::numeric_limits<std::int32_t>::max()));
-  }
-  if (v <= 0) {
-    throw std::invalid_argument("argument --qos-depth: Value must be positive");
+      "argument --qos-depth: Value must be from 1 to " + std::to_string(kMaxDepth));
   }
   return static_cast<std::size_t>(v);
 }
