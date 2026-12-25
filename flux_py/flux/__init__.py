@@ -917,10 +917,18 @@ class PartitionedExecutor:
             with self._lock:
                 self._node_threads = {}
                 self._spawned = 0
-                for node in self._nodes:
-                    self._spawn(node)
+            # The nodes added before spin() get their threads once the group threads serve. Beside a
+            # busy node thread, a thread that waits for the GIL outside flux code (its start, its
+            # hooks) can wait for seconds: the node thread lets in only the waits flux code counts
+            # (_step_aside).
             for c in groups:
                 c.start()
+            for c in groups:
+                c.wait_serving()
+            with self._lock:
+                for node in self._nodes:
+                    if id(node) not in self._node_threads:
+                        self._spawn(node)
             while not self._stop and self._failure is None and self._contexts_ok():
                 self._wake.wait(_TICK_NS / 1e9)
                 self._wake.clear()
@@ -1046,6 +1054,7 @@ class _FluxThread:
         self._thread = threading.Thread(
             target=self._run, args=(owner, group, every, init, make), name=name, daemon=True
         )
+        self._serving = threading.Event()
 
     # As flux::PartitionedExecutor: the hook asked of `make`, then the hook for every thread,
     # then the group's own.
@@ -1057,12 +1066,19 @@ class _FluxThread:
                 every(None, group)
             if init is not None:
                 init()
+            self._serving.set()
             self._ex.serve()
         except BaseException as e:  # noqa: B036 handed to the spinning thread
             owner._fail(e)
+        finally:
+            self._serving.set()
 
     def start(self):
         self._thread.start()
+
+    # Until the thread serves or has failed.
+    def wait_serving(self):
+        self._serving.wait()
 
     def cancel(self):
         self._ex.cancel()
