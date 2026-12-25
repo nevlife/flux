@@ -1093,6 +1093,8 @@ impl ChannelShared {
         let sl = self.seg.slot(s);
         // SAFETY: the slot is claimed, so no reader holds or reads this meta.
         unsafe { sl.meta.get().write(*meta) };
+        // While claimed: once the ticket is out, the next claim may rewrite the payload.
+        let stamp = self.stamp(s, meta.nbytes).unwrap_or(0);
         let ticket = self.next_ticket.fetch_add(1, Ordering::Relaxed);
         let now = sys::monotonic_ns();
         sl.publish_ns.store(now, Ordering::Relaxed);
@@ -1123,7 +1125,7 @@ impl ChannelShared {
             s,
             meta.nbytes,
             i32::from(woke),
-            self.stamp(s, meta.nbytes).unwrap_or(0),
+            stamp,
         ));
         if woke {
             sys::futex_wake(&ctrl.wakeup);

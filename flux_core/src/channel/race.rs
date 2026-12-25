@@ -6,8 +6,8 @@
 #![allow(clippy::disallowed_types, reason = "a test")]
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 
 use super::{Channel, ChannelShared, Published};
 use crate::executor::Control;
@@ -205,4 +205,52 @@ fn a_take_finds_every_frame_through_the_index() {
         }
         assert_eq!(sub.lost(), 0);
     });
+}
+
+/// A loan committed off the publisher's thread: once its ticket is out the publisher may claim the
+/// slot again, so the commit's trace stamp must come from the bytes it committed. The subscriber
+/// holds the other slot, so the claim can only take the slot being committed.
+#[test]
+fn a_commit_reads_its_stamp_before_the_slot_is_claimed_again() {
+    // `header.stamp` at byte 0: sec, then nanosec, each the byte `b` four times.
+    let stamp = |b: u8| {
+        let half = u64::from(u32::from_le_bytes([b; 4]));
+        half * 1_000_000_000 + half
+    };
+    let sh = Arc::new(ChannelShared::new(
+        Arc::new(Segment::create_heap(u32::try_from(SLOT).unwrap(), 2, 0, 0).unwrap()),
+        0,
+    ));
+    let mut publisher = Channel::with_shared(Arc::clone(&sh), MemoryPolicy::default());
+    let mut sub = Channel::with_shared(sh, MemoryPolicy::default());
+    assert_eq!(publisher.publish(&[1; SLOT]), Published::Ok);
+    let held = sub.take().unwrap();
+    let mut loan = publisher.loan().unwrap();
+    loan.data_mut().fill(2);
+    let (at_tx, at_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let committer = std::thread::spawn(move || {
+        super::shared::BEFORE_LATEST.set(Some(Box::new(move || {
+            at_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+        })));
+        assert_eq!(loan.commit_len(SLOT), Published::Ok);
+        crate::trace::drain()
+    });
+    at_rx.recv().unwrap(); // the ticket is out
+    let mut next = publisher.loan().unwrap();
+    // Before the go, so a late read sees 3 in every run; after it, so Miri sees the two overlap.
+    next.data_mut().fill(3);
+    go_tx.send(()).unwrap();
+    next.data_mut().fill(3);
+    let commits: Vec<u64> = committer
+        .join()
+        .unwrap()
+        .into_iter()
+        .filter(|(n, _)| *n == "commit")
+        .map(|(_, a)| *a.last().unwrap())
+        .collect();
+    assert_eq!(commits, [stamp(2)], "a stamp read after the commit");
+    assert_eq!(next.commit_len(SLOT), Published::Ok);
+    drop(held);
 }
