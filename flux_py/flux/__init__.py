@@ -251,44 +251,93 @@ def _qos(qos):
 
 def _start_mirror(publisher, node, qos):
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-    from rosidl_runtime_py.utilities import get_message
 
-    if qos is None:
-        qos = QoSProfile(
-            depth=1, reliability=ReliabilityPolicy.BEST_EFFORT, durability=DurabilityPolicy.VOLATILE
-        )
-    elif isinstance(qos, int):
+    if isinstance(qos, int):
         qos = QoSProfile(depth=qos)
-    mirror = _flux._RosMirror(
-        publisher, publisher.signpost_name, publisher._fingerprint, depth=max(1, qos.depth)
-    )
-    ros_pub = node.create_publisher(get_message(mirror.ros_type), publisher.topic_name, qos)
+    if qos is None:
+        policy = {}
+    else:
+        policy = {
+            "reliable": qos.reliability == ReliabilityPolicy.RELIABLE,
+            "transient_local": qos.durability == DurabilityPolicy.TRANSIENT_LOCAL,
+            "depth": max(1, qos.depth),
+        }
+    relay = _flux._RosMirror(publisher, publisher.signpost_name, publisher._fingerprint, **policy)
+    mirror = _Mirror(node, relay, publisher.topic_name, qos)
+    # The rclpy publisher exists from here on, so flux_bridge leaves the topic to the mirror.
+    mirror.look()
     stop = threading.Event()
     # The thread holds the mirror, not the publisher, so dropping the publisher stops it.
     weakref.finalize(publisher, stop.set)
     threading.Thread(
         target=_mirror,
-        args=(mirror, ros_pub, stop, node.get_logger()),
+        args=(mirror, stop, node.get_logger()),
         name=f"flux mirror {publisher.topic_name}",
         daemon=True,
     ).start()
 
 
-def _mirror(mirror, ros_pub, stop, logger):
+class _Mirror:
+    """The graph and the rclpy publisher of a mirror. The rules are _RosMirror's, shared with the
+    C++ mirror and flux_bridge: what it offers, when it reads, when it is made again."""
+
+    def __init__(self, node, relay, topic, qos):
+        from rosidl_runtime_py.utilities import get_message
+
+        self.node, self.relay, self.topic, self.qos = node, relay, topic, qos
+        self.msg_type = get_message(relay.ros_type)
+        self.ros_pub = None
+
+    def look(self):
+        from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+
+        asked = [
+            (
+                i.qos_profile.reliability == ReliabilityPolicy.RELIABLE,
+                i.qos_profile.durability == DurabilityPolicy.TRANSIENT_LOCAL,
+            )
+            for i in self.node.get_subscriptions_info_by_topic(self.topic)
+        ]
+        if not self.relay.look(asked):
+            return
+        qos = self.qos
+        if qos is None:
+            r = self.relay
+            qos = QoSProfile(
+                depth=r.depth,
+                reliability=ReliabilityPolicy.RELIABLE
+                if r.reliable
+                else ReliabilityPolicy.BEST_EFFORT,
+                durability=(
+                    DurabilityPolicy.TRANSIENT_LOCAL
+                    if r.transient_local
+                    else DurabilityPolicy.VOLATILE
+                ),
+            )
+        old, self.ros_pub = self.ros_pub, self.node.create_publisher(self.msg_type, self.topic, qos)
+        if old is not None:
+            self.node.destroy_publisher(old)
+
+
+def _mirror(mirror, stop, logger):
     try:
+        due = time.monotonic() + _MIRROR_POLL_S
         while not stop.is_set():
-            if ros_pub.get_subscription_count() == 0:
-                mirror.detach()
-                stop.wait(_MIRROR_POLL_S)
+            now = time.monotonic()
+            if now >= due:
+                mirror.look()
+                due = now + _MIRROR_POLL_S
+            if not mirror.relay.attached:
+                stop.wait(due - now)
                 continue
-            data = mirror.next(int(_MIRROR_POLL_S * 1e9))
+            data = mirror.relay.next(int((due - now) * 1e9))
             if data is not None:
-                ros_pub.publish(data)
+                mirror.ros_pub.publish(data)
     except (_InvalidHandle, _RCLError):
         pass  # the node or its context went first
     except Exception as e:
         # Raised on a thread, it would only reach stderr.
-        logger.error(f"{ros_pub.topic_name}: ROS 2 mirror stopped: {e}")
+        logger.error(f"{mirror.topic}: ROS 2 mirror stopped: {e}")
 
 
 class Publisher(_flux._Publisher):
@@ -334,8 +383,10 @@ class Publisher(_flux._Publisher):
         refused; the frames after it go to the larger slots. fence_timeout, in seconds, bounds each
         commit's wait for the stream; None waits as long as it takes. A commit that runs out is
         FENCE_FAILED, and its slot comes back once the work is done. mirror_to_ros also publishes
-        every frame as its ROS 2 message on the same topic while a ROS 2 subscriber wants it, with
-        mirror_qos (default depth 1, best effort, volatile; an rclpy QoSProfile or a depth).
+        every frame as its ROS 2 message on the same topic while a ROS 2 subscriber wants it, by
+        flux_bridge's rules: at depth 1, reliable when a subscription of the topic asks for
+        reliable or transient_local, transient_local when one asks for that. mirror_qos (an rclpy
+        QoSProfile or a depth) gives the QoS instead.
         aux_size gives each slot that many bytes of host memory beside its payload: a loan writes
         them through
         loan.aux and loan.aux_len, and flux.aux(frame) reads them. commit_after_callback holds

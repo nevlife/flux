@@ -50,7 +50,7 @@ flux.create_publisher(node, topic, *, fingerprint=flux.NO_SCHEMA, slot_size=0, s
 - 기본값은 C++와 같고, 모듈 상수 `flux.DEFAULT_SLOT_SIZE`, `flux.DEFAULT_SLOT_COUNT`, `flux.DEFAULT_MAX_SUBSCRIBERS`, `flux.UNTYPED_SLOT_SIZE`, `flux.SLOT_STRING_BYTES`로도 읽기 가능하다.
 - `publish(array)`는 numpy 배열이나 `bytes`를 dtype, shape와 함께 슬롯에 한 번 복사한다.
 - 같은 채널에 실행 중인 발행자가 있으면 생성자가 `flux.Error`(`status`는 `Status.PUBLISHER_EXISTS`)를 던진다.
-- `mirror_qos`는 `mirror_to_ros=True`일 때 ROS 2 토픽의 QoS다. rclpy `QoSProfile`이나 depth를 받고, `None`이면 depth 1, best effort, volatile이다([ros2_tools.md](ros2_tools.md#발행자의-ros-2-mirror)).
+- `mirror_qos`는 `mirror_to_ros=True`일 때 ROS 2 토픽의 QoS다. rclpy `QoSProfile`이나 depth를 받는다. `None`이면 C++ `mirror_to_ros()`처럼 `flux_bridge`와 같은 규칙으로 그 토픽의 ROS 2 구독자가 요청한 reliability와 durability를 depth 1로 따른다([ros2_tools.md](ros2_tools.md#발행자의-ros-2-mirror)).
 - `fence_timeout`은 초 단위 `float`이고 `None`이면 상한이 없다. 0 이하는 `flux.InvalidArgument`다. 뜻은 [gpu.md](gpu.md#대기-상한과-해제-방식)에 있다.
 - `growth`는 `"power_of_two"`, `"best_fit"`, `"static"` 중 하나이고 뜻은 C++ `flux::Growth`와 같다([concepts.md](concepts.md#발행자와-슬롯)).
 - `commit_after_callback=True`이면 flux 구독과 `Join`의 콜백 안에서 한 발행을 그 콜백이 반환할 때 발행한다. 뜻은 C++와 같다([cpp.md](cpp.md#콜백이-끝난-뒤-발행)). rclpy가 실행하는 콜백(타이머, ROS 구독)은 flux가 범위를 열지 않으므로, `flux.callback_scope`로 연다.

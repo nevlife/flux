@@ -6,7 +6,7 @@
 #include "flux/detail/executor.hpp"
 #include "flux/detail/join.hpp"
 #include "flux/detail/manifest.hpp"
-#include "flux/detail/ros_mirror.hpp"
+#include "flux/detail/ros_relay.hpp"
 #include "flux/detail/subscriber.hpp"
 #include "flux/schemas.hpp"
 #include "flux/topics.hpp"
@@ -17,6 +17,7 @@
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/array.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 #include <unistd.h>
@@ -1264,24 +1265,50 @@ private:
   flux::detail::Announcement announced_;
 };
 
-// Publisher(mirror_to_ros=True)'s reader: the thread that publishes on rclpy is Python's.
+// Publisher(mirror_to_ros=True)'s relay, by the rules flux_bridge and the C++ mirror run
+// (detail::RelayLife, detail::RosRelay). Python's are the thread, the graph it reads, and the
+// rclpy publisher, which is called under the GIL.
 class RosMirror
 {
 public:
+  // A policy left None follows the topic's ROS 2 subscribers.
   RosMirror(
     Publisher & publisher, const std::string & signpost, std::uint64_t fingerprint,
-    std::uint32_t depth)
-  : core_(publisher.channel(), signpost, fingerprint, depth)
+    std::optional<bool> reliable, std::optional<bool> transient_local, std::uint32_t depth)
+  : life_(flux::detail::RelayPolicy{reliable, transient_local, depth}),
+    relay_(
+      flux::detail::relay_type(schemas_, publisher.channel(), fingerprint),
+      [signpost, fingerprint](const flux::QoS & q) {
+        return std::make_unique<flux::detail::Subscriber>(
+          signpost, fingerprint, q, flux::MemoryPolicy{});
+      })
   {
   }
 
-  // The CDR bytes of the next frame, or None after `timeout_ns`.
+  // One look at the ROS graph: (reliable, transient_local) asked by each subscription of the
+  // topic. True when the rclpy publisher must be made again, with reliable, transient_local and
+  // depth.
+  auto look(const std::vector<std::pair<bool, bool>> & requests) -> bool
+  {
+    std::optional<flux::detail::RosRequest> request;
+    for (const auto & [reliable, transient_local] : requests) {
+      (request ? *request : request.emplace()).add(reliable, transient_local);
+    }
+    const flux::detail::RelayLife::Step step = life_.look(request);
+    {
+      const Unlocked unlocked;
+      relay_.follow(step, life_.qos());
+    }
+    return step.remake;
+  }
+
+  // The CDR bytes of the next frame, or None after `timeout_ns` or while detached.
   auto next(std::int64_t timeout_ns) -> nb::object
   {
     std::size_t n = 0;
     {
       const Unlocked unlocked;
-      n = core_.next(
+      n = relay_.next(
         timeout_ns, [] { return false; },
         [this](std::size_t size) {
           out_.resize(size);
@@ -1294,16 +1321,19 @@ public:
     return nb::bytes(out_.data(), n);
   }
 
-  void detach()
+  [[nodiscard]] auto ros_type() const -> std::string { return relay_.ros_type(); }
+  [[nodiscard]] auto attached() const noexcept -> bool { return relay_.attached(); }
+  [[nodiscard]] auto reliable() const noexcept -> bool { return life_.qos().reliable; }
+  [[nodiscard]] auto transient_local() const noexcept -> bool
   {
-    const Unlocked unlocked;
-    core_.detach();
+    return life_.qos().transient_local;
   }
-
-  [[nodiscard]] auto ros_type() const -> std::string { return core_.ros_type(); }
+  [[nodiscard]] auto depth() const noexcept -> std::size_t { return life_.qos().depth; }
 
 private:
-  flux::detail::RosMirror core_;
+  flux::Schemas schemas_;
+  flux::detail::RelayLife life_;
+  flux::detail::RosRelay<flux::detail::Subscriber> relay_;
   std::vector<std::uint8_t> out_;
 };
 
@@ -2335,11 +2365,18 @@ NB_MODULE(_flux, m)
 
   nb::class_<RosMirror>(m, "_RosMirror")
     .def(
-      nb::init<Publisher &, const std::string &, std::uint64_t, std::uint32_t>(), "publisher"_a,
-      "signpost"_a, "fingerprint"_a, "depth"_a = 1)
+      nb::init<
+        Publisher &, const std::string &, std::uint64_t, std::optional<bool>, std::optional<bool>,
+        std::uint32_t>(),
+      "publisher"_a, "signpost"_a, "fingerprint"_a, "reliable"_a = nb::none(),
+      "transient_local"_a = nb::none(), "depth"_a = 1)
+    .def("look", &RosMirror::look, "requests"_a)
     .def("next", &RosMirror::next, "timeout_ns"_a)
-    .def("detach", &RosMirror::detach)
-    .def_prop_ro("ros_type", &RosMirror::ros_type);
+    .def_prop_ro("ros_type", &RosMirror::ros_type)
+    .def_prop_ro("attached", &RosMirror::attached)
+    .def_prop_ro("reliable", &RosMirror::reliable)
+    .def_prop_ro("transient_local", &RosMirror::transient_local)
+    .def_prop_ro("depth", &RosMirror::depth);
 
   nb::class_<HookRun>(m, "_HookRun").def("__call__", &HookRun::operator());
   nb::class_<JoinCounts>(m, "_JoinCounts").def("read", [](const JoinCounts & c) {

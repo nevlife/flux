@@ -1,36 +1,51 @@
 #include "flux/publisher.hpp"
 
-#include "flux/detail/ros_mirror.hpp"
+#include "flux/detail/ros_relay_rclcpp.hpp"
+#include "flux/detail/subscriber.hpp"
 #include "ros_boundary.hpp"
 
 #include <rclcpp/create_generic_publisher.hpp>
 #include <rclcpp/logging.hpp>
+#include <rclcpp/node_interfaces/node_graph_interface.hpp>
 #include <rclcpp/node_interfaces/node_logging_interface.hpp>
 #include <rclcpp/serialized_message.hpp>
 
 #include <atomic>
 #include <chrono>
 #include <exception>
+#include <memory>
+#include <optional>
 #include <thread>
+#include <utility>
 
 namespace flux
 {
 
 // A thread rather than an executor source: the mirror must not take a callback group's time,
 // and take_blocking parks on the futex, so a mirror with a ROS 2 subscriber but no frames costs
-// no CPU.
+// no CPU. The rules are flux_bridge's relay (detail::RelayLife, detail::RosRelay); what is the
+// mirror's own is the thread, the node, and the DDS publisher that exists from mirror_to_ros() on,
+// so that flux_bridge leaves the topic to it.
 class Publisher::RosMirror
 {
 public:
+  // An empty `qos` follows the topic's ROS 2 subscribers.
   RosMirror(
     const NodeRef & node, const detail::Channel & ch, const std::string & topic,
-    const std::string & signpost, std::uint64_t fingerprint, const rclcpp::QoS & qos)
+    const std::string & signpost, std::uint64_t fingerprint, const std::optional<rclcpp::QoS> & qos)
   : topic_(topic),
-    core_(ch, signpost, fingerprint, static_cast<std::uint32_t>(qos.depth())),
-    pub_(rclcpp::create_generic_publisher(node.topics(), topic, core_.ros_type(), qos)),
-    logger_(node.logging()->get_logger()),
-    thread_([this] { run(); })
+    node_(node),
+    qos_(qos),
+    life_(qos_ ? detail::fixed_policy(*qos_) : detail::RelayPolicy{}),
+    relay_(
+      detail::relay_type(schemas_, ch, fingerprint),
+      [signpost, fingerprint](const QoS & q) {
+        return std::make_unique<detail::Subscriber>(signpost, fingerprint, q, MemoryPolicy{});
+      }),
+    logger_(node.logging()->get_logger())
   {
+    look();
+    thread_ = std::thread([this] { run(); });
   }
   RosMirror(const RosMirror &) = delete;
   auto operator=(const RosMirror &) -> RosMirror & = delete;
@@ -44,6 +59,17 @@ public:
 
 private:
   static constexpr std::chrono::milliseconds kPoll{100};
+
+  void look()
+  {
+    const detail::RelayLife::Step step =
+      life_.look(detail::request_of(node_.graph()->get_subscriptions_info_by_topic(topic_)));
+    if (step.remake) {
+      pub_ = rclcpp::create_generic_publisher(
+        node_.topics(), topic_, relay_.ros_type(), qos_ ? *qos_ : detail::ros_qos(life_.qos()));
+    }
+    relay_.follow(step, life_.qos());
+  }
 
   void run()
   {
@@ -59,14 +85,20 @@ private:
     rclcpp::SerializedMessage msg;
     auto & raw = msg.get_rcl_serialized_message();
     const auto stopped = [this] { return stop_.load(); };
+    auto due = std::chrono::steady_clock::now() + kPoll;
     while (!stopped()) {
-      if (pub_->get_subscription_count() == 0) {
-        core_.detach();
-        std::this_thread::sleep_for(kPoll);
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= due) {
+        look();
+        due = now + kPoll;
+      }
+      if (!relay_.attached()) {
+        std::this_thread::sleep_until(due);
         continue;
       }
-      const std::size_t n =
-        core_.next(std::chrono::nanoseconds(kPoll).count(), stopped, [&](std::size_t size) {
+      const std::size_t n = relay_.next(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(due - now).count(), stopped,
+        [&](std::size_t size) {
           msg.reserve(size);
           return raw.buffer;
         });
@@ -79,7 +111,11 @@ private:
   }
 
   std::string topic_;
-  detail::RosMirror core_;
+  NodeRef node_;
+  std::optional<rclcpp::QoS> qos_;
+  Schemas schemas_;
+  detail::RelayLife life_;
+  detail::RosRelay<detail::Subscriber> relay_;
   std::shared_ptr<rclcpp::GenericPublisher> pub_;
   rclcpp::Logger logger_;
   std::atomic<bool> stop_{false};
@@ -130,7 +166,7 @@ Publisher::Publisher(
 
 Publisher::~Publisher() = default;
 
-void Publisher::mirror_to_ros(const rclcpp::QoS & qos)
+void Publisher::mirror_to_ros(const std::optional<rclcpp::QoS> & qos)
 {
   if (!mirror_) {
     mirror_ = std::make_unique<RosMirror>(node_, ch_, topic_, signpost_, fingerprint_, qos);

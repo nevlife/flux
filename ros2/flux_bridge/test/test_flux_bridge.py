@@ -699,3 +699,96 @@ def test_a_frame_published_before_any_subscriber_reaches_a_later_transient_local
     assert latest_zs(first) == [42.0] and latest_zs(second) == [42.0]
     node.destroy_subscription(later)
     node.destroy_subscription(sub)
+
+
+def offered(node, name):
+    infos = node.get_publishers_info_by_topic(name)
+    assert len(infos) == 1, infos
+    return infos[0].qos_profile
+
+
+# With no mirror_qos the mirror offers what its subscribers ask for, as flux_bridge's relay does.
+def test_by_default_a_mirror_reaches_a_reliable_and_a_best_effort_subscriber(node):
+    name = topic("mirror_auto")
+    reliable, best_effort = [], []
+    subs = [
+        node.create_subscription(Imu, name, reliable.append, RELIABLE),
+        node.create_subscription(Imu, name, best_effort.append, BEST_EFFORT),
+    ]
+    pub = flux.Publisher(node, name, fingerprint=imu.FINGERPRINT__, mirror_to_ros=True, **SMALL)
+    assert mirrored(node, pub, reliable, 1.0) and mirrored(node, pub, best_effort, 2.0)
+    for s in subs:
+        node.destroy_subscription(s)
+
+
+# A mirror made while only a best-effort subscriber exists is made again as reliable once a
+# reliable one appears, and stays reliable when that one leaves.
+def test_a_reliable_subscriber_makes_the_mirror_reliable(node):
+    name = topic("mirror_upgrade")
+    best_effort = []
+    be_sub = node.create_subscription(Imu, name, best_effort.append, BEST_EFFORT)
+    pub = flux.Publisher(node, name, fingerprint=imu.FINGERPRINT__, mirror_to_ros=True, **SMALL)
+    assert mirrored(node, pub, best_effort, 1.0)
+    assert offered(node, name).reliability == ReliabilityPolicy.BEST_EFFORT
+    reliable = []
+    rel_sub = node.create_subscription(Imu, name, reliable.append, RELIABLE)
+    assert mirrored(node, pub, reliable, 2.0)
+    assert offered(node, name).reliability == ReliabilityPolicy.RELIABLE
+    node.destroy_subscription(rel_sub)
+    assert mirrored(node, pub, best_effort, 3.0)
+    spin_for(node, 0.3)
+    assert offered(node, name).reliability == ReliabilityPolicy.RELIABLE
+    node.destroy_subscription(be_sub)
+
+
+# A frame published once before any ROS 2 subscriber existed is still in the ring; a
+# transient_local mirror starts from it, so subscribers that come later get it.
+def test_a_frame_published_before_any_subscriber_reaches_later_transient_local_ones_by_mirror(
+    node,
+):
+    pub = flux.Publisher(
+        node, topic("mirror_once"), fingerprint=imu.FINGERPRINT__, mirror_to_ros=True, **SMALL
+    )
+    m = Imu()
+    m.linear_acceleration.z = 42.0
+    imu_ros.msg_to_frame(m, imu.build__(pub)).commit__()
+    time.sleep(0.3)
+    latched = QoSProfile(depth=10, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+    first, second = [], []
+    sub = node.create_subscription(Imu, pub.topic_name, first.append, latched)
+    assert eventually(
+        lambda: latest_zs(first) == [42.0], each=lambda: rclpy.spin_once(node, timeout_sec=0.01)
+    )
+    later = node.create_subscription(Imu, pub.topic_name, second.append, latched)
+    assert eventually(
+        lambda: latest_zs(second) == [42.0], each=lambda: rclpy.spin_once(node, timeout_sec=0.01)
+    )
+    spin_for(node, 0.3)
+    assert latest_zs(first) == [42.0] and latest_zs(second) == [42.0]
+    node.destroy_subscription(later)
+    node.destroy_subscription(sub)
+
+
+# A mirror_qos is the QoS offered, whatever the subscribers ask.
+def test_an_explicit_mirror_qos_still_wins(node):
+    name = topic("mirror_explicit")
+    reliable, best_effort = [], []
+    subs = [
+        node.create_subscription(Imu, name, reliable.append, RELIABLE),
+        node.create_subscription(Imu, name, best_effort.append, BEST_EFFORT),
+    ]
+    explicit = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+    pub = flux.Publisher(
+        node,
+        name,
+        fingerprint=imu.FINGERPRINT__,
+        mirror_to_ros=True,
+        mirror_qos=explicit,
+        **SMALL,
+    )
+    assert mirrored(node, pub, best_effort, 1.0)
+    spin_for(node, 0.3)
+    assert offered(node, name).reliability == ReliabilityPolicy.BEST_EFFORT
+    assert reliable == []
+    for s in subs:
+        node.destroy_subscription(s)

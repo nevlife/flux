@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace flux
@@ -61,9 +62,10 @@ public:
   auto operator=(Publisher &&) -> Publisher & = delete;
   ~Publisher();
 
-  // Also publishes each frame as its ROS 2 message on this topic, with `qos`, while a ROS 2
-  // subscriber wants it; `qos.depth()` frames wait for a conversion that falls behind.
-  void mirror_to_ros(const rclcpp::QoS & qos = rclcpp::QoS(1).best_effort().durability_volatile());
+  // Also publishes each frame as its ROS 2 message on this topic while a ROS 2 subscriber wants
+  // it: with `qos`, or else with what the topic's subscribers ask for, as flux_bridge's relay.
+  // `qos->depth()` frames wait for a conversion that falls behind. A second call does nothing.
+  void mirror_to_ros(const std::optional<rclcpp::QoS> & qos = std::nullopt);
 
   // Backpressure while every slot is borrowed: the frame is dropped.
   auto publish(const void * data, std::size_t nbytes) noexcept -> Published

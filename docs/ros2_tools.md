@@ -36,11 +36,13 @@ bridge는 노드 하나(`flux_bridge_<pid>`)를 생성하고, `--poll` 간격(�
 
 기본값(`auto`)에서 relay는 DDS 발행자의 QoS를 그 토픽의 ROS 2 구독자에 맞춘다. bridge는 `--poll`마다 구독자 목록을 읽을 때 각 구독자가 요청한 QoS도 읽는다. bridge 밖의 구독자 중 하나라도 reliable을 요청하면 reliable로, transient_local을 요청하면 transient_local로 발행한다. 그래서 기본 QoS(rclcpp와 rclpy의 기본값은 reliable, volatile)로 만든 ROS 2 노드도 옵션 없이 받는다. reliable 발행자는 best-effort 구독자와도 연결되고, transient_local 발행자는 volatile 구독자와도 연결된다. DDS(Fast DDS, CycloneDDS)는 reliable을 요청하는 구독자를 best-effort 발행자와 연결하지 않으므로, `--qos-reliability best_effort`로 실행하면 그런 구독자는 받지 못한다. rmw_zenoh는 reliability가 달라도 연결한다. 발행자를 고칠 수 있으면 mirror로도 같은 일을 한다([발행자의 ROS 2 mirror](#발행자의-ros-2-mirror)).
 
-DDS 발행자의 QoS는 만든 뒤 바꿀 수 없다. 그래서 relay가 제공하는 것보다 강한 QoS를 요청하는 구독자가 나타나면, bridge는 다음 poll에서 그 relay를 더 강한 QoS로 다시 만든다. 구독자가 남아 있는 동안에는 relay의 QoS를 낮추지 않는다. 구독자가 모두 사라져 relay가 멈춘 뒤에 새로 만드는 relay는 그때 요청된 QoS를 따른다. relay를 다시 만들 때 구독자가 보는 것은 다음과 같다.
+발행자의 ROS 2 mirror도 같은 규칙과 같은 구현을 쓴다([발행자의 ROS 2 mirror](#발행자의-ros-2-mirror)). 아래에서 relay라고 한 것은 mirror에도 해당한다. mirror에는 옵션 대신 C++ `mirror_to_ros(qos)`, Python `mirror_qos`가 있고, 이것으로 준 QoS는 구독자와 관계없이 그대로 쓴다.
+
+DDS 발행자의 QoS는 만든 뒤 바꿀 수 없다. 그래서 relay가 제공하는 것보다 강한 QoS를 요청하는 구독자가 나타나면, bridge는 다음 poll에서, mirror는 100 ms 안에 DDS 발행자를 더 강한 QoS로 다시 만든다. 구독자가 남아 있는 동안에는 relay의 QoS를 낮추지 않는다. 구독자가 모두 사라져 relay가 멈춘 뒤에 새로 만드는 relay는 그때 요청된 QoS를 따른다. mirror는 구독자가 없는 동안에도 ROS 2 발행자를 남겨 두고, 구독자가 다시 나타났을 때 그때 요청된 QoS가 남겨 둔 발행자의 QoS와 다르면 다시 만든다. relay를 다시 만들 때 구독자가 보는 것은 다음과 같다.
 
 - 이전 DDS 발행자가 보관하던 메시지는 사라진다.
-- 이전 relay가 멈춘 뒤 새 relay가 flux 채널에 붙기 전에 발행된 프레임과, 새 DDS 발행자가 구독자와 연결되기 전에 발행한 메시지는 그 구독자가 받지 못할 수 있다. 이 간격은 relay 하나를 멈추고 만드는 시간과 rmw가 새 발행자를 연결하는 시간을 더한 것이다.
-- 새 relay가 transient_local이면 flux 발행자의 링에 남은 최근 프레임부터 다시 중계하므로, 이미 받은 메시지를 `--qos-depth`개(링에 남은 프레임이 그보다 적으면 그 수)까지 한 번 더 받을 수 있다.
+- 새 DDS 발행자가 구독자와 연결되기 전에 발행한 메시지는 그 구독자가 받지 못할 수 있다. 이 간격은 rmw가 새 발행자를 연결하는 시간이다. reliability만 바뀌면 relay는 flux 채널에서 읽던 위치를 이어 가므로, flux 쪽에서는 다시 만드는 동안 depth를 넘게 밀린 프레임만 빠진다.
+- durability가 transient_local로 바뀌면 relay가 flux 채널에 다시 붙어 링에 남은 최근 프레임부터 중계하므로, 이미 받은 메시지를 `--qos-depth`개(링에 남은 프레임이 그보다 적으면 그 수)까지 한 번 더 받을 수 있다.
 
 옵션의 이름과 값은 `ros2 topic pub`, `ros2 topic echo`의 옵션에 `auto`를 더한 것이다. 값은 bridge가 만드는 모든 relay에 적용되고, 잘못된 값이면 bridge가 시작하지 않고 오류를 출력한다. relay를 만드는 시점과 조건(위 목록)은 QoS와 관계없다.
 
@@ -82,10 +84,10 @@ mirror를 활성화하면 발행자가 같은 이름의 ROS 2 토픽도 발행�
 | --- | --- |
 | 프레임 경로 | 발행자 프로세스 안의 스레드가 자기 채널을 읽는다. 이후는 bridge와 같다. 필드를 arena에 저장한 프레임도 발행한다 |
 | 발행 경로 | `publish()`와 commit은 변환을 기다리지 않는다 |
-| ROS 2 구독자가 없는 경우 | flux 구독을 해제하고 100 ms마다 구독자 수만 확인한다. 구독자 번호(`max_subscribers`)를 차지하지 않는다 |
+| ROS 2 구독자가 없는 경우 | flux 구독을 해제하고 100 ms마다 ROS 그래프에서 그 토픽의 구독자와 각 구독자가 요청한 QoS를 읽는다. 구독자 번호(`max_subscribers`)를 차지하지 않는다. ROS 2 발행자는 그동안에도 남아 있으므로 bridge는 이 토픽을 중계하지 않는다 |
 | ROS 2 구독자가 있는 경우 | flux 구독자 하나로 연결되므로 구독자 번호 하나를 사용한다. 발행자의 `subscriber_count`에도 1로 들어간다 |
-| DDS QoS | 기본 depth 1, best-effort, volatile. C++ `mirror_to_ros(qos)`, Python `mirror_qos`로 바꾼다 |
-| flux QoS | depth 1, `max_borrow` 1 |
+| DDS QoS | 기본은 bridge의 기본값(`auto`, depth 1)과 같은 규칙이다. 그 토픽의 ROS 2 구독자가 요청한 reliability와 durability로 발행하고, 더 강한 요청이 나타나면 ROS 2 발행자를 다시 만든다([DDS QoS](#dds-qos)). C++ `mirror_to_ros(qos)`, Python `mirror_qos`로 QoS를 주면 그 QoS 그대로 발행한다 |
+| flux QoS | depth는 DDS QoS의 depth와 같다(기본 1). DDS QoS가 transient_local이면 replay도 depth와 같다. `max_borrow` 1 |
 | 생성 비용 | 활성화할 때 설치된 `.msg`를 모두 읽는다 |
 | 거절하는 것 | 타입이 없는 발행자(`kNoSchema`, `NO_SCHEMA`), fingerprint가 설치된 `.msg`에 없는 발행자, 설치된 타입의 GPU 메모리 채널이 아닌 GPU 메모리 발행자. C++은 `flux::Error`, Python은 `flux.Error`(`INVALID_ARGUMENT`)다 |
 | Python | 스레드는 `threading.Thread`이고 rclpy 발행자에 `bytes`로 발행한다. 발행자 객체가 사라지면 스레드도 종료된다 |

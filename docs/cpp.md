@@ -339,7 +339,7 @@ if (flux::faulted(b.commit__())) {
 const sensor_msgs::msg::Image copy = sensor_msgs::flux_msg::frame_to_msg(Image::View(frame));
 ```
 
-ROS 2 노드도 같은 토픽을 구독해야 하면 발행자에서 `mirror_to_ros()`를 호출해 같은 이름의 ROS 2 토픽에도 발행한다([ros2_tools.md](ros2_tools.md#발행자의-ros-2-mirror)).
+ROS 2 노드도 같은 토픽을 구독해야 하면 발행자에서 `mirror_to_ros()`를 호출해 같은 이름의 ROS 2 토픽에도 발행한다. 인자가 없으면 `flux_bridge`와 같은 규칙으로 그 토픽의 ROS 2 구독자가 요청한 reliability와 durability를 따르고, `mirror_to_ros(qos)`는 준 QoS 그대로 발행한다([ros2_tools.md](ros2_tools.md#발행자의-ros-2-mirror)).
 
 ## PartitionedExecutor
 

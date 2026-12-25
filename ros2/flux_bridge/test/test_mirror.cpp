@@ -13,6 +13,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -175,6 +176,161 @@ TEST_F(Mirror, ACudaPublisherOfAGeneratedTypeMirrorsItsHostSlots)
   flux::Publisher pub(*node_, topic("cuda"), options, Imu::kFingerprint);
   EXPECT_FALSE(pub.device_backed());
   EXPECT_NO_THROW(pub.mirror_to_ros());
+}
+
+// Received z values of an Imu topic, filled by an rclcpp subscription with `qos`.
+class Received
+{
+public:
+  Received(rclcpp::Node & node, const std::string & topic, const rclcpp::QoS & qos)
+  : sub_(node.create_subscription<sensor_msgs::msg::Imu>(
+      topic, qos, [this](const sensor_msgs::msg::Imu & m) {
+        const std::lock_guard<std::mutex> lock(m_);
+        zs_.push_back(m.linear_acceleration.z);
+      }))
+  {
+  }
+
+  auto zs() -> std::vector<double>
+  {
+    const std::lock_guard<std::mutex> lock(m_);
+    return zs_;
+  }
+  auto has(double z) -> bool
+  {
+    const std::vector<double> v = zs();
+    return std::find(v.begin(), v.end(), z) != v.end();
+  }
+
+private:
+  std::mutex m_;
+  std::vector<double> zs_;
+  rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr sub_;
+};
+
+void send(flux::Publisher & pub, double z)
+{
+  sensor_msgs::msg::Imu msg;
+  msg.linear_acceleration.z = z;
+  Imu::Builder b = Imu::build__(pub);
+  sensor_msgs::flux_msg::msg_to_frame(msg, b);
+  ASSERT_FALSE(flux::faulted(b.commit__()));
+}
+
+auto reliable_qos() -> rclcpp::QoS
+{
+  return rclcpp::QoS(10);
+}
+auto best_effort_qos() -> rclcpp::QoS
+{
+  return rclcpp::QoS(10).best_effort();
+}
+auto latched_qos() -> rclcpp::QoS
+{
+  return rclcpp::QoS(10).transient_local();
+}
+
+class MirrorQos : public Mirror
+{
+protected:
+  void SetUp() override
+  {
+    Mirror::SetUp();
+    ex_.add_node(node_);
+  }
+
+  // Sends `z` every 10 ms, spinning, until `done` or 10 s.
+  template <class P>
+  auto sending(flux::Publisher & pub, double z, P done) -> bool
+  {
+    const auto end = std::chrono::steady_clock::now() + 10s;
+    while (!done() && std::chrono::steady_clock::now() < end) {
+      send(pub, z);
+      ex_.spin_some();
+      std::this_thread::sleep_for(10ms);
+    }
+    return done();
+  }
+
+  template <class P>
+  auto spinning(P done, std::chrono::milliseconds limit = 10000ms) -> bool
+  {
+    const auto end = std::chrono::steady_clock::now() + limit;
+    while (!done() && std::chrono::steady_clock::now() < end) {
+      ex_.spin_some();
+      std::this_thread::sleep_for(5ms);
+    }
+    return done();
+  }
+
+  auto offered(const std::string & topic) -> rclcpp::QoS
+  {
+    const auto infos = node_->get_publishers_info_by_topic(topic);
+    EXPECT_EQ(infos.size(), 1U);
+    return infos.empty() ? rclcpp::QoS(0) : infos[0].qos_profile();
+  }
+
+  rclcpp::executors::SingleThreadedExecutor ex_;
+};
+
+// With no QoS the mirror offers what its subscribers ask for, as flux_bridge's relay does, so a
+// reliable subscriber (the rclcpp default) receives as well as a best-effort one.
+TEST_F(MirrorQos, ByDefaultAReliableAndABestEffortSubscriberBothReceive)
+{
+  flux::Publisher pub(*node_, topic("auto"), slots(), Imu::kFingerprint);
+  Received reliable(*node_, pub.topic_name(), reliable_qos());
+  Received best_effort(*node_, pub.topic_name(), best_effort_qos());
+  pub.mirror_to_ros();
+  EXPECT_TRUE(sending(pub, 1.0, [&] { return reliable.has(1.0) && best_effort.has(1.0); }));
+}
+
+// A mirror made while only a best-effort subscriber exists is made again as reliable once a
+// reliable one appears, and stays reliable when that one leaves.
+TEST_F(MirrorQos, AReliableSubscriberMakesTheMirrorReliable)
+{
+  flux::Publisher pub(*node_, topic("upgrade"), slots(), Imu::kFingerprint);
+  Received best_effort(*node_, pub.topic_name(), best_effort_qos());
+  pub.mirror_to_ros();
+  ASSERT_TRUE(sending(pub, 1.0, [&] { return best_effort.has(1.0); }));
+  EXPECT_EQ(offered(pub.topic_name()).reliability(), rclcpp::ReliabilityPolicy::BestEffort);
+  {
+    Received reliable(*node_, pub.topic_name(), reliable_qos());
+    EXPECT_TRUE(sending(pub, 2.0, [&] { return reliable.has(2.0); }));
+    EXPECT_EQ(offered(pub.topic_name()).reliability(), rclcpp::ReliabilityPolicy::Reliable);
+  }
+  EXPECT_TRUE(sending(pub, 3.0, [&] { return best_effort.has(3.0); }));
+  std::this_thread::sleep_for(300ms);
+  EXPECT_EQ(offered(pub.topic_name()).reliability(), rclcpp::ReliabilityPolicy::Reliable);
+}
+
+// A frame published once before any ROS 2 subscriber existed is still in the ring; a
+// transient_local mirror starts from it, so subscribers that come later get it.
+TEST_F(MirrorQos, AFramePublishedBeforeAnySubscriberReachesLaterTransientLocalOnes)
+{
+  flux::Publisher pub(*node_, topic("once"), slots(), Imu::kFingerprint);
+  pub.mirror_to_ros();
+  send(pub, 42.0);
+  std::this_thread::sleep_for(300ms);
+  Received first(*node_, pub.topic_name(), latched_qos());
+  EXPECT_TRUE(spinning([&] { return first.has(42.0); }));
+  Received second(*node_, pub.topic_name(), latched_qos());
+  EXPECT_TRUE(spinning([&] { return second.has(42.0); }));
+  spinning([] { return false; }, 300ms);
+  EXPECT_EQ(first.zs(), std::vector<double>{42.0});
+  EXPECT_EQ(second.zs(), std::vector<double>{42.0});
+}
+
+// A QoS given to mirror_to_ros is the one offered, whatever the subscribers ask.
+TEST_F(MirrorQos, AnExplicitQosStillWins)
+{
+  flux::Publisher pub(*node_, topic("explicit"), slots(), Imu::kFingerprint);
+  Received reliable(*node_, pub.topic_name(), reliable_qos());
+  Received best_effort(*node_, pub.topic_name(), best_effort_qos());
+  pub.mirror_to_ros(rclcpp::QoS(1).best_effort());
+  EXPECT_TRUE(sending(pub, 1.0, [&] { return best_effort.has(1.0); }));
+  spinning([] { return false; }, 300ms);
+  EXPECT_EQ(offered(pub.topic_name()).reliability(), rclcpp::ReliabilityPolicy::BestEffort);
+  EXPECT_TRUE(reliable.zs().empty());
 }
 
 }  // namespace
