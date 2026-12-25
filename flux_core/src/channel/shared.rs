@@ -1094,7 +1094,10 @@ impl ChannelShared {
         // SAFETY: the slot is claimed, so no reader holds or reads this meta.
         unsafe { sl.meta.get().write(*meta) };
         // While claimed: once the ticket is out, the next claim may rewrite the payload.
+        #[cfg(not(flux_trace_off))]
         let stamp = self.stamp(s, meta.nbytes).unwrap_or(0);
+        #[cfg(flux_trace_off)]
+        let stamp = 0_i64;
         let ticket = self.next_ticket.fetch_add(1, Ordering::Relaxed);
         let now = sys::monotonic_ns();
         sl.publish_ns.store(now, Ordering::Relaxed);
