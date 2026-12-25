@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 import rclpy
 from ament_index_python.packages import get_package_prefix
-from rclpy.qos import QoSProfile, ReliabilityPolicy
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Image as RosImage
 from sensor_msgs.msg import Imu
 from sensor_msgs_flux import image, imu, imu_ros
@@ -28,6 +28,8 @@ SMALL = {"slot_size": 4096, "slot_count": 4}
 SMALL_GPU = {"slot_size": 8192, "slot_count": 4}
 BRIDGE = os.path.join(get_package_prefix("flux_bridge"), "lib", "flux_bridge", "bridge")
 BEST_EFFORT = QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT)
+# rclpy's default for a subscription: reliable, volatile.
+RELIABLE = QoSProfile(depth=10)
 
 
 def device_fill(span, value, nbytes, stream):
@@ -79,9 +81,10 @@ def node():
 def start_bridge(tmp_path):
     started = []
 
-    def start(poll="0.05"):
+    def start(poll="0.05", extra=()):
         log = open(tmp_path / f"bridge{len(started)}.log", "w+")
-        p = subprocess.Popen([BRIDGE, "--poll", poll], stdout=log, stderr=subprocess.STDOUT)
+        args = [BRIDGE, "--poll", poll, *extra]
+        p = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT)
         started.append((p, log))
         return p, log
 
@@ -517,4 +520,75 @@ def test_a_relay_stops_once_another_ros_publisher_appears(node, bridge):
     other = node.create_publisher(Imu, pub.topic_name, BEST_EFFORT)
     assert eventually(lambda: f"{pub.topic_name}: stopped after" in output(log))
     node.destroy_publisher(other)
+    node.destroy_subscription(sub)
+
+
+def spin_for(node, seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        rclpy.spin_once(node, timeout_sec=0.01)
+
+
+# DDS does not match a subscriber that asks for reliable with a best-effort publisher, so with the
+# default QoS the relay reaches only the best-effort one of two subscribers.
+def test_a_default_relay_reaches_only_a_best_effort_subscriber(node, bridge):
+    _, log = bridge
+    pub = flux.Publisher(node, topic("qos_default"), fingerprint=imu.FINGERPRINT__, **SMALL)
+    reliable, best_effort = [], []
+    subs = [
+        node.create_subscription(Imu, pub.topic_name, reliable.append, RELIABLE),
+        node.create_subscription(Imu, pub.topic_name, best_effort.append, BEST_EFFORT),
+    ]
+    assert eventually(lambda: f"{pub.topic_name}: relaying" in output(log))
+    assert mirrored(node, pub, best_effort, 1.0) and mirrored(node, pub, best_effort, 2.0)
+    for z in range(3, 13):
+        send_imu(node, pub, float(z))
+    spin_for(node, 0.5)
+    assert len(best_effort) >= 3
+    assert reliable == []
+    for s in subs:
+        node.destroy_subscription(s)
+
+
+def test_a_reliable_relay_reaches_a_reliable_subscriber(node, start_bridge):
+    _, log = start_bridge(extra=("--qos-reliability", "reliable"))
+    pub = flux.Publisher(node, topic("qos_reliable"), fingerprint=imu.FINGERPRINT__, **SMALL)
+    reliable, best_effort = [], []
+    subs = [
+        node.create_subscription(Imu, pub.topic_name, reliable.append, RELIABLE),
+        node.create_subscription(Imu, pub.topic_name, best_effort.append, BEST_EFFORT),
+    ]
+    assert eventually(lambda: f"{pub.topic_name}: relaying" in output(log))
+    assert mirrored(node, pub, reliable, 1.0) and mirrored(node, pub, reliable, 2.0)
+    assert mirrored(node, pub, best_effort, 3.0)
+    for s in subs:
+        node.destroy_subscription(s)
+
+
+# The relay's DDS history holds the last --qos-depth messages it relayed, and a transient_local
+# subscriber that joins later gets those.
+def test_a_transient_local_relay_gives_a_late_subscriber_its_last_depth_messages(
+    node, start_bridge
+):
+    qos = ("--qos-reliability=reliable", "--qos-durability", "transient_local", "--qos-depth=3")
+    _, log = start_bridge(extra=qos)
+    pub = flux.Publisher(node, topic("qos_latched"), fingerprint=imu.FINGERPRINT__, **SMALL)
+    first = []
+    sub = node.create_subscription(Imu, pub.topic_name, first.append, RELIABLE)
+    assert eventually(lambda: f"{pub.topic_name}: relaying" in output(log))
+    assert mirrored(node, pub, first, 0.0)
+    for z in range(1, 6):
+        send_imu(node, pub, float(z))
+        zs = float(z)
+        assert eventually(
+            lambda: zs in {m.linear_acceleration.z for m in first},
+            each=lambda: rclpy.spin_once(node, timeout_sec=0.01),
+        )
+    late = []
+    latched = QoSProfile(depth=10, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+    late_sub = node.create_subscription(Imu, pub.topic_name, late.append, latched)
+    assert eventually(lambda: len(late) >= 3, each=lambda: rclpy.spin_once(node, timeout_sec=0.01))
+    spin_for(node, 0.3)
+    assert [m.linear_acceleration.z for m in late] == [3.0, 4.0, 5.0]
+    node.destroy_subscription(late_sub)
     node.destroy_subscription(sub)

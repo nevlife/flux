@@ -62,6 +62,7 @@
 * `Join`이 실행한 세트, 시간 제한으로 실행한 세트, 발행자가 없어 뺀 입력, 늦어서 버린 프레임, `key`가 번호를 주지 않은 프레임을 센다(C++ `Join::stats()`, Python 속성 `Join.stats`). executor가 실행하는 중에도 어느 스레드에서든 읽는다([cpp.md](../cpp.md#실행-기록), [python.md](../python.md#실행-기록))
 * 프레임이 header의 stamp를 준다(C++ `Frame::stamp_ns()`, Python 속성 `Frame.stamp_ns`, C `flux_frame_stamp_ns`). header가 없는 타입과 음수 stamp는 없음이다
 * executor가 flux 구독, `Join`, flux message_filters 입력의 콜백 대신 훅을 부른다(C++ `Executor::on_callback(hook)`, `PartitionedExecutor::on_callback(group, hook)`과 모든 그룹용 `on_callback(make)`, `ComponentManager::callback_hook(node, group)`, Python `Executor.on_callback(hook)`, `PartitionedExecutor.on_callback(group, hook)`). 훅은 콜백이 받는 프레임과 그중 끝의 몇 개가 `Join`의 `latest` 입력인지(C++ `hook(frames, count, latest, run)`, Python `hook(frames, latest, run)`)를 보고 `run()`으로 콜백을 실행한다. `run()`은 훅을 부른 스레드에서 훅이 실행되는 동안만 부르고, 그 밖의 호출은 C++ `std::logic_error`, Python `flux.UsageError`다. 콜백마다 할 일을 노드 코드 밖에서 정하는 위치다. ROS 콜백은 거치지 않는다([cpp.md](../cpp.md#콜백-감싸기), [python.md](../python.md#콜백-감싸기))
+* `flux_bridge`가 relay의 DDS 발행자 QoS를 `--qos-reliability {best_effort,reliable}`, `--qos-durability {volatile,transient_local}`, `--qos-depth N`으로 받는다. 기본값은 전과 같은 best-effort, volatile, depth 1이다. 기본값의 bridge는 reliable을 요청하는 구독자(rclcpp와 rclpy의 기본값)와 연결되지 않으므로, 그런 노드에 중계하려면 `--qos-reliability reliable`을 준다([ros2_tools.md](../ros2_tools.md#dds-qos))
 
 ### 버그 수정
 

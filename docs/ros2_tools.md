@@ -13,7 +13,8 @@ bridge 없이 발행자가 직접 ROS 2 토픽도 발행 가능하다([발행자
 ## flux_bridge
 
 ```bash
-ros2 run flux_bridge bridge [--poll SEC]
+ros2 run flux_bridge bridge [--poll SEC] [--qos-reliability {best_effort,reliable}]
+                            [--qos-durability {volatile,transient_local}] [--qos-depth N]
 ```
 
 bridge는 노드 하나(`flux_bridge_<pid>`)를 생성하고, `--poll` 간격(기본 1 s)마다 채널 목록을 읽고, 아래 조건이 모두 맞는 채널만 중계한다. 그래서 구독자가 없는 채널에는 비용이 없다.
@@ -26,10 +27,22 @@ bridge는 노드 하나(`flux_bridge_<pid>`)를 생성하고, `--poll` 간격(�
 | 항목 | 값 |
 | --- | --- |
 | 프레임 경로 | 슬롯에서 프레임을 복사하고 view를 반납한 뒤, 그 사본에서 CDR bytes를 써서 `GenericPublisher`로 발행한다. 메시지 객체를 거치지 않는다. 필드를 arena에 저장한 프레임([concepts.md](concepts.md#arena))은 view를 반납하기 전에 그 필드까지 사본에 복사한다. GPU 메모리 채널은 aux와 payload의 호스트 사본을 한 메시지로 합친다 |
-| DDS QoS | depth 1, best-effort, volatile |
-| flux QoS | depth 1, `max_borrow` 1 |
+| DDS QoS | 기본 depth 1, best-effort, volatile. `--qos-reliability`, `--qos-durability`, `--qos-depth`로 바꾼다([DDS QoS](#dds-qos)) |
+| flux QoS | depth는 `--qos-depth`와 같다(기본 1). `max_borrow` 1 |
 | 같은 이름의 채널 둘 | fingerprint가 다른 채널이 둘이면 signpost 순서로 첫 채널을 고른다 |
 | 하지 않는 것 | DDS -> flux 방향, 서비스, 액션, 파라미터. DDS로 녹화한 bag을 flux 구독자에게 재생하려면 [`convert_to_flux`](#ros-토픽을-flux-채널로-변환)로 바꾼다 |
+
+### DDS QoS
+
+DDS는 reliable을 요청하는 구독자를 best-effort 발행자와 연결하지 않는다. rclcpp와 rclpy 구독의 기본값은 reliable이므로, 기본 QoS로 만든 ROS 2 노드는 기본 설정의 bridge에서 메시지를 받지 못한다. 그런 노드가 받게 하려면 bridge를 `--qos-reliability reliable`로 실행한다. reliable 발행자는 best-effort 구독자와도 연결된다. 발행자를 고칠 수 있으면 mirror로도 같은 일을 한다([발행자의 ROS 2 mirror](#발행자의-ros-2-mirror)).
+
+옵션의 이름과 값은 `ros2 topic pub`, `ros2 topic echo`의 옵션과 같다. 값은 bridge가 만드는 모든 relay에 적용되고, 잘못된 값이면 bridge가 시작하지 않고 오류를 출력한다. relay를 만드는 시점과 조건(위 목록)은 QoS와 관계없다.
+
+| 옵션 | 기본값 | relay에서의 동작 |
+| --- | --- | --- |
+| `--qos-reliability` | `best_effort` | `reliable`이면 DDS가 발행자의 history(`--qos-depth`개)에 남은 메시지 중 구독자가 받지 못한 것을 다시 보낸다. 느리거나 멈춘 구독자 때문에 DDS 발행이 늦어져도 flux 발행자는 기다리지 않는다. relay는 view를 반납한 뒤 DDS로 발행하므로 그동안 슬롯을 점유하지 않는다. 그동안 들어온 프레임은 relay의 flux 구독 depth만큼 남고, 더 오래된 프레임은 중계하지 않는다. 늦어지는 것은 그 relay뿐이고 다른 채널의 relay는 각자 스레드에서 발행한다 |
+| `--qos-durability` | `volatile` | `transient_local`이면 relay의 DDS 발행자가 마지막으로 중계한 메시지 `--qos-depth`개를 보관하고, 나중에 들어온 transient_local 구독자에게 먼저 보낸다. 보관은 relay가 있는 동안만이다. 구독자가 모두 사라지면 다음 poll에서 relay가 멈추고 보관한 메시지도 사라진다. relay의 flux 구독은 volatile이므로 relay가 생기기 전에 발행된 프레임은 중계하지 않는다 |
+| `--qos-depth` | 1 | DDS 발행자의 history depth(KEEP_LAST)이고, relay의 flux 구독 depth다. 1부터 2147483647까지 받는다. `max_borrow`는 1 그대로라서 depth를 늘려도 발행자의 슬롯을 더 점유하지 않는다 |
 
 ### ros2 topic 하위 명령
 

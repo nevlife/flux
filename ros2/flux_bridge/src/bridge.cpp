@@ -17,11 +17,13 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -29,6 +31,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -39,8 +42,17 @@ constexpr std::int64_t kWaitNs = 200'000'000;
 constexpr const char * kNodePrefix = "flux_bridge_";
 constexpr const char * kUsage =
   "usage: ros2 run flux_bridge bridge [-h] [--poll SEC]\n"
+  "                                   [--qos-reliability {best_effort,reliable}]\n"
+  "                                   [--qos-durability {volatile,transient_local}]\n"
+  "                                   [--qos-depth N]\n"
   "\n"
-  "Republish flux channels as DDS topics while a ROS 2 subscriber wants them.\n";
+  "Republish flux channels as DDS topics while a ROS 2 subscriber wants them.\n"
+  "\n"
+  "  --poll SEC            seconds between looks at the channels and the ROS graph (default: 1)\n"
+  "  --qos-reliability R   reliability of every relay's DDS publisher (default: best_effort)\n"
+  "  --qos-durability D    durability of every relay's DDS publisher (default: volatile)\n"
+  "  --qos-depth N         history depth of every relay's DDS publisher, and the frames its\n"
+  "                        flux subscription may fall behind (default: 1)\n";
 
 // Global: a signal handler reaches nothing else.
 std::atomic<bool> g_stop{false};  // NOLINT(*-avoid-non-const-global-variables)
@@ -51,14 +63,20 @@ std::atomic<bool> g_stop{false};  // NOLINT(*-avoid-non-const-global-variables)
 class Relay
 {
 public:
-  Relay(rclcpp::Node & node, const flux::Topic & topic, flux::Schemas::Type type, bool gpu)
+  // As in a publisher's ROS 2 mirror, the flux subscription keeps `qos.depth()` frames for a DDS
+  // publish that falls behind. It holds no frame while it publishes, so a publish that waits on a
+  // reliable reader never holds back the flux publisher.
+  Relay(
+    rclcpp::Node & node, const flux::Topic & topic, flux::Schemas::Type type, bool gpu,
+    const rclcpp::QoS & qos)
   : fingerprint_(topic.fingerprint),
     signpost_(topic.signpost),
     gpu_(gpu),
     type_(type),
-    sub_(node, topic.key, flux::QoS(1).max_borrow(1), {}, {}, topic.fingerprint),
-    pub_(node.create_generic_publisher(
-      topic.key, type.ros_type(), rclcpp::QoS(1).best_effort().durability_volatile())),
+    sub_(
+      node, topic.key, flux::QoS(static_cast<std::uint32_t>(qos.depth())).max_borrow(1), {}, {},
+      topic.fingerprint),
+    pub_(node.create_generic_publisher(topic.key, type.ros_type(), qos)),
     thread_([this] { run(); })
   {
   }
@@ -176,7 +194,7 @@ auto wanted(const rclcpp::Node & node, const std::string & topic) -> bool
 class Bridge
 {
 public:
-  explicit Bridge(rclcpp::Node & node) : node_(&node) {}
+  Bridge(rclcpp::Node & node, const rclcpp::QoS & qos) : node_(&node), qos_(qos) {}
 
   void tick()
   {
@@ -243,7 +261,7 @@ public:
       const flux::Schemas::Type type =
         gpu ? schemas_.at_gpu(topic.fingerprint) : schemas_.at(topic.fingerprint);
       try {
-        relays_.emplace(key, std::make_unique<Relay>(*node_, topic, type, gpu));
+        relays_.emplace(key, std::make_unique<Relay>(*node_, topic, type, gpu, qos_));
       } catch (const std::exception & e) {
         left_out(key, topic.signpost, e.what());
         continue;
@@ -277,6 +295,7 @@ private:
   }
 
   rclcpp::Node * node_;
+  rclcpp::QoS qos_;
   flux::Schemas schemas_;
   std::map<std::string, std::unique_ptr<Relay>> relays_;
   // Signposts of live channels already reported as not relayable.
@@ -285,30 +304,93 @@ private:
   std::map<std::string, std::uint32_t> left_out_;
 };
 
-// Empty for -h: the usage goes to stdout and the bridge does not start.
-auto parse(const std::vector<std::string> & args) -> std::optional<std::chrono::duration<double>>
+struct Options
 {
-  constexpr std::string_view kPollEq = "--poll=";
   std::chrono::duration<double> poll{1.0};
+  // The option names and values are those of `ros2 topic pub` and `ros2 topic echo`.
+  rclcpp::QoS qos{rclcpp::QoS(1).best_effort().durability_volatile()};
+};
+
+// The value of `name` at args[i], given as `name VALUE` or `name=VALUE`; i moves to the last
+// argument read. Empty when args[i] is another argument.
+auto value_of(const std::vector<std::string> & args, std::size_t & i, std::string_view name)
+  -> std::optional<std::string>
+{
+  const std::string & a = args[i];
+  if (a.size() > name.size() && a.compare(0, name.size(), name) == 0 && a[name.size()] == '=') {
+    return a.substr(name.size() + 1);
+  }
+  if (a != name) {
+    return std::nullopt;
+  }
+  if (i + 1 >= args.size()) {
+    throw std::invalid_argument("argument " + std::string(name) + ": expected one argument");
+  }
+  return args[++i];
+}
+
+auto invalid_choice(std::string_view option, const std::string & text, std::string_view choices)
+  -> std::invalid_argument
+{
+  return std::invalid_argument(
+    "argument " + std::string(option) + ": invalid choice: '" + text + "' (choose from " +
+    std::string(choices) + ")");
+}
+
+// A decimal whole number from 1 to the largest history depth DDS takes (a 32-bit signed int).
+auto depth_of(const std::string & text) -> std::size_t
+{
+  std::int64_t v = 0;
+  const char * end = text.data() + text.size();
+  const auto [at, ec] = std::from_chars(text.data(), end, v);
+  if (text.empty() || ec == std::errc::invalid_argument || at != end) {
+    throw std::invalid_argument("argument --qos-depth: Expects an integer");
+  }
+  if (ec == std::errc::result_out_of_range || v > std::numeric_limits<std::int32_t>::max()) {
+    throw std::invalid_argument(
+      "argument --qos-depth: Value must be at most " +
+      std::to_string(std::numeric_limits<std::int32_t>::max()));
+  }
+  if (v <= 0) {
+    throw std::invalid_argument("argument --qos-depth: Value must be positive");
+  }
+  return static_cast<std::size_t>(v);
+}
+
+// Empty for -h: the usage goes to stdout and the bridge does not start.
+auto parse(const std::vector<std::string> & args) -> std::optional<Options>
+{
+  Options o;
   for (std::size_t i = 1; i < args.size(); ++i) {
     const std::string & a = args[i];
     if (a == "-h" || a == "--help") {
       return std::nullopt;
     }
-    std::string text;
-    if (a.compare(0, kPollEq.size(), kPollEq) == 0) {
-      text = a.substr(kPollEq.size());
-    } else if (a == "--poll") {
-      if (i + 1 >= args.size()) {
-        throw std::invalid_argument("argument --poll: expected one argument");
+    if (const auto v = value_of(args, i, "--poll")) {
+      o.poll = std::chrono::duration<double>(flux_bridge::positive_number("--poll", *v));
+    } else if (const auto r = value_of(args, i, "--qos-reliability")) {
+      if (*r == "best_effort") {
+        o.qos.best_effort();
+      } else if (*r == "reliable") {
+        o.qos.reliable();
+      } else {
+        throw invalid_choice("--qos-reliability", *r, "'best_effort', 'reliable'");
       }
-      text = args[++i];
+    } else if (const auto d = value_of(args, i, "--qos-durability")) {
+      if (*d == "volatile") {
+        o.qos.durability_volatile();
+      } else if (*d == "transient_local") {
+        o.qos.transient_local();
+      } else {
+        throw invalid_choice("--qos-durability", *d, "'volatile', 'transient_local'");
+      }
+    } else if (const auto n = value_of(args, i, "--qos-depth")) {
+      o.qos.keep_last(depth_of(*n));
     } else {
       throw std::invalid_argument("unknown argument " + a);
     }
-    poll = std::chrono::duration<double>(flux_bridge::positive_number("--poll", text));
   }
-  return poll;
+  return o;
 }
 
 }  // namespace
@@ -319,15 +401,15 @@ auto main(int argc, char ** argv) -> int
   rclcpp::init(argc, argv, rclcpp::InitOptions(), rclcpp::SignalHandlerOptions::None);
   std::signal(SIGINT, [](int) { g_stop = true; });
   std::signal(SIGTERM, [](int) { g_stop = true; });
-  std::optional<std::chrono::duration<double>> poll;
+  std::optional<Options> options;
   try {
-    poll = parse(rclcpp::remove_ros_arguments(argc, argv));
+    options = parse(rclcpp::remove_ros_arguments(argc, argv));
   } catch (const std::exception & e) {
     std::cerr << e.what() << "\n" << kUsage;
     rclcpp::shutdown();
     return 2;
   }
-  if (!poll) {
+  if (!options) {
     std::cout << kUsage;
     rclcpp::shutdown();
     return 0;
@@ -336,11 +418,11 @@ auto main(int argc, char ** argv) -> int
   int rc = 0;
   try {
     auto node = std::make_shared<rclcpp::Node>(kNodePrefix + std::to_string(getpid()));
-    Bridge bridge(*node);
+    Bridge bridge(*node, options->qos);
     RCLCPP_INFO(node->get_logger(), "%zu installed message type(s) can be relayed", bridge.types());
     while (!g_stop) {
       bridge.tick();
-      for (auto waited = std::chrono::duration<double>(0); waited < *poll && !g_stop;
+      for (auto waited = std::chrono::duration<double>(0); waited < options->poll && !g_stop;
            waited += std::chrono::milliseconds(50)) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
       }

@@ -80,6 +80,42 @@ if(BUILD_TESTING)
   add_test(NAME bridge_takes_poll_equals COMMAND bridge --poll=0.5 --bogus)
   set_tests_properties(bridge_takes_poll_equals PROPERTIES
     PASS_REGULAR_EXPRESSION "unknown argument --bogus" TIMEOUT 10)
+  foreach(value BEST_EFFORT reliable_ "")
+    add_test(NAME "bridge_refuses_qos_reliability_${value}"
+      COMMAND bridge --qos-reliability "${value}")
+    set_tests_properties("bridge_refuses_qos_reliability_${value}" PROPERTIES
+      PASS_REGULAR_EXPRESSION "argument --qos-reliability: invalid choice: '${value}'" TIMEOUT 10)
+  endforeach()
+  foreach(value keep_all transient "")
+    add_test(NAME "bridge_refuses_qos_durability_${value}"
+      COMMAND bridge --qos-durability "${value}")
+    set_tests_properties("bridge_refuses_qos_durability_${value}" PROPERTIES
+      PASS_REGULAR_EXPRESSION "argument --qos-durability: invalid choice: '${value}'" TIMEOUT 10)
+  endforeach()
+  foreach(depth 0 -1)
+    add_test(NAME bridge_refuses_qos_depth_${depth} COMMAND bridge --qos-depth ${depth})
+    set_tests_properties(bridge_refuses_qos_depth_${depth} PROPERTIES
+      PASS_REGULAR_EXPRESSION "argument --qos-depth: Value must be positive" TIMEOUT 10)
+  endforeach()
+  foreach(depth abc 1.5 2x 0x10)
+    add_test(NAME bridge_refuses_qos_depth_${depth} COMMAND bridge --qos-depth ${depth})
+    set_tests_properties(bridge_refuses_qos_depth_${depth} PROPERTIES
+      PASS_REGULAR_EXPRESSION "argument --qos-depth: Expects an integer" TIMEOUT 10)
+  endforeach()
+  foreach(depth 2147483648 99999999999999999999)
+    add_test(NAME bridge_refuses_qos_depth_${depth} COMMAND bridge --qos-depth ${depth})
+    set_tests_properties(bridge_refuses_qos_depth_${depth} PROPERTIES
+      PASS_REGULAR_EXPRESSION "argument --qos-depth: Value must be at most 2147483647" TIMEOUT 10)
+  endforeach()
+  add_test(NAME bridge_refuses_qos_depth_without_a_value COMMAND bridge --qos-depth)
+  set_tests_properties(bridge_refuses_qos_depth_without_a_value PROPERTIES
+    PASS_REGULAR_EXPRESSION "argument --qos-depth: expected one argument" TIMEOUT 10)
+  # Refused for what follows them, so the valid values before it were taken in both forms.
+  add_test(NAME bridge_takes_qos_values COMMAND bridge --qos-reliability reliable
+    --qos-durability=transient_local --qos-depth 2147483647 --qos-reliability=best_effort
+    --qos-durability volatile --qos-depth=1 --bogus)
+  set_tests_properties(bridge_takes_qos_values PROPERTIES
+    PASS_REGULAR_EXPRESSION "unknown argument --bogus" TIMEOUT 10)
   add_test(NAME bridge_help COMMAND bridge -h)
   set_tests_properties(bridge_help PROPERTIES FAIL_REGULAR_EXPRESSION "unknown argument" TIMEOUT 10)
 endif()
