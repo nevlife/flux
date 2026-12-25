@@ -109,9 +109,12 @@ if(BUILD_TESTING)
   # Refused for what follows them, so the valid values before it were taken in both forms.
   add_test(NAME bridge_takes_qos_values COMMAND bridge --qos-reliability reliable
     --qos-durability=transient_local --qos-depth 1000 --qos-reliability=best_effort
-    --qos-durability volatile --qos-depth=1 --bogus)
+    --qos-durability volatile --qos-depth=1 --qos-reliability auto --qos-durability=auto --bogus)
   set_tests_properties(bridge_takes_qos_values PROPERTIES
     PASS_REGULAR_EXPRESSION "unknown argument --bogus" TIMEOUT 10)
+  add_test(NAME bridge_lists_auto_among_the_choices COMMAND bridge --qos-reliability x)
+  set_tests_properties(bridge_lists_auto_among_the_choices PROPERTIES PASS_REGULAR_EXPRESSION
+    "choose from 'auto', 'best_effort', 'reliable'" TIMEOUT 10)
   add_test(NAME bridge_help COMMAND bridge -h)
   set_tests_properties(bridge_help PROPERTIES FAIL_REGULAR_EXPRESSION "unknown argument" TIMEOUT 10)
 endif()

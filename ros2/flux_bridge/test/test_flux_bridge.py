@@ -529,10 +529,10 @@ def spin_for(node, seconds):
         rclpy.spin_once(node, timeout_sec=0.01)
 
 
-# DDS does not match a subscriber that asks for reliable with a best-effort publisher, so with the
-# default QoS the relay reaches only the best-effort one of two subscribers.
-def test_a_default_relay_reaches_only_a_best_effort_subscriber(node, bridge):
-    _, log = bridge
+# DDS does not match a subscriber that asks for reliable with a best-effort publisher, so a relay
+# told to be best-effort reaches only the best-effort one of two subscribers.
+def test_a_best_effort_relay_reaches_only_a_best_effort_subscriber(node, start_bridge):
+    _, log = start_bridge(extra=("--qos-reliability", "best_effort"))
     pub = flux.Publisher(node, topic("qos_default"), fingerprint=imu.FINGERPRINT__, **SMALL)
     reliable, best_effort = [], []
     subs = [
@@ -591,4 +591,111 @@ def test_a_transient_local_relay_gives_a_late_subscriber_its_last_depth_messages
     spin_for(node, 0.3)
     assert [m.linear_acceleration.z for m in late] == [3.0, 4.0, 5.0]
     node.destroy_subscription(late_sub)
+    node.destroy_subscription(sub)
+
+
+def latest_zs(got):
+    return [m.linear_acceleration.z for m in got]
+
+
+def sending(node, pub, start, seconds, rate=100):
+    """Sends a numbered Imu every 1/rate s for `seconds`, spinning in between; the last number."""
+    z = start
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        send_imu(node, pub, float(z))
+        spin_for(node, 1.0 / rate)
+        z += 1
+    return z
+
+
+# With no options the relay offers what its subscribers ask for, so an ordinary ROS 2 node (reliable,
+# the rclcpp and rclpy default) receives as well as a best-effort one.
+def test_by_default_a_reliable_and_a_best_effort_subscriber_both_receive(node, bridge):
+    _, log = bridge
+    pub = flux.Publisher(node, topic("qos_auto"), fingerprint=imu.FINGERPRINT__, **SMALL)
+    reliable, best_effort = [], []
+    subs = [
+        node.create_subscription(Imu, pub.topic_name, reliable.append, RELIABLE),
+        node.create_subscription(Imu, pub.topic_name, best_effort.append, BEST_EFFORT),
+    ]
+    assert eventually(lambda: f"{pub.topic_name}: relaying" in output(log))
+    assert mirrored(node, pub, reliable, 1.0) and mirrored(node, pub, best_effort, 2.0)
+    for s in subs:
+        node.destroy_subscription(s)
+
+
+# A relay that started best-effort is made anew as reliable once a reliable subscriber turns up,
+# and is not made best-effort again when that subscriber leaves while another stays.
+def test_a_relay_becomes_reliable_when_a_reliable_subscriber_appears(node, bridge):
+    _, log = bridge
+    pub = flux.Publisher(node, topic("qos_upgrade"), fingerprint=imu.FINGERPRINT__, **SMALL)
+    best_effort = []
+    be_sub = node.create_subscription(Imu, pub.topic_name, best_effort.append, BEST_EFFORT)
+    assert eventually(lambda: f"{pub.topic_name}: relaying as sensor_msgs/msg/Imu" in output(log))
+    assert mirrored(node, pub, best_effort, 0.0)
+    assert "best_effort" in output(log)
+    reliable = []
+    rel_sub = node.create_subscription(Imu, pub.topic_name, reliable.append, RELIABLE)
+    z = sending(node, pub, 1000, 0.2)
+    assert eventually(lambda: f"{pub.topic_name}: made anew as reliable" in output(log))
+    z = sending(node, pub, z, 1.0)
+    assert reliable, "the reliable subscriber got nothing"
+    late_be = [v for v in latest_zs(best_effort) if v >= z - 50]
+    assert late_be, "the best-effort subscriber stopped receiving"
+    node.destroy_subscription(rel_sub)
+    sending(node, pub, z, 0.3)
+    assert output(log).count(f"{pub.topic_name}: made anew") == 1
+    node.destroy_subscription(be_sub)
+
+
+# A transient_local subscriber makes the relay keep its last --qos-depth messages, and a later
+# transient_local subscriber gets those.
+def test_a_transient_local_subscriber_makes_the_relay_keep_the_last_depth_messages(
+    node, start_bridge
+):
+    _, log = start_bridge(extra=("--qos-depth", "3"))
+    pub = flux.Publisher(node, topic("qos_auto_tl"), fingerprint=imu.FINGERPRINT__, **SMALL)
+    first = []
+    latched = QoSProfile(depth=10, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+    sub = node.create_subscription(Imu, pub.topic_name, first.append, latched)
+    assert eventually(lambda: f"{pub.topic_name}: relaying" in output(log))
+    assert mirrored(node, pub, first, 0.0)
+    for z in range(1, 6):
+        send_imu(node, pub, float(z))
+        zs = float(z)
+        assert eventually(
+            lambda: zs in latest_zs(first), each=lambda: rclpy.spin_once(node, timeout_sec=0.01)
+        )
+    late = []
+    late_sub = node.create_subscription(Imu, pub.topic_name, late.append, latched)
+    assert eventually(lambda: len(late) >= 3, each=lambda: rclpy.spin_once(node, timeout_sec=0.01))
+    spin_for(node, 0.3)
+    assert latest_zs(late) == [3.0, 4.0, 5.0]
+    node.destroy_subscription(late_sub)
+    node.destroy_subscription(sub)
+
+
+# A frame published once, before any ROS 2 subscriber existed, is still in the flux publisher's
+# ring; a transient_local relay starts from it, so subscribers that come later get it.
+def test_a_frame_published_before_any_subscriber_reaches_a_later_transient_local_one(node, bridge):
+    _, log = bridge
+    pub = flux.Publisher(node, topic("qos_once"), fingerprint=imu.FINGERPRINT__, **SMALL)
+    m = Imu()
+    m.linear_acceleration.z = 42.0
+    imu_ros.msg_to_frame(m, imu.build__(pub)).commit__()
+    time.sleep(0.3)
+    latched = QoSProfile(depth=10, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+    first, second = [], []
+    sub = node.create_subscription(Imu, pub.topic_name, first.append, latched)
+    assert eventually(
+        lambda: latest_zs(first) == [42.0], each=lambda: rclpy.spin_once(node, timeout_sec=0.01)
+    )
+    later = node.create_subscription(Imu, pub.topic_name, second.append, latched)
+    assert eventually(
+        lambda: latest_zs(second) == [42.0], each=lambda: rclpy.spin_once(node, timeout_sec=0.01)
+    )
+    spin_for(node, 0.3)
+    assert latest_zs(first) == [42.0] and latest_zs(second) == [42.0]
+    node.destroy_subscription(later)
     node.destroy_subscription(sub)

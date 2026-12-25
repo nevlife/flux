@@ -32,6 +32,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace
@@ -41,20 +42,74 @@ constexpr std::int64_t kWaitNs = 200'000'000;
 constexpr const char * kNodePrefix = "flux_bridge_";
 constexpr const char * kUsage =
   "usage: ros2 run flux_bridge bridge [-h] [--poll SEC]\n"
-  "                                   [--qos-reliability {best_effort,reliable}]\n"
-  "                                   [--qos-durability {volatile,transient_local}]\n"
+  "                                   [--qos-reliability {auto,best_effort,reliable}]\n"
+  "                                   [--qos-durability {auto,volatile,transient_local}]\n"
   "                                   [--qos-depth N]\n"
   "\n"
   "Republish flux channels as DDS topics while a ROS 2 subscriber wants them.\n"
   "\n"
   "  --poll SEC            seconds between looks at the channels and the ROS graph (default: 1)\n"
-  "  --qos-reliability R   reliability of every relay's DDS publisher (default: best_effort)\n"
-  "  --qos-durability D    durability of every relay's DDS publisher (default: volatile)\n"
+  "  --qos-reliability R   reliability of every relay's DDS publisher (default: auto, reliable\n"
+  "                        when a subscriber asks for reliable or the relay is transient_local)\n"
+  "  --qos-durability D    durability of every relay's DDS publisher (default: auto,\n"
+  "                        transient_local when a subscriber asks for it)\n"
   "  --qos-depth N         history depth of every relay's DDS publisher, and the frames its\n"
   "                        flux subscription may fall behind, 1 to 1000 (default: 1)\n";
 
 // Global: a signal handler reaches nothing else.
 std::atomic<bool> g_stop{false};  // NOLINT(*-avoid-non-const-global-variables)
+
+// What a relay offers on the DDS side, and what its flux subscription keeps for it.
+struct RelayQos
+{
+  bool reliable = false;
+  bool transient_local = false;
+  std::size_t depth = 1;
+
+  [[nodiscard]] auto ros_qos() const -> rclcpp::QoS
+  {
+    rclcpp::QoS q(depth);
+    if (reliable) {
+      q.reliable();
+    } else {
+      q.best_effort();
+    }
+    if (transient_local) {
+      q.transient_local();
+    } else {
+      q.durability_volatile();
+    }
+    return q;
+  }
+
+  // As in a publisher's ROS 2 mirror, `depth` frames wait for a DDS publish that falls behind.
+  // Transient_local starts from the newest `depth` frames still in the flux publisher's ring, so a
+  // frame published before the relay existed (a map published once) is relayed and kept.
+  [[nodiscard]] auto flux_qos() const -> flux::QoS
+  {
+    const auto d = static_cast<std::uint32_t>(depth);
+    flux::QoS q(d);
+    q.replay(transient_local ? d : 0).max_borrow(1);
+    return q;
+  }
+
+  [[nodiscard]] auto text() const -> std::string
+  {
+    return std::string(reliable ? "reliable" : "best_effort") + ", " +
+           (transient_local ? "transient_local" : "volatile") + ", depth " + std::to_string(depth);
+  }
+
+  // Each policy at the stronger of the two.
+  [[nodiscard]] auto with(const RelayQos & o) const -> RelayQos
+  {
+    return {reliable || o.reliable, transient_local || o.transient_local, depth};
+  }
+
+  [[nodiscard]] auto same(const RelayQos & o) const -> bool
+  {
+    return reliable == o.reliable && transient_local == o.transient_local && depth == o.depth;
+  }
+};
 
 // One channel relayed to one ROS 2 publisher on its own thread. A thread rather than an executor
 // because relays come and go while the bridge runs; take_blocking parks on the futex, so an idle
@@ -62,20 +117,18 @@ std::atomic<bool> g_stop{false};  // NOLINT(*-avoid-non-const-global-variables)
 class Relay
 {
 public:
-  // As in a publisher's ROS 2 mirror, the flux subscription keeps `qos.depth()` frames for a DDS
-  // publish that falls behind. It holds no frame while it publishes, so a publish that waits on a
+  // The flux subscription holds no frame while the relay publishes, so a publish that waits on a
   // reliable reader never holds back the flux publisher.
   Relay(
     rclcpp::Node & node, const flux::Topic & topic, flux::Schemas::Type type, bool gpu,
-    const rclcpp::QoS & qos)
+    const RelayQos & qos)
   : fingerprint_(topic.fingerprint),
     signpost_(topic.signpost),
     gpu_(gpu),
     type_(type),
-    sub_(
-      node, topic.key, flux::QoS(static_cast<std::uint32_t>(qos.depth())).max_borrow(1), {}, {},
-      topic.fingerprint),
-    pub_(node.create_generic_publisher(topic.key, type.ros_type(), qos)),
+    qos_(qos),
+    sub_(node, topic.key, qos.flux_qos(), {}, {}, topic.fingerprint),
+    pub_(node.create_generic_publisher(topic.key, type.ros_type(), qos.ros_qos())),
     thread_([this] { run(); })
   {
   }
@@ -96,6 +149,8 @@ public:
 
   [[nodiscard]] auto fingerprint() const noexcept -> std::uint64_t { return fingerprint_; }
   [[nodiscard]] auto signpost() const noexcept -> const std::string & { return signpost_; }
+  [[nodiscard]] auto qos() const noexcept -> const RelayQos & { return qos_; }
+  [[nodiscard]] auto ros_type() const -> std::string { return type_.ros_type(); }
   // What ended the relay's thread early, or null.
   [[nodiscard]] auto failure() const noexcept -> const std::string *
   {
@@ -161,6 +216,7 @@ private:
   std::string signpost_;
   bool gpu_;
   flux::Schemas::Type type_;
+  RelayQos qos_;
   flux::Subscription sub_;
   std::shared_ptr<rclcpp::GenericPublisher> pub_;
   std::atomic<bool> stop_{false};
@@ -171,29 +227,68 @@ private:
   std::thread thread_;
 };
 
-template <class Infos>
-auto others(const rclcpp::Node & node, const Infos & infos) -> bool
+auto own(const rclcpp::Node & node, const rclcpp::TopicEndpointInfo & info) -> bool
 {
-  for (const auto & info : infos) {
-    if (info.node_name() != node.get_name() || info.node_namespace() != node.get_namespace()) {
-      return true;
-    }
-  }
-  return false;
+  return info.node_name() == node.get_name() && info.node_namespace() == node.get_namespace();
 }
 
-// Someone other than the bridge subscribes, and nobody else publishes: a publisher's own ROS 2
-// mirror already serves the topic, and a second publisher would hand every frame over twice.
-auto wanted(const rclcpp::Node & node, const std::string & topic) -> bool
+// What the ROS 2 subscriptions of a topic outside the bridge ask for.
+struct Asked
 {
-  return others(node, node.get_subscriptions_info_by_topic(topic)) &&
-         !others(node, node.get_publishers_info_by_topic(topic));
+  bool reliable = false;
+  bool transient_local = false;
+};
+
+// Empty unless someone other than the bridge subscribes and nobody else publishes: a publisher's
+// own ROS 2 mirror already serves the topic, and a second publisher would hand every frame over
+// twice.
+auto wanted(const rclcpp::Node & node, const std::string & topic) -> std::optional<Asked>
+{
+  std::optional<Asked> asked;
+  for (const auto & info : node.get_subscriptions_info_by_topic(topic)) {
+    if (own(node, info)) {
+      continue;
+    }
+    const rclcpp::QoS & q = info.qos_profile();
+    Asked & a = asked ? *asked : asked.emplace();
+    a.reliable = a.reliable || q.reliability() == rclcpp::ReliabilityPolicy::Reliable;
+    a.transient_local =
+      a.transient_local || q.durability() == rclcpp::DurabilityPolicy::TransientLocal;
+  }
+  if (!asked) {
+    return std::nullopt;
+  }
+  for (const auto & info : node.get_publishers_info_by_topic(topic)) {
+    if (!own(node, info)) {
+      return std::nullopt;
+    }
+  }
+  return asked;
 }
+
+// The policies given on the command line; an empty one follows the subscribers. The names and
+// values are those of `ros2 topic pub` and `ros2 topic echo`, with `auto` added.
+struct QosOptions
+{
+  std::optional<bool> reliable;
+  std::optional<bool> transient_local;
+  std::size_t depth = 1;
+
+  [[nodiscard]] auto choose(const Asked & a) const -> RelayQos
+  {
+    RelayQos q;
+    q.depth = depth;
+    q.transient_local = transient_local.value_or(a.transient_local);
+    // Cyclone DDS and Fast DDS hand kept messages to a late joiner only over reliable.
+    q.reliable = reliable.value_or(a.reliable || q.transient_local);
+    return q;
+  }
+};
 
 class Bridge
 {
 public:
-  Bridge(rclcpp::Node & node, const rclcpp::QoS & qos) : node_(&node), qos_(qos) {}
+  Bridge(rclcpp::Node & node, const QosOptions & qos) : node_(&node), qos_(qos) {}
 
   void tick()
   {
@@ -239,9 +334,26 @@ public:
       }
       const auto now = bridgeable.find(it->first);
       // A publisher that came back under another type within one poll is a new channel.
-      if (
-        now != bridgeable.end() && now->second.fingerprint == it->second->fingerprint() &&
-        wanted(*node_, it->first)) {
+      const std::optional<Asked> asked =
+        now != bridgeable.end() && now->second.fingerprint == it->second->fingerprint()
+          ? wanted(*node_, it->first)
+          : std::nullopt;
+      if (asked) {
+        // Never weaker while it has subscribers, so a subscriber that leaves changes nothing.
+        const RelayQos q = it->second->qos().with(qos_.choose(*asked));
+        if (!q.same(it->second->qos())) {
+          // A DDS publisher's QoS is fixed when it is made, so the relay is made anew.
+          it->second.reset();
+          try {
+            it->second = make(now->second, q);
+          } catch (const std::exception & e) {
+            left_out(it->first, now->second.signpost, e.what());
+            it = relays_.erase(it);
+            continue;
+          }
+          RCLCPP_INFO(
+            node_->get_logger(), "%s: made anew as %s", it->first.c_str(), q.text().c_str());
+        }
         ++it;
         continue;
       }
@@ -253,25 +365,39 @@ public:
       it = relays_.erase(it);
     }
     for (const auto & [key, topic] : bridgeable) {
-      if (relays_.count(key) || left_out_.count(topic.signpost) || !wanted(*node_, key)) {
+      if (relays_.count(key) || left_out_.count(topic.signpost)) {
         continue;
       }
-      const bool gpu = !schemas_.contains(topic.fingerprint);
-      const flux::Schemas::Type type =
-        gpu ? schemas_.at_gpu(topic.fingerprint) : schemas_.at(topic.fingerprint);
+      const std::optional<Asked> asked = wanted(*node_, key);
+      if (!asked) {
+        continue;
+      }
+      const RelayQos q = qos_.choose(*asked);
+      std::unique_ptr<Relay> relay;
       try {
-        relays_.emplace(key, std::make_unique<Relay>(*node_, topic, type, gpu, qos_));
+        relay = make(topic, q);
       } catch (const std::exception & e) {
         left_out(key, topic.signpost, e.what());
         continue;
       }
-      RCLCPP_INFO(node_->get_logger(), "%s: relaying as %s", key.c_str(), type.ros_type().c_str());
+      RCLCPP_INFO(
+        node_->get_logger(), "%s: relaying as %s (%s)", key.c_str(), relay->ros_type().c_str(),
+        q.text().c_str());
+      relays_.emplace(key, std::move(relay));
     }
   }
 
   [[nodiscard]] auto types() const noexcept -> std::size_t { return schemas_.size(); }
 
 private:
+  auto make(const flux::Topic & topic, const RelayQos & q) -> std::unique_ptr<Relay>
+  {
+    const bool gpu = !schemas_.contains(topic.fingerprint);
+    const flux::Schemas::Type type =
+      gpu ? schemas_.at_gpu(topic.fingerprint) : schemas_.at(topic.fingerprint);
+    return std::make_unique<Relay>(*node_, topic, type, gpu, q);
+  }
+
   // Tried again once its publisher restarts; the other channels keep relaying.
   void left_out(const std::string & key, const std::string & signpost, const std::string & why)
   {
@@ -294,7 +420,7 @@ private:
   }
 
   rclcpp::Node * node_;
-  rclcpp::QoS qos_;
+  QosOptions qos_;
   flux::Schemas schemas_;
   std::map<std::string, std::unique_ptr<Relay>> relays_;
   // Signposts of live channels already reported as not relayable.
@@ -306,8 +432,7 @@ private:
 struct Options
 {
   std::chrono::duration<double> poll{1.0};
-  // The option names and values are those of `ros2 topic pub` and `ros2 topic echo`.
-  rclcpp::QoS qos{rclcpp::QoS(1).best_effort().durability_volatile()};
+  QosOptions qos;
 };
 
 // The value of `name` at args[i], given as `name VALUE` or `name=VALUE`; i moves to the last
@@ -368,23 +493,23 @@ auto parse(const std::vector<std::string> & args) -> std::optional<Options>
     if (const auto v = value_of(args, i, "--poll")) {
       o.poll = std::chrono::duration<double>(flux_bridge::positive_number("--poll", *v));
     } else if (const auto r = value_of(args, i, "--qos-reliability")) {
-      if (*r == "best_effort") {
-        o.qos.best_effort();
-      } else if (*r == "reliable") {
-        o.qos.reliable();
+      if (*r == "auto") {
+        o.qos.reliable.reset();
+      } else if (*r == "best_effort" || *r == "reliable") {
+        o.qos.reliable = *r == "reliable";
       } else {
-        throw invalid_choice("--qos-reliability", *r, "'best_effort', 'reliable'");
+        throw invalid_choice("--qos-reliability", *r, "'auto', 'best_effort', 'reliable'");
       }
     } else if (const auto d = value_of(args, i, "--qos-durability")) {
-      if (*d == "volatile") {
-        o.qos.durability_volatile();
-      } else if (*d == "transient_local") {
-        o.qos.transient_local();
+      if (*d == "auto") {
+        o.qos.transient_local.reset();
+      } else if (*d == "volatile" || *d == "transient_local") {
+        o.qos.transient_local = *d == "transient_local";
       } else {
-        throw invalid_choice("--qos-durability", *d, "'volatile', 'transient_local'");
+        throw invalid_choice("--qos-durability", *d, "'auto', 'volatile', 'transient_local'");
       }
     } else if (const auto n = value_of(args, i, "--qos-depth")) {
-      o.qos.keep_last(depth_of(*n));
+      o.qos.depth = depth_of(*n);
     } else {
       throw std::invalid_argument("unknown argument " + a);
     }

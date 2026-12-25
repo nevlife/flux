@@ -13,8 +13,8 @@ bridge 없이 발행자가 직접 ROS 2 토픽도 발행 가능하다([발행자
 ## flux_bridge
 
 ```bash
-ros2 run flux_bridge bridge [--poll SEC] [--qos-reliability {best_effort,reliable}]
-                            [--qos-durability {volatile,transient_local}] [--qos-depth N]
+ros2 run flux_bridge bridge [--poll SEC] [--qos-reliability {auto,best_effort,reliable}]
+                            [--qos-durability {auto,volatile,transient_local}] [--qos-depth N]
 ```
 
 bridge는 노드 하나(`flux_bridge_<pid>`)를 생성하고, `--poll` 간격(기본 1 s)마다 채널 목록을 읽고, 아래 조건이 모두 맞는 채널만 중계한다. 그래서 구독자가 없는 채널에는 비용이 없다.
@@ -27,22 +27,28 @@ bridge는 노드 하나(`flux_bridge_<pid>`)를 생성하고, `--poll` 간격(�
 | 항목 | 값 |
 | --- | --- |
 | 프레임 경로 | 슬롯에서 프레임을 복사하고 view를 반납한 뒤, 그 사본에서 CDR bytes를 써서 `GenericPublisher`로 발행한다. 메시지 객체를 거치지 않는다. 필드를 arena에 저장한 프레임([concepts.md](concepts.md#arena))은 view를 반납하기 전에 그 필드까지 사본에 복사한다. GPU 메모리 채널은 aux와 payload의 호스트 사본을 한 메시지로 합친다 |
-| DDS QoS | 기본 depth 1, best-effort, volatile. `--qos-reliability`, `--qos-durability`, `--qos-depth`로 바꾼다([DDS QoS](#dds-qos)) |
-| flux QoS | depth는 `--qos-depth`와 같다(기본 1). `max_borrow` 1 |
+| DDS QoS | 기본은 그 토픽의 ROS 2 구독자가 요청한 reliability와 durability, depth 1이다. `--qos-reliability`, `--qos-durability`, `--qos-depth`로 바꾼다([DDS QoS](#dds-qos)) |
+| flux QoS | depth는 `--qos-depth`와 같다(기본 1). DDS 발행자가 transient_local이면 replay도 depth와 같다. `max_borrow` 1 |
 | 같은 이름의 채널 둘 | fingerprint가 다른 채널이 둘이면 signpost 순서로 첫 채널을 고른다 |
 | 하지 않는 것 | DDS -> flux 방향, 서비스, 액션, 파라미터. DDS로 녹화한 bag을 flux 구독자에게 재생하려면 [`convert_to_flux`](#ros-토픽을-flux-채널로-변환)로 바꾼다 |
 
 ### DDS QoS
 
-DDS(Fast DDS, CycloneDDS)는 reliable을 요청하는 구독자를 best-effort 발행자와 연결하지 않는다. rclcpp와 rclpy 구독의 기본값은 reliable이므로, 이 두 rmw에서 기본 QoS로 만든 ROS 2 노드는 기본 설정의 bridge에서 메시지를 받지 못한다. rmw_zenoh는 reliability가 달라도 연결하므로 기본 설정의 bridge에서도 받는다. 그런 노드가 받게 하려면 bridge를 `--qos-reliability reliable`로 실행한다. reliable 발행자는 best-effort 구독자와도 연결된다. 발행자를 고칠 수 있으면 mirror로도 같은 일을 한다([발행자의 ROS 2 mirror](#발행자의-ros-2-mirror)).
+기본값(`auto`)에서 relay는 DDS 발행자의 QoS를 그 토픽의 ROS 2 구독자에 맞춘다. bridge는 `--poll`마다 구독자 목록을 읽을 때 각 구독자가 요청한 QoS도 읽는다. bridge 밖의 구독자 중 하나라도 reliable을 요청하면 reliable로, transient_local을 요청하면 transient_local로 발행한다. 그래서 기본 QoS(rclcpp와 rclpy의 기본값은 reliable, volatile)로 만든 ROS 2 노드도 옵션 없이 받는다. reliable 발행자는 best-effort 구독자와도 연결되고, transient_local 발행자는 volatile 구독자와도 연결된다. DDS(Fast DDS, CycloneDDS)는 reliable을 요청하는 구독자를 best-effort 발행자와 연결하지 않으므로, `--qos-reliability best_effort`로 실행하면 그런 구독자는 받지 못한다. rmw_zenoh는 reliability가 달라도 연결한다. 발행자를 고칠 수 있으면 mirror로도 같은 일을 한다([발행자의 ROS 2 mirror](#발행자의-ros-2-mirror)).
 
-옵션의 이름과 값은 `ros2 topic pub`, `ros2 topic echo`의 옵션과 같다. 값은 bridge가 만드는 모든 relay에 적용되고, 잘못된 값이면 bridge가 시작하지 않고 오류를 출력한다. relay를 만드는 시점과 조건(위 목록)은 QoS와 관계없다.
+DDS 발행자의 QoS는 만든 뒤 바꿀 수 없다. 그래서 relay가 제공하는 것보다 강한 QoS를 요청하는 구독자가 나타나면, bridge는 다음 poll에서 그 relay를 더 강한 QoS로 다시 만든다. 구독자가 남아 있는 동안에는 relay의 QoS를 낮추지 않는다. 구독자가 모두 사라져 relay가 멈춘 뒤에 새로 만드는 relay는 그때 요청된 QoS를 따른다. relay를 다시 만들 때 구독자가 보는 것은 다음과 같다.
+
+- 이전 DDS 발행자가 보관하던 메시지는 사라진다.
+- 이전 relay가 멈춘 뒤 새 relay가 flux 채널에 붙기 전에 발행된 프레임과, 새 DDS 발행자가 구독자와 연결되기 전에 발행한 메시지는 그 구독자가 받지 못할 수 있다. 이 간격은 relay 하나를 멈추고 만드는 시간과 rmw가 새 발행자를 연결하는 시간을 더한 것이다.
+- 새 relay가 transient_local이면 flux 발행자의 링에 남은 최근 프레임부터 다시 중계하므로, 이미 받은 메시지를 `--qos-depth`개(링에 남은 프레임이 그보다 적으면 그 수)까지 한 번 더 받을 수 있다.
+
+옵션의 이름과 값은 `ros2 topic pub`, `ros2 topic echo`의 옵션에 `auto`를 더한 것이다. 값은 bridge가 만드는 모든 relay에 적용되고, 잘못된 값이면 bridge가 시작하지 않고 오류를 출력한다. relay를 만드는 시점과 조건(위 목록)은 QoS와 관계없다.
 
 | 옵션 | 기본값 | relay에서의 동작 |
 | --- | --- | --- |
-| `--qos-reliability` | `best_effort` | `reliable`이면 DDS가 발행자의 history(`--qos-depth`개)에 남은 메시지 중 구독자가 받지 못한 것을 다시 보낸다. 느리거나 멈춘 구독자 때문에 DDS 발행이 늦어져도 flux 발행자는 기다리지 않는다. relay는 view를 반납한 뒤 DDS로 발행하므로 그동안 슬롯을 점유하지 않는다. 그동안 들어온 프레임은 relay의 flux 구독 depth만큼 남고, 더 오래된 프레임은 중계하지 않는다. 늦어지는 것은 그 relay뿐이고 다른 채널의 relay는 각자 스레드에서 발행한다 |
-| `--qos-durability` | `volatile` | `transient_local`이면 relay의 DDS 발행자가 마지막으로 중계한 메시지 `--qos-depth`개를 보관하고, 나중에 들어온 transient_local 구독자에게 먼저 보낸다. Fast DDS와 CycloneDDS에서는 `--qos-reliability reliable`도 함께 줘야 보관한 메시지가 전달된다. Fast DDS는 그때도 best-effort로 구독한 구독자에게는 보관한 메시지를 보내지 않는다. rmw_zenoh는 reliability와 관계없이 보낸다. 보관은 relay가 있는 동안만이다. 구독자가 모두 사라지면 다음 poll에서 relay가 멈추고 보관한 메시지도 사라진다. relay의 flux 구독은 volatile이므로 relay가 생기기 전에 발행된 프레임은 중계하지 않는다 |
-| `--qos-depth` | 1 | DDS 발행자의 history depth(KEEP_LAST)이고, relay의 flux 구독 depth다. 1부터 1000까지 받는다. 상한을 둔 것은 `transient_local` relay가 보관하는 메시지가 bridge의 메모리를 쓰기 때문이다. `max_borrow`는 1 그대로라서 depth를 늘려도 발행자의 슬롯을 더 점유하지 않는다. `transient_local`이면 relay마다 depth에 메시지 크기를 곱한 만큼 bridge의 메모리를 쓴다(1 MiB 메시지에 depth 1000이면 약 1 GiB). relay가 멈추면 이 메모리는 반환된다 |
+| `--qos-reliability` | `auto` | `auto`이면 bridge 밖의 구독자 중 하나라도 reliable을 요청하거나 relay가 transient_local일 때 reliable이고, 아니면 best-effort다. transient_local relay를 reliable로 하는 것은 Fast DDS와 CycloneDDS가 보관한 메시지를 reliable 발행자에서만 전달하기 때문이다. `reliable`이면 DDS가 발행자의 history(`--qos-depth`개)에 남은 메시지 중 구독자가 받지 못한 것을 다시 보낸다. 느리거나 멈춘 구독자 때문에 DDS 발행이 늦어져도 flux 발행자는 기다리지 않는다. relay는 view를 반납한 뒤 DDS로 발행하므로 그동안 슬롯을 점유하지 않는다. 그동안 들어온 프레임은 relay의 flux 구독 depth만큼 남고, 더 오래된 프레임은 중계하지 않는다. 늦어지는 것은 그 relay뿐이고 다른 채널의 relay는 각자 스레드에서 발행한다 |
+| `--qos-durability` | `auto` | `auto`이면 bridge 밖의 구독자 중 하나라도 transient_local을 요청할 때 transient_local이고, 아니면 volatile이다. `transient_local`이면 relay의 flux 구독은 flux 발행자의 링에 남은 최근 프레임 `--qos-depth`개(링에 남은 프레임이 그보다 적으면 그 수)부터 중계한다. 그래서 relay가 생기기 전에 발행된 프레임(한 번 발행한 지도 등)도 링에 남아 있으면 중계된다. relay의 DDS 발행자는 마지막으로 중계한 메시지 `--qos-depth`개를 보관하고, 나중에 들어온 transient_local 구독자에게 먼저 보낸다. Fast DDS와 CycloneDDS에서는 relay가 reliable이어야 보관한 메시지가 전달된다. Fast DDS는 그때도 best-effort로 구독한 구독자에게는 보관한 메시지를 보내지 않는다. rmw_zenoh는 reliability와 관계없이 보낸다. 보관은 relay가 있는 동안만이다. 구독자가 모두 사라지면 다음 poll에서 relay가 멈추고 보관한 메시지도 사라진다 |
+| `--qos-depth` | 1 | DDS 발행자의 history depth(KEEP_LAST)이고, relay의 flux 구독 depth다. 1부터 1000까지 받는다. 상한을 둔 것은 `transient_local` relay가 보관하는 메시지가 bridge의 메모리를 쓰기 때문이다. `max_borrow`는 1 그대로라서 relay가 한 번에 점유하는 슬롯은 하나다. 다만 슬롯 수를 정하지 않은 기본 발행자는 relay의 depth만큼 최근 프레임을 남기려고 슬롯을 늘린다. `transient_local` relay는 relay마다 depth에 메시지 크기를 곱한 만큼 bridge의 메모리를 쓴다(1 MiB 메시지에 depth 1000이면 약 1 GiB). `auto`에서는 transient_local을 요청하는 구독자가 있는 토픽의 relay만 이 메모리를 쓴다. relay가 멈추면 이 메모리는 반환된다 |
 
 ### ros2 topic 하위 명령
 
