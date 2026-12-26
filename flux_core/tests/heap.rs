@@ -137,20 +137,38 @@ fn the_oldest_frame_is_overwritten_first_whatever_order_loans_commit_in() {
     assert_eq!(ch.lost(), 1);
 }
 
-/// Claim and take cost must not grow with the slot count (they scanned every slot before).
+/// Claim and take cost must not grow with the slot count (they scanned every slot before). Timed
+/// against a channel of few slots in the same process, in turns, each at its best so far: a busy
+/// host slows both, and no bound on the time alone holds there.
 #[test]
 fn publish_and_take_do_not_scan_every_slot() {
-    let mut ch = Channel::new(8, 65_535).unwrap();
-    let t0 = std::time::Instant::now();
-    for _ in 0..2000 {
-        assert_eq!(ch.publish(b"x"), Published::Ok);
-        assert!(ch.take().is_some());
+    use std::time::{Duration, Instant};
+    const CYCLES: u32 = 50;
+    fn cycles(ch: &mut Channel) -> Duration {
+        let t0 = Instant::now();
+        for _ in 0..CYCLES {
+            assert_eq!(ch.publish(b"x"), Published::Ok);
+            assert!(ch.take().is_some());
+        }
+        t0.elapsed()
     }
-    let each = t0.elapsed() / 2000;
-    assert!(
-        each < std::time::Duration::from_micros(20),
-        "{each:?} per cycle"
-    );
+    let mut few = Channel::new(8, 16).unwrap();
+    let mut many = Channel::new(8, 65_535).unwrap();
+    let (mut best_few, mut best_many) = (Duration::MAX, Duration::MAX);
+    // A scan of 65,535 slots makes a cycle hundreds of times dearer. Without one, a cycle on the
+    // large channel measured 1.0 to 1.5 times one on the small: it writes each slot for the first
+    // time.
+    for round in 1.. {
+        best_few = best_few.min(cycles(&mut few));
+        best_many = best_many.min(cycles(&mut many));
+        if best_many < best_few * 10 {
+            break;
+        }
+        assert!(
+            round < 30,
+            "{CYCLES} cycles took {best_many:?} on 65,535 slots and {best_few:?} on 16 at best"
+        );
+    }
 }
 
 #[test]

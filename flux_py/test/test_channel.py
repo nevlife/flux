@@ -107,7 +107,10 @@ def test_bytes_and_every_dtype_round_trip(node):
 
 
 def test_a_held_view_holds_its_slot_until_collected(node):
+    # Another subscription of this process keeps the subscriber number, so only the release of
+    # the frame can give its slot back.
     pub = flux.Publisher(node, topic("hold"), slot_size=64, slot_count=2)
+    keeper = flux.Subscription(node, topic("hold"), qos=flux.QoS(depth=2))
     sub = flux.Subscription(node, topic("hold"), qos=flux.QoS(depth=2, max_borrow=2))
     assert pub.publish(b"a")
     assert pub.publish(b"b")
@@ -118,6 +121,8 @@ def test_a_held_view_holds_its_slot_until_collected(node):
     del held
     gc.collect()
     assert pub.publish(b"c")
+    assert pub.publish(b"d")
+    del keeper
 
 
 @pytest.mark.parametrize(
