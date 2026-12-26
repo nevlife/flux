@@ -174,7 +174,9 @@ def test_a_watched_channel_is_relayed_and_a_bad_frame_is_skipped(node, bridge):
         m = Imu()
         m.header.frame_id = "imu"
         m.linear_acceleration.z = z
-        imu_ros.msg_to_frame(m, imu.build__(pub)).commit__()
+        b = imu.build__(pub)
+        imu_ros.msg_to_frame(m, b)
+        b.commit__()
         rclpy.spin_once(node, timeout_sec=0.01)
 
     def relayed(z):
@@ -419,7 +421,9 @@ def send_imu(node, pub, z):
     m = Imu()
     m.header.frame_id = "imu"
     m.linear_acceleration.z = z
-    imu_ros.msg_to_frame(m, imu.build__(pub)).commit__()
+    b = imu.build__(pub)
+    imu_ros.msg_to_frame(m, b)
+    b.commit__()
     rclpy.spin_once(node, timeout_sec=0.01)
 
 
@@ -689,7 +693,9 @@ def test_a_frame_published_before_any_subscriber_reaches_a_later_transient_local
     pub = flux.Publisher(node, topic("qos_once"), fingerprint=imu.FINGERPRINT__, **SMALL)
     m = Imu()
     m.linear_acceleration.z = 42.0
-    imu_ros.msg_to_frame(m, imu.build__(pub)).commit__()
+    b = imu.build__(pub)
+    imu_ros.msg_to_frame(m, b)
+    b.commit__()
     time.sleep(0.3)
     latched = QoSProfile(depth=10, durability=DurabilityPolicy.TRANSIENT_LOCAL)
     first, second = [], []
@@ -766,7 +772,9 @@ def test_a_frame_published_before_any_subscriber_reaches_later_transient_local_o
     )
     m = Imu()
     m.linear_acceleration.z = 42.0
-    imu_ros.msg_to_frame(m, imu.build__(pub)).commit__()
+    b = imu.build__(pub)
+    imu_ros.msg_to_frame(m, b)
+    b.commit__()
     time.sleep(0.3)
     latched = QoSProfile(depth=10, durability=DurabilityPolicy.TRANSIENT_LOCAL)
     first, second = [], []

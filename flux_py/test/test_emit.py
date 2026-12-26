@@ -510,7 +510,8 @@ def test_ros_bridge_round_trips_real_messages(tmp_path):
         def rt(mod, msg):
             buf = bytearray(1 << 20)
             b = mod.Builder(buf)
-            mod.msg_to_frame(msg, b)
+            # Nothing comes back, as in C++: the caller commits where it chooses.
+            assert mod.msg_to_frame(msg, b) is None
             back = mod.frame_to_msg(mod.View(memoryview(buf)[: b.size__]))
             # Equality is Python-level; only the C converter notices a numpy scalar in an int
             # field, and it aborts the process rather than raising.

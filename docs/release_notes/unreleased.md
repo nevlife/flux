@@ -377,3 +377,14 @@
     flux_wrapper::ImageCompressor::Options o;
     o.jpeg_backend = flux_wrapper::JpegBackend::Cpu;
     ```
+
+27. 생성된 Python `msg_to_frame(m, b)`와 `msg_to_frame_without_data(m, b)`가 `b`를 반환하지 않는다. C++와 같다. 복사와 발행을 따로 적는다.
+
+    ```python
+    # 전
+    imu_ros.msg_to_frame(m, imu.build__(pub)).commit__()
+    # 후
+    b = imu.build__(pub)
+    imu_ros.msg_to_frame(m, b)
+    b.commit__()
+    ```

@@ -729,7 +729,6 @@ def msg_to_frame_without_data(m, b):
     """As msg_to_frame, but for `data`: the caller writes it in place, or it travels apart (a GPU
     memory channel's payload)."""
 {to_frame}
-    return b
 
 
 def frame_to_msg_without_data(v, m=None):
@@ -772,7 +771,6 @@ def msg_to_frame(m, b):
     Builder directly when the data has not been built as a ROS message yet.
     """
 {to_frame}
-    return b
 
 
 def frame_to_msg(v, m=None):

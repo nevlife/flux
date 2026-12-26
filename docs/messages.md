@@ -41,7 +41,6 @@ ROS 쪽 두 파일의 함수는 두 언어에서 이름과 인자 순서가 같�
 | C++ `<snake>_ros.hpp` | Python `<snake>_ros.py` |
 | --- | --- |
 | `frame_to_msg(v, m)`은 `m`에 쓰고, `frame_to_msg(v)`는 새 메시지를 반환한다 | `frame_to_msg(v, m=None)` 하나다. `m`이 없으면 새 메시지를 만들고, 두 경우 모두 그 메시지를 반환한다. `frame_to_msg_without_data()`도 같다 |
-| `msg_to_frame(m, b)`는 값을 반환하지 않는다 | `msg_to_frame(m, b)`는 `b`를 반환한다. `msg_to_frame_without_data()`도 같다 |
 | `flux::RosAdapter<<pkg>::msg::<Msg>>`가 ROS 타입에서 어댑터를 찾는다 | 없다. 어댑터 모듈을 import한다 |
 | 없다. ROS 타입은 `<pkg>::msg::<Msg>`다 | `MESSAGE`가 rclpy 메시지 클래스다 |
 
