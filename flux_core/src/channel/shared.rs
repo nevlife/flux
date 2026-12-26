@@ -223,16 +223,28 @@ impl Deferred {
     }
 }
 
-/// Deferred work whose channel went first, which the GPU waiter lets go once it is done. A claim
-/// that was never published is given back then, so the publisher's drop, which letting go may run,
-/// frees the slot's arena blocks; held claimed, the slot would keep them for the process's life.
+/// Deferred work whose channel went first, let go on the reaper once it is done (`Late::hand_off`).
+/// A claim that was never published is given back then, so the publisher's drop, which letting go
+/// may run, frees the slot's arena blocks; held claimed, the slot would keep them for the process's
+/// life. A borrow is given back then too: another subscription of the process keeps the subscriber
+/// number, so the publisher cannot reclaim it as a dead subscriber's.
 struct Orphaned(Deferred);
 
 impl Drop for Orphaned {
     fn drop(&mut self) {
         let d = &self.0;
-        if d.seam == Seam::Commit && d.late.done() && !d.late.failed() {
-            d.keep.abort(d.slot);
+        if !d.late.done() || d.late.failed() {
+            return;
+        }
+        match d.seam {
+            Seam::Commit => d.keep.abort(d.slot),
+            Seam::Release => {
+                if d.leaked {
+                    d.keep.leases_leaked.fetch_sub(1, Ordering::Release); // order: leases_leaked
+                }
+                ledger::fenced(d.keep.trace_handle(), d.slot);
+                d.keep.end_borrow(d.slot, d.ticket);
+            }
         }
     }
 }
@@ -943,8 +955,7 @@ impl ChannelShared {
     }
 
     /// The channel is going: what it already reaped is given back here, on its thread; the rest
-    /// waits on the waiter, which lets it go once done (`Orphaned`). The borrows it held stay
-    /// counted until the process's subscriber number is let go, as for a subscriber that died.
+    /// is handed to the waiter and let go on the reaper once done (`Orphaned`).
     pub(super) fn orphan_late(&self) {
         self.reap_late();
         let pending = {

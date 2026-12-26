@@ -486,7 +486,8 @@ impl Late {
     }
 
     /// For work whose channel is gone: `x` is let go on the reaper once the work is done, or kept
-    /// for good if it failed, as a failed fence keeps its slot. Never touches shared memory.
+    /// for good if it failed, as a failed fence keeps its slot. Letting go may give a slot back in
+    /// shared memory; it runs here or on the waiter only if no reaper runs in this process.
     pub(crate) fn hand_off(&self, x: Box<dyn Send>) {
         let mut slot = self.0.orphan.lock().unwrap_or_else(PoisonError::into_inner);
         let state = self.0.state.load(Ordering::Acquire); // order: mark_state
@@ -509,7 +510,8 @@ fn settle_orphan(state: u32, x: Box<dyn Send>) {
 
 /// One thread per stream that defers or bounds a wait. A stream's events complete in order, so
 /// taking them in order never waits behind another stream's work. It sleeps in the driver until
-/// each is done and never touches a channel: giving the slot back stays on the channel's thread.
+/// each is done. A live channel gives the slot back on its own thread; an orphan's is given back
+/// on the reaper (`sys::retire`), here only if no reaper runs in this process.
 struct Waiter {
     queue: Mutex<VecDeque<Arc<Mark>>>,
     ready: Condvar,

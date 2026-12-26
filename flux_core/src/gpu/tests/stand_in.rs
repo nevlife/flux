@@ -188,6 +188,221 @@ fn a_deferred_release_holds_its_borrow_until_the_work_is_done() {
     assert_eq!(s.fence_failed(), 0);
 }
 
+/// How a release still on the device when its subscription goes is made.
+#[derive(Clone, Copy, PartialEq)]
+enum LateRelease {
+    /// `ReleaseMode::Deferred`, the frame dropped before its subscription.
+    Deferred,
+    /// `ReleaseMode::Deferred`, the frame dropped after its subscription.
+    DeferredAfter,
+    /// `ReleaseMode::Wait` whose bound ran out, the frame dropped before its subscription.
+    TimedOut,
+}
+
+/// Slots the publisher can claim once a release that outlived its subscription is done on the
+/// device. With `other`, a second subscription of this process stays on the topic and keeps the
+/// process's subscriber number, so only the release itself can give the slot back.
+fn claimable_after_an_orphaned_release(how: LateRelease, other: bool) -> usize {
+    let name = topic("orph");
+    let mut p = publisher(&name, Stream::create().unwrap());
+    for _ in 0..4 {
+        assert_eq!(p.publish(b"frame"), Published::Ok);
+    }
+    let stream = Stream::create().unwrap();
+    let mut s = subscriber(&name, stream.clone()).unwrap();
+    let other = other.then(|| subscriber(&name, Stream::default()).unwrap());
+    if how == LateRelease::TimedOut {
+        s.set_fence_timeout(10_000_000);
+    } else {
+        s.set_release_mode(ReleaseMode::Deferred);
+    }
+    let v = s.take().unwrap();
+    fake::submit(&stream);
+    if how == LateRelease::DeferredAfter {
+        drop(s);
+        drop(v);
+    } else {
+        drop(v);
+        drop(s);
+    }
+    assert_eq!(claimable(&mut p), 3, "given back while the device reads it");
+    fake::finish(&stream);
+    // The waiter and the reaper let the release go off this thread.
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut n = claimable(&mut p);
+    while n < 4 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(1));
+        n = claimable(&mut p);
+    }
+    drop(other);
+    n
+}
+
+/// The control, with no other subscription of the process: the release gives the slot back, and
+/// letting go of the process's subscriber number would too.
+#[test]
+fn a_deferred_release_outliving_the_only_subscription_frees_its_slot() {
+    if !stand_in("a_deferred_release_outliving_the_only_subscription_frees_its_slot") {
+        return;
+    }
+    assert_eq!(
+        claimable_after_an_orphaned_release(LateRelease::Deferred, false),
+        4
+    );
+}
+
+#[test]
+fn a_deferred_release_outliving_its_subscription_gives_its_slot_back() {
+    if !stand_in("a_deferred_release_outliving_its_subscription_gives_its_slot_back") {
+        return;
+    }
+    assert_eq!(
+        claimable_after_an_orphaned_release(LateRelease::Deferred, true),
+        4,
+        "the slot stays borrowed while another subscription of the process is on the topic"
+    );
+}
+
+#[test]
+fn a_deferred_release_made_after_its_subscription_went_gives_its_slot_back() {
+    if !stand_in("a_deferred_release_made_after_its_subscription_went_gives_its_slot_back") {
+        return;
+    }
+    assert_eq!(
+        claimable_after_an_orphaned_release(LateRelease::DeferredAfter, true),
+        4,
+        "the slot stays borrowed while another subscription of the process is on the topic"
+    );
+}
+
+#[test]
+fn a_timed_out_release_outliving_its_subscription_gives_its_slot_back() {
+    if !stand_in("a_timed_out_release_outliving_its_subscription_gives_its_slot_back") {
+        return;
+    }
+    assert_eq!(
+        claimable_after_an_orphaned_release(LateRelease::TimedOut, true),
+        4,
+        "the slot stays borrowed while another subscription of the process is on the topic"
+    );
+}
+
+fn eventually(mut done: impl FnMut() -> bool) -> bool {
+    let until = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+/// Sets its flag when dropped.
+struct Dropped(Arc<AtomicBool>);
+
+impl Drop for Dropped {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Slots the publisher can claim once a deferred release that outlived its subscription failed on
+/// the device, with `other` as above.
+fn claimable_after_a_failed_orphaned_release(other: bool) -> usize {
+    let name = topic("orphf");
+    let mut p = publisher(&name, Stream::create().unwrap());
+    let marker = topic("orphf_mark");
+    let mut marker_pub = publisher(&marker, Stream::create().unwrap());
+    for _ in 0..4 {
+        assert_eq!(p.publish(b"frame"), Published::Ok);
+        assert_eq!(marker_pub.publish(b"frame"), Published::Ok);
+    }
+    let stream = Stream::create().unwrap();
+    let mut s = subscriber(&name, stream.clone()).unwrap();
+    let other = other.then(|| subscriber(&name, Stream::default()).unwrap());
+    // On the same stream: the waiter takes its release after the orphan's.
+    let mut after = subscriber(&marker, stream.clone()).unwrap();
+    s.set_release_mode(ReleaseMode::Deferred);
+    after.set_release_mode(ReleaseMode::Deferred);
+    let v = s.take().unwrap();
+    let behind = after.take().unwrap();
+    fake::submit(&stream);
+    drop(v);
+    drop(s);
+    drop(behind);
+    assert_eq!(claimable(&mut p), 3, "given back while the device reads it");
+    fake::fail(&stream, LAUNCH_OUT_OF_RESOURCES);
+    assert!(
+        eventually(|| after.can_borrow() && after.fence_failed() == 1),
+        "the waiter did not reach the release behind the orphan's"
+    );
+    // The reaper takes in order: once this is dropped, an orphan it was given is too.
+    let reaped = Arc::new(AtomicBool::new(false));
+    sys::retire(Dropped(Arc::clone(&reaped)));
+    assert!(
+        eventually(|| reaped.load(Ordering::Acquire)),
+        "the reaper did not run"
+    );
+    let n = claimable(&mut p);
+    drop(other);
+    n
+}
+
+#[test]
+fn a_failed_deferred_release_outliving_its_subscription_keeps_its_slot() {
+    if !stand_in("a_failed_deferred_release_outliving_its_subscription_keeps_its_slot") {
+        return;
+    }
+    assert_eq!(claimable_after_a_failed_orphaned_release(true), 3);
+}
+
+#[test]
+fn a_failed_deferred_release_outliving_the_only_subscription_keeps_its_slot() {
+    if !stand_in("a_failed_deferred_release_outliving_the_only_subscription_keeps_its_slot") {
+        return;
+    }
+    assert_eq!(claimable_after_a_failed_orphaned_release(false), 3);
+}
+
+/// A release deferred on a segment the subscription left for a new publisher's is given back to
+/// the old one once: a second give-back would take the borrow `other` holds on the same slot.
+#[test]
+fn a_deferred_release_orphaned_by_a_reattach_is_given_back_once() {
+    if !stand_in("a_deferred_release_orphaned_by_a_reattach_is_given_back_once") {
+        return;
+    }
+    let name = topic("orphre");
+    let mut p = publisher(&name, Stream::create().unwrap());
+    assert_eq!(p.publish(b"frame"), Published::Ok);
+    let stream = Stream::create().unwrap();
+    let mut s = subscriber(&name, stream.clone()).unwrap();
+    let mut other = subscriber(&name, Stream::default()).unwrap();
+    s.set_release_mode(ReleaseMode::Deferred);
+    let held = other.take().unwrap();
+    let v = s.take().unwrap();
+    fake::submit(&stream);
+    drop(v);
+    let old = Arc::downgrade(&s.wait_handle());
+    let leaks = ledger::leaks();
+    drop(p);
+    let mut p = publisher(&name, Stream::create().unwrap());
+    assert_eq!(p.publish(b"frame"), Published::Ok);
+    assert!(eventually(|| s.take().is_some()), "no re-attach");
+    fake::finish(&stream);
+    assert!(
+        eventually(|| old.upgrade().is_none()),
+        "the old segment's channel is still held"
+    );
+    assert_eq!(
+        ledger::leaks(),
+        leaks,
+        "the old slot's borrow was not given back"
+    );
+    drop(held);
+    assert_eq!(other.misreleased(), 0, "the old slot was given back twice");
+}
+
 #[test]
 fn work_that_never_finishes_keeps_its_slot_and_its_caller_waits_only_the_bound() {
     if !stand_in("work_that_never_finishes_keeps_its_slot_and_its_caller_waits_only_the_bound") {
