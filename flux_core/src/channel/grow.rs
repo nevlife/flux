@@ -427,8 +427,9 @@ fn child_publisher_short_of_locked_memory() {
 /// gives them that memory itself, so the child can publish.
 #[test]
 fn a_slot_publisher_made_in_a_forked_child_gets_its_slots_without_the_filler() {
-    // The filler and the reaper, started in this process before the fork: a fork while another
-    // thread starts either leaves the child waiting on its start for good.
+    // The filler and the reaper, started in this process before the fork. The child's subscriber
+    // would otherwise start its own reaper, and the thread sanitizer ends a child of a process
+    // with threads that starts one.
     drop(slot_publisher(&name("before_fork"), 0, 0, true));
     crate::sys::start_reaper();
     let n = name("forked_child");

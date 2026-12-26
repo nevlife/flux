@@ -5,7 +5,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use super::shared::ChannelShared;
@@ -26,11 +26,14 @@ enum Ask {
 static ARENA_ASKED: AtomicBool = AtomicBool::new(false);
 
 /// The filler's queue and the fork generation it runs in.
-static FILLER: OnceLock<Option<(Sender<Ask>, u32)>> = OnceLock::new();
+static FILLER: sys::ForkOnce<Option<(Sender<Ask>, u32)>> = sys::ForkOnce::new();
 
-/// A housekeeping thread, at `SCHED_OTHER` whatever its creator ran at, as `flux-reaper`.
+/// A housekeeping thread, at `SCHED_OTHER` whatever its creator ran at, as `flux-reaper`. None in
+/// a child forked once its parent began one.
 fn sender() -> Option<&'static Sender<Ask>> {
     let started = FILLER.get_or_init(|| {
+        #[cfg(test)]
+        sys::in_start();
         let (tx, rx) = mpsc::channel();
         let builder = std::thread::Builder::new().name("flux-filler".into());
         let fill = move || {
@@ -41,9 +44,23 @@ fn sender() -> Option<&'static Sender<Ask>> {
         Some((tx, sys::fork_gen()))
     });
     match started {
-        Some((tx, born)) if *born == sys::fork_gen() => Some(tx),
+        Some(Some((tx, born))) if *born == sys::fork_gen() => Some(tx),
         _ => None,
     }
+}
+
+/// The filler if this process started one, without starting it: it takes no lock.
+fn running() -> Option<&'static Sender<Ask>> {
+    match FILLER.get() {
+        Some(Some((tx, born))) if *born == sys::fork_gen() => Some(tx),
+        _ => None,
+    }
+}
+
+/// On a cold path, before the arena's first block: `arena_ahead` runs inside the allocator and
+/// under any lock its caller holds, so it asks only a filler that runs already.
+pub(crate) fn start() {
+    sender();
 }
 
 /// Whether this process has a filler: none in a forked child or where the thread was refused,
@@ -71,8 +88,8 @@ pub(super) fn ask(sh: &ChannelShared) {
 /// Has the filler make the arena's pages usable ahead of its blocks; the caller does nothing
 /// when there is no filler, and its next blocks make their pages usable themselves.
 pub(crate) fn arena_ahead() {
-    if !ARENA_ASKED.swap(true, Ordering::Relaxed)
-        && let Some(tx) = sender()
+    if let Some(tx) = running()
+        && !ARENA_ASKED.swap(true, Ordering::Relaxed)
     {
         let _ = tx.send(Ask::Arena);
     }

@@ -1525,10 +1525,12 @@ fn attach_subscriber(
 }
 
 mod filler;
-pub(crate) use filler::arena_ahead;
+pub(crate) use filler::{arena_ahead, start as start_filler};
 pub mod hold;
 #[cfg(test)]
 pub(crate) use filler::{loan_soon, soon};
+#[cfg(test)]
+mod fork_start;
 #[cfg(test)]
 mod grow;
 #[cfg(test)]

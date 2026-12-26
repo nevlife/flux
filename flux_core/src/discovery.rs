@@ -54,20 +54,24 @@ const _: () = {
 /// take it from the node's context once a user sets it there.
 pub fn domain() -> u32 {
     static DOMAIN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *DOMAIN.get_or_init(|| match std::env::var("ROS_DOMAIN_ID") {
-        Err(_) => 0,
-        Ok(v) if v.trim().is_empty() => 0,
-        Ok(v) => v.trim().parse().unwrap_or_else(|_| {
-            eprintln!("flux: ROS_DOMAIN_ID={v:?} is not a number; flux channels use domain 0");
-            0
-        }),
+    *sys::once_unforked(&DOMAIN, || {
+        #[cfg(test)]
+        sys::in_start();
+        match std::env::var("ROS_DOMAIN_ID") {
+            Err(_) => 0,
+            Ok(v) if v.trim().is_empty() => 0,
+            Ok(v) => v.trim().parse().unwrap_or_else(|_| {
+                eprintln!("flux: ROS_DOMAIN_ID={v:?} is not a number; flux channels use domain 0");
+                0
+            }),
+        }
     })
 }
 
 /// `flux.v<layout>.d<domain>.`, the start of every channel object of this process's domain.
 pub(crate) fn channel_prefix() -> &'static str {
     static PREFIX: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    PREFIX.get_or_init(|| format!("flux.v{LAYOUT_VERSION}.d{}.", domain()))
+    sys::once_unforked(&PREFIX, || format!("flux.v{LAYOUT_VERSION}.d{}.", domain()))
 }
 
 /// Every byte but alnum and '_' becomes '.'. '_' stays so `/cam_left` and `/cam/left` differ.

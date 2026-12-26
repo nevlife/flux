@@ -12,7 +12,7 @@
 pub mod arena;
 mod driver;
 #[cfg(test)]
-mod fake;
+pub(crate) mod fake;
 mod fd;
 mod image;
 pub(crate) mod ledger;

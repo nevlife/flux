@@ -95,7 +95,7 @@ const COMMIT_STEP: u64 = 4 << 20;
 /// `flux.v<layout>.arena-<16 hex>`: a key cannot hold '-', so no channel name is one.
 fn prefix() -> &'static str {
     static PREFIX: OnceLock<String> = OnceLock::new();
-    PREFIX.get_or_init(|| format!("flux.v{LAYOUT_VERSION}.arena-"))
+    sys::once_unforked(&PREFIX, || format!("flux.v{LAYOUT_VERSION}.arena-"))
 }
 
 pub(crate) fn is_arena_entry(entry: &str) -> bool {
@@ -230,14 +230,16 @@ unsafe impl Sync for Arena {}
 // SAFETY: as above.
 unsafe impl Send for Arena {}
 
-static ARENA: OnceLock<Option<Arena>> = OnceLock::new();
+static ARENA: sys::ForkOnce<Option<Arena>> = sys::ForkOnce::new();
 
 /// The arena size `FLUX_ARENA_BYTES` asks for in bytes, `MAX_ARENA_BYTES` when unset; None for
 /// 0. A value that is not a number is refused with a message, as unset; one past the maximum is
 /// cut to it.
 pub fn configured() -> Option<usize> {
     static SIZE: OnceLock<Option<usize>> = OnceLock::new();
-    *SIZE.get_or_init(|| sized(std::env::var("FLUX_ARENA_BYTES").ok().as_deref()))
+    *sys::once_unforked(&SIZE, || {
+        sized(std::env::var("FLUX_ARENA_BYTES").ok().as_deref())
+    })
 }
 
 fn sized(var: Option<&str>) -> Option<usize> {
@@ -263,10 +265,11 @@ fn sized(var: Option<&str>) -> Option<usize> {
 }
 
 /// The process's arena, made on first use. None when it is off or could not be made, and in a
-/// forked child, whose copy of the allocator state would race its parent's.
+/// forked child, whose copy of the allocator state would race its parent's: also one forked while
+/// its parent made it.
 pub fn arena() -> Option<&'static Arena> {
     configured()?;
-    let a = ARENA.get_or_init(Arena::create).as_ref()?;
+    let a = ARENA.get_or_init(Arena::create)?.as_ref()?;
     attach_hook();
     (a.born == sys::fork_gen()).then_some(a)
 }
@@ -278,12 +281,18 @@ pub fn existing() -> Option<&'static Arena> {
 
 impl Arena {
     fn create() -> Option<Arena> {
+        #[cfg(test)]
+        sys::in_start();
         let size = configured()?;
-        Arena::open(size)
+        let a = Arena::open(size)
             .inspect_err(|e| {
                 eprintln!("flux: no arena, so frames larger than their slot are refused: {e}");
             })
-            .ok()
+            .ok()?;
+        // Before the first block: `alloc` asks only a filler that runs, as it may run inside the
+        // allocator or under its caller's locks.
+        crate::channel::start_filler();
+        Some(a)
     }
 
     fn open(size: usize) -> io::Result<Arena> {
@@ -664,7 +673,7 @@ fn hook_symbol(name: &CStr) -> Option<*mut c_void> {
 }
 
 fn attach_hook() {
-    static ATTACHED: OnceLock<()> = OnceLock::new();
+    static ATTACHED: sys::ForkOnce<()> = sys::ForkOnce::new();
     ATTACHED.get_or_init(|| {
         let (Some(a), Some(sym)) = (existing(), hook_symbol(c"flux_heaphook_attach")) else {
             return;
@@ -714,8 +723,9 @@ pub fn scope_enter() -> bool {
     if arena().is_none() {
         return false;
     }
-    let Some(f) = *ENTER.get_or_init(|| hook_symbol(c"flux_heaphook_enter").map(|p| p as usize))
-    else {
+    let Some(f) = *sys::once_unforked(&ENTER, || {
+        hook_symbol(c"flux_heaphook_enter").map(|p| p as usize)
+    }) else {
         return false;
     };
     // SAFETY: the hook exports this symbol with this signature.
@@ -727,8 +737,9 @@ pub fn scope_enter() -> bool {
 
 pub fn scope_leave() {
     static LEAVE: OnceLock<Option<usize>> = OnceLock::new();
-    if let Some(f) = *LEAVE.get_or_init(|| hook_symbol(c"flux_heaphook_leave").map(|p| p as usize))
-    {
+    if let Some(f) = *sys::once_unforked(&LEAVE, || {
+        hook_symbol(c"flux_heaphook_leave").map(|p| p as usize)
+    }) {
         // SAFETY: the hook exports this symbol with this signature.
         let leave = unsafe { std::mem::transmute::<usize, ScopeFn>(f) };
         // SAFETY: no preconditions.

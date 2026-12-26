@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::{Mutex, MutexGuard, Once, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Held {
@@ -44,15 +44,23 @@ static LEDGER: Mutex<Ledger> = Mutex::new(Ledger {
 });
 
 fn ledger() -> Option<MutexGuard<'static, Ledger>> {
-    static AT_EXIT: Once = Once::new();
+    static AT_EXIT: crate::sys::ForkOnce<()> = crate::sys::ForkOnce::new();
     if !cfg!(debug_assertions) {
         return None;
     }
-    AT_EXIT.call_once(|| {
+    AT_EXIT.get_or_init(|| {
+        #[cfg(test)]
+        crate::sys::in_start();
         // SAFETY: registers a function with C linkage that takes nothing.
         unsafe { libc::atexit(at_exit) };
     });
     Some(LEDGER.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// On a cold path, the driver's load: what the ledger records is made later, some of it under GPU
+/// locks, where its first use would take the fork lock.
+pub(crate) fn start() {
+    drop(ledger());
 }
 
 pub(crate) fn made(what: Held, bytes: usize) {

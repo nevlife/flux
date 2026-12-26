@@ -4,7 +4,6 @@
 //! then truncates pointers.
 
 use std::ffi::{CStr, c_int, c_uint, c_void};
-use std::sync::OnceLock;
 
 use crate::sys;
 
@@ -187,12 +186,26 @@ impl Driver {
     /// closed: unloading a driver this process initialized would pull it from under any CUDA the
     /// application loads later.
     pub(crate) fn get() -> &'static Driver {
-        static DRIVER: OnceLock<Driver> = OnceLock::new();
-        DRIVER.get_or_init(Driver::load)
+        static DRIVER: sys::ForkOnce<Driver> = sys::ForkOnce::new();
+        /// For a child forked while its parent loaded the driver: of no generation, so unusable.
+        static FORKED: Driver = Driver {
+            lib: 0,
+            core: Err(FORKED_WHY),
+            host_reg: Err(FORKED_WHY),
+            vmm: Err(FORKED_WHY),
+            copies: Err(FORKED_WHY),
+            host_export: Err(FORKED_WHY),
+            born: u32::MAX,
+        };
+        const FORKED_WHY: &str = "this process was forked while its parent loaded CUDA";
+        DRIVER.get_or_init(Driver::load).unwrap_or(&FORKED)
     }
 
     fn load() -> Driver {
+        #[cfg(test)]
+        sys::in_start();
         sys::watch_fork();
+        super::ledger::start();
         #[cfg(test)]
         if std::env::var_os(super::fake::ENV).is_some() {
             return super::fake::driver();

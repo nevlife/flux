@@ -11,7 +11,7 @@ use std::fs::OpenOptions;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr::{self, NonNull};
-use std::sync::Once;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::error::{Error, Result};
@@ -206,21 +206,23 @@ pub(crate) fn map_shared(fd: RawFd, bytes: usize) -> io::Result<NonNull<u8>> {
 /// puts them in; the payloads opt out with `MADV_DONTDUMP`.
 #[cfg(debug_assertions)]
 pub(crate) fn dump_shared_mappings() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        const FILE_SHARED: u32 = 1 << 3;
-        let path = "/proc/self/coredump_filter";
-        let Some(now) = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| u32::from_str_radix(s.trim(), 16).ok())
-        else {
-            return;
-        };
-        if now & FILE_SHARED == 0 {
-            // The kernel parses with base 0, so hex needs its 0x.
-            let _ = std::fs::write(path, format!("{:#x}", now | FILE_SHARED));
-        }
-    });
+    // Not a once, which takes the fork lock: a subscriber maps its segment under it. Two threads
+    // may both set the bit, and a child forked meanwhile sets it in its own filter.
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    const FILE_SHARED: u32 = 1 << 3;
+    if DONE.load(Ordering::Relaxed) {
+        return;
+    }
+    let path = "/proc/self/coredump_filter";
+    if let Some(now) = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| u32::from_str_radix(s.trim(), 16).ok())
+        && now & FILE_SHARED == 0
+    {
+        // The kernel parses with base 0, so hex needs its 0x.
+        let _ = std::fs::write(path, format!("{:#x}", now | FILE_SHARED));
+    }
+    DONE.store(true, Ordering::Relaxed);
 }
 
 pub(crate) fn map_readonly(fd: RawFd, bytes: usize) -> io::Result<NonNull<u8>> {
@@ -447,14 +449,16 @@ pub(crate) fn spawn_helper<T: Send + 'static>(
 type Retired = Box<dyn Send>;
 
 /// The thread `retire` hands things to, and the fork generation it runs in.
-static REAPER: std::sync::OnceLock<Option<(std::sync::mpsc::Sender<Retired>, u32)>> =
-    std::sync::OnceLock::new();
+static REAPER: ForkOnce<Option<(std::sync::mpsc::Sender<Retired>, u32)>> = ForkOnce::new();
 
 /// On a cold path, before an executor thread may `retire` anything. A housekeeping thread nobody
 /// waits for, so it drops to `SCHED_OTHER` at nice 0 whatever its creator ran at: an inherited RT
-/// policy would let page freeing preempt the RT threads it exists to spare.
+/// policy would let page freeing preempt the RT threads it exists to spare. None in a child forked
+/// once its parent began one.
 pub(crate) fn start_reaper() {
     REAPER.get_or_init(|| {
+        #[cfg(test)]
+        in_start();
         let (tx, rx) = std::sync::mpsc::channel::<Retired>();
         let builder = std::thread::Builder::new().name("flux-reaper".into());
         let reap = move || {
@@ -647,22 +651,123 @@ impl<T> Drop for PiGuard<'_, T> {
 static LIVE: PiMutex<Vec<RawFd>> = PiMutex::new(Vec::new());
 
 // Guards process-wide registries (the subscriber leases). fork() takes it first, so a child never
-// starts with it held by a thread that did not come along. Taken before LIVE, never after. A
-// re-attach takes it on an executor thread.
+// starts with it held by a thread that did not come along. Taken before LIVE, never after: what
+// runs under LIVE, the heap hook's allocations among it, takes no other lock but the arena's. A
+// once (`ForkOnce`, `once_unforked`) may take it while its caller holds another lock, and takes
+// nothing under it. A re-attach takes it on an executor thread.
 static REGISTRY: PiMutex<()> = PiMutex::new(());
-static ATFORK: Once = Once::new();
 static FORK_GEN: AtomicU32 = AtomicU32::new(0);
+/// 0 before the fork handlers are registered, `REGISTERED` after, and between, the pid of the
+/// process a thread of which registers them. A child forked meanwhile finds its parent's pid there,
+/// unless `fork_child` ran in it, and registers them itself.
+static ATFORK: AtomicU32 = AtomicU32::new(0);
+const REGISTERED: u32 = u32::MAX;
 
 /// Bumped in every forked child, so state made before a fork knows it is the parent's copy.
 pub(crate) fn fork_gen() -> u32 {
     FORK_GEN.load(Ordering::Relaxed)
 }
 
+/// Not a `Once`, which a child forked during the registration would find running for good.
 pub(crate) fn watch_fork() {
-    ATFORK.call_once(|| {
-        // SAFETY: the handlers are extern "C" fns that live for the program.
-        unsafe { libc::pthread_atfork(Some(fork_prepare), Some(fork_parent), Some(fork_child)) };
-    });
+    if ATFORK.load(Ordering::Relaxed) != REGISTERED {
+        register_fork_handlers();
+    }
+}
+
+#[cold]
+fn register_fork_handlers() {
+    let me = getpid().cast_unsigned();
+    loop {
+        let seen = ATFORK.load(Ordering::Relaxed);
+        if seen == REGISTERED {
+            return;
+        }
+        if seen == me {
+            // Another thread of this process registers them. A sleep, unlike a yield, lets it run
+            // whatever the two threads' priorities.
+            std::thread::sleep(std::time::Duration::from_micros(50));
+            continue;
+        }
+        // None yet, or a parent forked this process while it registered them. Twice is harmless:
+        // the handlers do their work once a fork.
+        if ATFORK
+            .compare_exchange(seen, me, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            #[cfg(test)]
+            in_start();
+            // SAFETY: the handlers are extern "C" fns that live for the program.
+            unsafe {
+                libc::pthread_atfork(Some(fork_prepare), Some(fork_parent), Some(fork_child))
+            };
+            ATFORK.store(REGISTERED, Ordering::Relaxed);
+            return;
+        }
+    }
+}
+
+/// A value made once, which a forked child never waits for. A `OnceLock` would leave a child forked
+/// while another thread makes the value waiting for good: that thread did not come along. Here the
+/// child sees that another fork generation began the value and goes without it, as a child forked
+/// after the value was made goes without one of its parent's generation. A child forked before any
+/// thread began makes its own.
+pub(crate) struct ForkOnce<T> {
+    value: OnceLock<T>,
+    /// The fork generation that began making the value, `u32::MAX` before one did. Written under
+    /// the fork lock, so a child that inherits a value being made inherits this too.
+    began: AtomicU32,
+}
+
+impl<T> ForkOnce<T> {
+    pub(crate) const fn new() -> ForkOnce<T> {
+        ForkOnce {
+            value: OnceLock::new(),
+            began: AtomicU32::new(u32::MAX),
+        }
+    }
+
+    pub(crate) fn get(&self) -> Option<&T> {
+        self.value.get()
+    }
+
+    /// The value, made on first use. None in a child forked while its parent made it.
+    pub(crate) fn get_or_init(&self, make: impl FnOnce() -> T) -> Option<&T> {
+        if let Some(v) = self.value.get() {
+            return Some(v);
+        }
+        // Read without the lock: a child forked mid-start asks on every call. A process's threads
+        // store only its own generation, and only after reading none or that one, so another
+        // generation here was inherited at the fork from an ancestor (whose generation is lower)
+        // and stays for the process's life: the answer cannot change.
+        let began = self.began.load(Ordering::Relaxed);
+        if began != u32::MAX && began != fork_gen() {
+            return None;
+        }
+        // Asked again under the lock: a fork made on this thread since the read above (from a
+        // signal handler) leaves its child here with an ancestor's generation in `began`.
+        let ours = fork_safe(|| {
+            let (began, now) = (self.began.load(Ordering::Relaxed), fork_gen());
+            let ours = began == u32::MAX || began == now;
+            if ours {
+                self.began.store(now, Ordering::Relaxed);
+            }
+            ours
+        });
+        ours.then(|| self.value.get_or_init(make))
+    }
+}
+
+/// `cell`'s value, made on first use and stored under the fork lock, so a child finds the cell
+/// empty or set, never being set: for a value every process needs. `make` runs outside the lock
+/// and may run on two threads at once, so it must be the same value whoever makes it.
+pub(crate) fn once_unforked<T>(cell: &OnceLock<T>, make: impl FnOnce() -> T) -> &T {
+    if let Some(v) = cell.get() {
+        return v;
+    }
+    // A value another thread stored first is dropped here, after the lock.
+    let mut v = Some(make());
+    fork_safe(|| cell.get_or_init(|| v.take().expect("made above")))
 }
 
 fn with_live_fds(f: impl FnOnce(&mut Vec<RawFd>)) {
@@ -708,26 +813,153 @@ pub(crate) fn test_output(cmd: &mut std::process::Command) -> std::process::Outp
     child.wait_with_output().unwrap()
 }
 
-/// Runs `f` with no `fork()` in between. `f` may open and close `LiveFd`s.
+#[cfg(test)]
+thread_local! {
+    /// Runs once on this thread inside the next process-wide start it makes (the reaper, the
+    /// filler, the fork handlers, the arena, the driver, the domain, the GPU ledger), to fork
+    /// while it runs.
+    pub(crate) static IN_START: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn in_start() {
+    if let Some(f) = IN_START.take() {
+        f();
+    }
+}
+
+/// Whether this process runs `test` alone; if not, runs it again in a process of its own, with
+/// `env`, and checks it passed there. For a start that must be its process's first.
+#[cfg(test)]
+pub(crate) fn alone(test: &str, env: &[(&str, &str)]) -> bool {
+    const ENV: &str = "FLUX_TEST_ALONE";
+    if std::env::var_os(ENV).is_some() {
+        return true;
+    }
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args([test, "--exact", "--test-threads=1", "--nocapture"])
+        .env(ENV, "1");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = test_output(&mut cmd);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    false
+}
+
+/// Holds a thread inside `start` at its `in_start`, forks another thread meanwhile, and runs
+/// `child` in the child. The child's exit code, or what it did not do within 30 s, after which it
+/// is killed. A child whose pid never came back dies of SIGALRM.
+#[cfg(test)]
+pub(crate) fn fork_during(
+    start: impl FnOnce() + Send + 'static,
+    child: impl FnOnce() -> i32 + Send + 'static,
+) -> std::result::Result<i32, String> {
+    use std::time::{Duration, Instant};
+    let limit = Duration::from_secs(30);
+    let (held_tx, held) = std::sync::mpsc::channel();
+    let (go, go_rx) = std::sync::mpsc::channel::<()>();
+    let starter = std::thread::spawn(move || {
+        IN_START.set(Some(Box::new(move || {
+            let _ = held_tx.send(());
+            let _ = go_rx.recv();
+        })));
+        start();
+    });
+    if held.recv_timeout(limit).is_err() {
+        return Err("the start did not reach its hook: it was not the process's first".into());
+    }
+    let (pid_tx, pid_rx) = std::sync::mpsc::channel();
+    let forker = std::thread::spawn(move || {
+        // SAFETY: the child runs `child` and ends with _exit.
+        let pid = unsafe { test_fork() };
+        if pid == 0 {
+            // SAFETY: plain syscall.
+            unsafe { libc::alarm(60) };
+            let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(child)).unwrap_or(101);
+            // SAFETY: ends the child without running the parent's destructors.
+            unsafe { libc::_exit(code) };
+        }
+        let _ = pid_tx.send(pid);
+    });
+    let until = Instant::now() + limit;
+    let Ok(pid) = pid_rx.recv_timeout(limit) else {
+        return Err("the fork did not return".into());
+    };
+    forker.join().unwrap();
+    let mut status = 0;
+    let ended = loop {
+        // SAFETY: reaps our own child.
+        if unsafe { libc::waitpid(pid, &raw mut status, libc::WNOHANG) } == pid {
+            break true;
+        }
+        if Instant::now() > until {
+            // SAFETY: our own child.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            // SAFETY: as above.
+            unsafe { libc::waitpid(pid, &raw mut status, 0) };
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let _ = go.send(());
+    starter.join().unwrap();
+    if !ended {
+        return Err(
+            "the child did not end within 30 s and was killed: it waited for a start that a \
+             thread of its parent was making at the fork"
+                .into(),
+        );
+    }
+    if !libc::WIFEXITED(status) {
+        return Err(format!("the child did not exit: status {status:#x}"));
+    }
+    Ok(libc::WEXITSTATUS(status))
+}
+
+/// Runs `f` with no `fork()` in between. `f` may open and close `LiveFd`s. Not reentrant: `f`
+/// must not reach `fork_safe` again.
 pub(crate) fn fork_safe<R>(f: impl FnOnce() -> R) -> R {
     watch_fork();
     let _held = REGISTRY.lock();
     f()
 }
 
+thread_local! {
+    /// This thread's fork ran `fork_prepare`: a process that registered the handlers again over
+    /// its parent's copy runs each of them twice a fork.
+    static FORKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 extern "C" fn fork_prepare() {
+    if FORKING.replace(true) {
+        return;
+    }
     REGISTRY.lock_raw();
     LIVE.lock_raw();
 }
 
 extern "C" fn fork_parent() {
+    if !FORKING.replace(false) {
+        return;
+    }
     LIVE.unlock_raw();
     REGISTRY.unlock_raw();
 }
 
 extern "C" fn fork_child() {
+    if !FORKING.replace(false) {
+        return;
+    }
     TID.with(|t| t.set(0));
     FORK_GEN.fetch_add(1, Ordering::Relaxed);
+    ATFORK.store(REGISTERED, Ordering::Relaxed);
     // SAFETY: fork_prepare took LIVE, and the child is the only thread.
     let fds = unsafe { &mut *LIVE.data.get() };
     for &fd in fds.iter() {
@@ -969,5 +1201,73 @@ mod tests {
             );
             std::thread::yield_now();
         }
+    }
+}
+
+/// The first uses of a once under Miri: two at once both see one value, and in a child forked
+/// while its parent made it neither waits.
+#[cfg(test)]
+mod race {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
+
+    use super::{ForkOnce, REGISTRY, fork_gen, once_unforked};
+
+    #[test]
+    fn two_first_uses_at_once_make_one_value() {
+        static MADE: AtomicU32 = AtomicU32::new(0);
+        static FORK_ONCE: ForkOnce<u32> = ForkOnce::new();
+        static UNFORKED: OnceLock<u32> = OnceLock::new();
+        static UNFORKED_MADE: AtomicU32 = AtomicU32::new(0);
+        let get = || {
+            let a = *FORK_ONCE
+                .get_or_init(|| MADE.fetch_add(1, Ordering::Relaxed) + 10)
+                .unwrap();
+            // Made outside the lock, so perhaps on both threads: the same value either way.
+            let b = *once_unforked(&UNFORKED, || {
+                UNFORKED_MADE.fetch_add(1, Ordering::Relaxed);
+                20
+            });
+            (a, b)
+        };
+        let (one, two) = std::thread::scope(|s| {
+            let one = s.spawn(get);
+            let two = s.spawn(get);
+            (one.join().unwrap(), two.join().unwrap())
+        });
+        assert_eq!(one, (10, 20));
+        assert_eq!(two, (10, 20));
+        assert_eq!(MADE.load(Ordering::Relaxed), 1);
+        assert!((1..=2).contains(&UNFORKED_MADE.load(Ordering::Relaxed)));
+    }
+
+    /// As in a child forked while its parent made the value: another generation began it. Every
+    /// use goes without it and makes nothing, and none waits for the fork lock, held here
+    /// meanwhile.
+    #[test]
+    fn a_once_another_generation_began_is_refused_without_the_lock() {
+        static INHERITED: ForkOnce<u32> = ForkOnce::new();
+        INHERITED
+            .began
+            .store(fork_gen().wrapping_add(1), Ordering::Relaxed);
+        let held = REGISTRY.lock();
+        let done = AtomicU32::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    assert!(INHERITED.get_or_init(|| unreachable!()).is_none());
+                    done.fetch_add(1, Ordering::Relaxed);
+                });
+            }
+            let until = Instant::now() + Duration::from_secs(10);
+            while done.load(Ordering::Relaxed) < 2 && Instant::now() < until {
+                std::thread::yield_now();
+            }
+            let under_the_lock = done.load(Ordering::Relaxed);
+            drop(held);
+            assert_eq!(under_the_lock, 2, "a use waited for the fork lock");
+        });
+        assert!(INHERITED.get().is_none());
     }
 }
