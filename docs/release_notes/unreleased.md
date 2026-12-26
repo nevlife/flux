@@ -65,6 +65,7 @@
 * executor가 flux 구독, `Join`, flux message_filters 입력의 콜백 대신 훅을 부른다(C++ `Executor::on_callback(hook)`, `PartitionedExecutor::on_callback(group, hook)`과 모든 그룹용 `on_callback(make)`, `ComponentManager::callback_hook(node, group)`, Python `Executor.on_callback(hook)`, `PartitionedExecutor.on_callback(group, hook)`). 훅은 콜백이 받는 프레임과 그중 끝의 몇 개가 `Join`의 `latest` 입력인지(C++ `hook(frames, count, latest, run)`, Python `hook(frames, latest, run)`)를 보고 `run()`으로 콜백을 실행한다. `run()`은 훅을 부른 스레드에서 훅이 실행되는 동안만 부르고, 그 밖의 호출은 C++ `std::logic_error`, Python `flux.UsageError`다. 콜백마다 할 일을 노드 코드 밖에서 정하는 위치다. ROS 콜백은 거치지 않는다([cpp.md](../cpp.md#콜백-감싸기), [python.md](../python.md#콜백-감싸기))
 * `flux_bridge`의 relay가 DDS 발행자의 QoS를 그 토픽의 ROS 2 구독자에 맞춘다. 구독자 중 하나라도 reliable을 요청하면 reliable로, transient_local을 요청하면 transient_local로 발행한다. 그래서 기본 QoS(reliable)로 만든 ROS 2 노드도 옵션 없이 받는다. 전에는 언제나 best-effort, volatile이라 Fast DDS와 CycloneDDS에서 그런 노드가 받지 못했다. 더 강한 QoS를 요청하는 구독자가 나타나면 다음 poll에서 relay를 다시 만들고, 구독자가 남아 있는 동안에는 QoS를 낮추지 않는다. transient_local relay는 flux 발행자의 링에 남은 최근 프레임부터 중계하므로, relay가 생기기 전에 한 번 발행한 프레임(지도 등)도 나중에 들어온 transient_local 구독자가 받는다. QoS는 `--qos-reliability {auto,best_effort,reliable}`, `--qos-durability {auto,volatile,transient_local}`(기본 `auto`), `--qos-depth N`(1부터 1000, 기본 1)으로 정한다([ros2_tools.md](../ros2_tools.md#dds-qos))
 * 일이 없는 executor 스레드가 100 ms마다 깨지 않는다. C++ `flux::Executor`와 `PartitionedExecutor`의 그룹 스레드는 spin 중에 더한 노드, 그룹, 엔티티를 rclcpp가 알릴 때 바로 찾는다(전에는 100 ms 안). 취소했다가 `reset()`한 ROS timer도 바로 실행된다. 붙은 flux 구독이 있는 스레드는 발행자 재시작을 보려고 여전히 100 ms마다 깬다. Python `PartitionedExecutor`의 노드 스레드와 flux 스레드도 깨지 않고, rclpy 노드를 넣은 `flux.Executor`는 1초마다 깬다. 발행자가 한 번도 없었던 구독이 다른 layout의 발행자를 찾는 간격은 1초다(전에는 100 ms)
+* 생성된 Python `frame_to_msg()`가 숫자 배열 필드를 한 번만 복사한다. 전에는 세 번 복사했다. 9.2 MB `sensor_msgs/Image`의 변환 시간이 약 1/3이 되었다
 
 ### 버그 수정
 
@@ -103,6 +104,9 @@
 * `record_flux`와 `play_flux`가 설치된 rosbag2에 없는 옵션을 줄인 이름으로 다른 옵션에 붙이거나(Lyrical `play_flux --storage`가 `--storage-config-file`이 됐다), 그 값을 bag 경로로 읽어 `Bag path ... does not exist`로 거절했다(Jazzy `play_flux --actions /a BAG`). 이제 옵션은 이름 전체로만 받고, 없는 옵션은 그 이름을 대며 거절한다
 * Python `take_blocking`에 음수 timeout을 주면 기다리지 않고 바로 `None`을 반환했다. 이제 rclpy와 문서대로 `None`처럼 끝없이 기다린다
 * Python에서 executor가 처리하는 구독의 take, 두 스레드가 한 구독을 동시에 쓰는 경우, fork한 자식의 take, spin 중의 C++ executor 호출이 `flux.Error`가 아닌 `RuntimeError`를 던졌다. 이제 `flux.UsageError`(`flux.Error`이자 `RuntimeError`)다
+* GPU 구독이 지연 해제(`ReleaseMode::Deferred`)나 시간 제한을 넘긴 해제를 남긴 채 사라지고 같은 프로세스의 다른 구독이 그 토픽에 남아 있으면, 그 슬롯이 발행자에게 돌아오지 않았다. 이제 GPU 작업이 끝나면 슬롯이 반납된다. 실패한 GPU 작업의 슬롯은 전과 같이 반납되지 않는다
+* `PartitionedExecutor::remove_node()`(C++, Python)를 `spin()`이 끝나는 중에 호출하면, 그 노드의 콜백이 실행 중인데 반환했다. 컴포넌트 컨테이너에서 unload가 종료와 겹치면 콜백이 실행 중인 노드가 소멸할 가능성이 있었다. 이제 그 노드의 스레드가 끝난 뒤 반환한다
+* Python `flux_wrapper` 구독에 `KEEP_ALL` QoS를 주면 flux 경로에서 depth 10으로 받았다. 이제 C++처럼 `flux.InvalidArgument`로 거절한다. ROS 경로는 그대로 받는다
 
 ### 리팩터링
 
