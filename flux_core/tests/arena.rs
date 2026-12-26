@@ -343,36 +343,40 @@ fn a_block_held_past_its_publisher_is_freed_once_its_reader_lets_go() {
 /// blocks alone: it claims no slot and frees no block.
 #[test]
 fn a_forked_child_dropping_an_inherited_publisher_leaves_its_frames_and_blocks() {
-    let (mut p, mut s) = pair("fork_drop", 2);
-    let off = publish(&mut p, 5, 1 << 16);
-    // SAFETY: fork; the child drops its copy of the publisher and exits without unwinding.
-    let pid = unsafe { libc::fork() };
-    if pid == 0 {
-        let code =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(p))).map_or(101, |()| 0);
-        // SAFETY: ends the child without running the parent's destructors.
-        unsafe { libc::_exit(code) };
-    }
-    let mut status = 0;
-    // SAFETY: reaps our own child.
-    unsafe { libc::waitpid(pid, &raw mut status, 0) };
-    assert!(
-        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
-        "{status:#x}"
-    );
-    let v = s
-        .take()
-        .expect("the frame the child's copy held is still there");
-    let heap = v.heap().expect("the trailer names the arena");
-    let run = &heap[usize::try_from(off).unwrap()..][..1 << 16];
-    assert!(
-        run.iter().all(|&b| b == 5),
-        "the frame's block was rewritten"
-    );
-    // Still owned by its slot: the next frame's block is another.
-    let other = publish(&mut p, 6, 1 << 16);
-    assert_ne!(other, off, "the frame's block was freed");
-    assert!(run.iter().all(|&b| b == 5));
+    // In a process of its own: the offset test above counts on the arena being its alone.
+    let test = "a_forked_child_dropping_an_inherited_publisher_leaves_its_frames_and_blocks";
+    in_child(test, 64 << 20, || {
+        let (mut p, mut s) = pair("fork_drop", 2);
+        let off = publish(&mut p, 5, 1 << 16);
+        // SAFETY: fork; the child drops its copy of the publisher and exits without unwinding.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(p)))
+                .map_or(101, |()| 0);
+            // SAFETY: ends the child without running the parent's destructors.
+            unsafe { libc::_exit(code) };
+        }
+        let mut status = 0;
+        // SAFETY: reaps our own child.
+        unsafe { libc::waitpid(pid, &raw mut status, 0) };
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "{status:#x}"
+        );
+        let v = s
+            .take()
+            .expect("the frame the child's copy held is still there");
+        let heap = v.heap().expect("the trailer names the arena");
+        let run = &heap[usize::try_from(off).unwrap()..][..1 << 16];
+        assert!(
+            run.iter().all(|&b| b == 5),
+            "the frame's block was rewritten"
+        );
+        // Still owned by its slot: the next frame's block is another.
+        let other = publish(&mut p, 6, 1 << 16);
+        assert_ne!(other, off, "the frame's block was freed");
+        assert!(run.iter().all(|&b| b == 5));
+    });
 }
 
 /// Runs only as the child of `a_process_that_exits_normally_leaves_none_of_its_names`: makes a
