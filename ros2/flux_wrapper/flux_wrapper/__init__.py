@@ -22,6 +22,7 @@ from ament_index_python.packages import get_package_prefix as _get_package_prefi
 from ament_index_python.resources import has_resource as _has_resource_in
 import rclpy
 from rclpy.executors import SingleThreadedExecutor
+from rclpy.qos import DurabilityPolicy
 from rclpy.qos import HistoryPolicy
 from rclpy.qos import QoSProfile
 from rclpy.qos import ReliabilityPolicy
@@ -156,6 +157,13 @@ def _depth(qos):
     if isinstance(qos, int):
         return qos
     return 0 if qos.history == HistoryPolicy.KEEP_ALL else qos.depth
+
+
+def _replay(qos):
+    # TRANSIENT_LOCAL first gets the depth of frames already in the ring, as C++ does.
+    if isinstance(qos, int) or qos.durability != DurabilityPolicy.TRANSIENT_LOCAL:
+        return 0
+    return _depth(qos)
 
 
 # The aux bytes of a device="cuda" publisher's frames: a frame of the type with data empty, as the
@@ -896,7 +904,7 @@ class Subscription:
             return
         if use_flux():
             adapter = _adapter(msg_type)[0]
-            q = _flux.QoS(depth=_depth(qos), max_borrow=max_borrow)
+            q = _flux.QoS(depth=_depth(qos), replay=_replay(qos), max_borrow=max_borrow)
 
             def on_typed(f):
                 v = adapter.View(f)

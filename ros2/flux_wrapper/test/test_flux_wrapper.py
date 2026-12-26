@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy
 from rclpy.qos import HistoryPolicy
 from rclpy.qos import QoSProfile
 from rclpy.qos import qos_profile_system_default
@@ -1505,6 +1506,46 @@ def test_a_keep_all_subscription_is_refused_over_flux(node):
     else:
         sub = flux_wrapper.Subscription(node, Image, "py_keep_all", lambda v: None, qos)
         assert not sub.uses_flux
+
+
+def test_a_transient_local_subscription_gets_the_frames_already_published(node):
+    # As C++'s ATransientLocalSubscriptionGetsTheFramesAlreadyPublished, on both paths: made after
+    # five publishes, a TRANSIENT_LOCAL subscription of depth 3 gets the last three first, and a
+    # VOLATILE one made at the same point gets only frames published after it.
+    latched = QoSProfile(depth=3, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+    # Over ROS the publisher's history of 3 is what a late subscriber gets; over flux the ring of
+    # 8 keeps all five and the subscription's depth picks the last three.
+    pub = flux_wrapper.Publisher(node, Image, "py_latched", latched, slot_count=8)
+    for sec in range(1, 6):
+        assert pub.publish(image(sec))
+    late, fresh = [], []
+    late_sub = flux_wrapper.Subscription(
+        node, Image, "py_latched", lambda v: late.append(v.header.stamp.sec), latched
+    )
+    fresh_sub = flux_wrapper.Subscription(
+        node, Image, "py_latched", lambda v: fresh.append(v.header.stamp.sec), QoSProfile(depth=3)
+    )
+    ex = flux_wrapper.Executor()
+    ex.add(late_sub)
+    ex.add(fresh_sub)
+    ex.add_node(node)
+    s = Spinning(ex)
+    eventually(lambda: len(late) >= 3, limit=10)
+    replayed = list(late)
+    # A frame published once both are matched is the event after which the VOLATILE one has had
+    # the chance to get an earlier frame.
+    sec = 5
+    deadline = time.monotonic() + 10
+    while not fresh and time.monotonic() < deadline:
+        sec += 1
+        assert pub.publish(image(sec))
+        time.sleep(0.01)
+    ex.cancel()
+    assert s.ended()
+    assert replayed == [3, 4, 5], f"the TRANSIENT_LOCAL subscription got {replayed} first"
+    assert all(t > 5 for t in late[3:]), late
+    assert fresh, "the VOLATILE subscription got none of the later frames"
+    assert min(fresh) > 5, f"the VOLATILE subscription got {fresh}"
 
 
 def test_a_held_decoded_view_is_not_written_over(node):

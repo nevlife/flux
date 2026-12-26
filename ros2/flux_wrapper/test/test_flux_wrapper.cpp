@@ -828,6 +828,68 @@ TEST_F(WrapperTest, AKeepAllSubscriptionIsRefusedOverFlux)
   EXPECT_FALSE(sub.uses_flux());
 }
 
+// On both paths: made after five publishes, a TRANSIENT_LOCAL subscription of depth 3 gets the
+// last three first, and a VOLATILE one made at the same point gets only frames published after it.
+// As Python's test_a_transient_local_subscription_gets_the_frames_already_published.
+TEST_F(WrapperTest, ATransientLocalSubscriptionGetsTheFramesAlreadyPublished)
+{
+  const rclcpp::QoS latched = rclcpp::QoS(3).transient_local();
+  // Over ROS the publisher's history of 3 is what a late subscriber gets; over flux the ring of 8
+  // keeps all five and the subscription's depth picks the last three.
+  flux_wrapper::PublisherOptions options;
+  options.slot_count = 8;
+  flux_wrapper::Publisher<Image> pub(*node_, "latched", latched, options);
+  const auto publish = [&pub](std::int32_t sec) {
+    return pub.publish(image(sec, std::vector<std::uint8_t>(6, static_cast<std::uint8_t>(sec))));
+  };
+  for (std::int32_t sec = 1; sec <= 5; ++sec) {
+    ASSERT_TRUE(publish(sec));
+  }
+  std::mutex m;
+  std::vector<std::int32_t> late;
+  std::vector<std::int32_t> fresh;
+  const auto into = [&m](std::vector<std::int32_t> & seen) {
+    return [&m, &seen](const flux_wrapper::View<Image> & v) {
+      const std::lock_guard<std::mutex> lock(m);
+      seen.push_back(v.stamp().sec);
+    };
+  };
+  const flux_wrapper::Subscription<Image> late_sub(*node_, "latched", latched, into(late));
+  const flux_wrapper::Subscription<Image> fresh_sub(*node_, "latched", rclcpp::QoS(3), into(fresh));
+  const auto count = [&m](const std::vector<std::int32_t> & seen) {
+    const std::lock_guard<std::mutex> lock(m);
+    return seen.size();
+  };
+  flux_wrapper::Executor ex;
+  ex.add_node(node_);
+  std::thread spinner([&ex] { ex.spin(); });
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (count(late) < 3 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  std::vector<std::int32_t> replayed;
+  {
+    const std::lock_guard<std::mutex> lock(m);
+    replayed = late;
+  }
+  // A frame published once both are matched is the event after which the VOLATILE one has had the
+  // chance to get an earlier frame.
+  std::int32_t sec = 5;
+  deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (count(fresh) == 0 && std::chrono::steady_clock::now() < deadline) {
+    EXPECT_TRUE(publish(++sec));
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ex.cancel();
+  spinner.join();
+  EXPECT_EQ(replayed, (std::vector<std::int32_t>{3, 4, 5}));
+  for (std::size_t i = 3; i < late.size(); ++i) {
+    EXPECT_GT(late[i], 5) << "the TRANSIENT_LOCAL subscription's frame " << i;
+  }
+  ASSERT_FALSE(fresh.empty()) << "the VOLATILE subscription got none of the later frames";
+  EXPECT_GT(*std::min_element(fresh.begin(), fresh.end()), 5);
+}
+
 // Written through a device buffer from host and from device memory, read by a host subscription:
 // over flux a GPU channel, over ROS the publisher's device buffer copied into the message.
 TEST_F(WrapperTest, CudaImageFromHostAndDeviceSources)
