@@ -1,6 +1,7 @@
 //! Subscriber numbers and subscriber mappings. Number `i` is an OFD write lock on byte `1+i` of
-//! the segment, held while the process lives, and indexes the reader counter in every slot. One
-//! number and one mapping per process and segment, shared by every Channel of that process on it.
+//! the segment, held while the process has a subscription or a frame on it, and indexes the reader
+//! counter in every slot. One number and one mapping per process and segment, shared by every
+//! Channel of that process on it.
 #![cfg_attr(
     not(test),
     deny(
