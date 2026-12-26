@@ -431,7 +431,8 @@ def test_frames_reach_a_spin_whose_ros_side_is_busy(node, ros_executor):
     )
     assert "ready\n" in iter(p.stdout.readline, "")  # the middleware may log to stdout first
     got = []
-    ex = flux.Executor(ros_executor())
+    rex = ros_executor()
+    ex = flux.Executor(rex)
 
     # The spin thread ends the spin itself. This thread cannot be counted on to: under the busy
     # timer it may wait tens of seconds for the GIL, as with a plain rclpy executor.
@@ -465,6 +466,8 @@ def test_frames_reach_a_spin_whose_ros_side_is_busy(node, ros_executor):
     t.join()
     p.wait(timeout=20)
     ros_node.destroy_node()
+    # An rclpy executor that is not shut down keeps the node and its context to process exit.
+    rex.shutdown()
     assert len(got) >= 95
 
 
