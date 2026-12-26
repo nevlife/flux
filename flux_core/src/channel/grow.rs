@@ -421,3 +421,47 @@ fn child_publisher_short_of_locked_memory() {
         assert_eq!(p.slots_ready(), START_SLOTS);
     }
 }
+
+/// A child forked after the filler started has none: the filler's thread stayed in the parent. A
+/// slot publisher the child makes, one that gives its slots memory once a subscriber attaches,
+/// gives them that memory itself, so the child can publish.
+#[test]
+fn a_slot_publisher_made_in_a_forked_child_gets_its_slots_without_the_filler() {
+    // The filler and the reaper, started in this process before the fork: a fork while another
+    // thread starts either leaves the child waiting on its start for good.
+    drop(slot_publisher(&name("before_fork"), 0, 0, true));
+    crate::sys::start_reaper();
+    let n = name("forked_child");
+    // SAFETY: the child calls _exit, and a hung one dies of SIGALRM.
+    let pid = unsafe { crate::sys::test_fork() };
+    if pid == 0 {
+        // SAFETY: plain syscall.
+        unsafe { libc::alarm(60) };
+        let code = std::panic::catch_unwind(|| {
+            let mut p = slot_publisher(&n, 0, 0, true);
+            let mut s = subscriber(&n, QoS::new(1).unwrap());
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let mut w = p.loan();
+            while w.is_none() && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                w = p.loan();
+            }
+            let Some(mut w) = w else { return 2 };
+            w.data_mut()[0] = 7;
+            if w.commit_len(1) != Published::Ok {
+                return 3;
+            }
+            i32::from(s.take().map(|v| v.data()[0]) != Some(7))
+        })
+        .unwrap_or(101);
+        // SAFETY: ends the child without running the parent's destructors.
+        unsafe { libc::_exit(code) };
+    }
+    let mut status = 0;
+    // SAFETY: reaps our own child.
+    unsafe { libc::waitpid(pid, &raw mut status, 0) };
+    assert!(
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        "the child's publisher: {status:#x} (2: no slot memory, 101: a panic)"
+    );
+}

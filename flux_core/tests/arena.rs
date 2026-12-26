@@ -338,3 +338,90 @@ fn a_block_held_past_its_publisher_is_freed_once_its_reader_lets_go() {
         },
     );
 }
+
+/// A forked child that drops its copy of the publisher leaves the parent's frames and their arena
+/// blocks alone: it claims no slot and frees no block.
+#[test]
+fn a_forked_child_dropping_an_inherited_publisher_leaves_its_frames_and_blocks() {
+    let (mut p, mut s) = pair("fork_drop", 2);
+    let off = publish(&mut p, 5, 1 << 16);
+    // SAFETY: fork; the child drops its copy of the publisher and exits without unwinding.
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        let code =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(p))).map_or(101, |()| 0);
+        // SAFETY: ends the child without running the parent's destructors.
+        unsafe { libc::_exit(code) };
+    }
+    let mut status = 0;
+    // SAFETY: reaps our own child.
+    unsafe { libc::waitpid(pid, &raw mut status, 0) };
+    assert!(
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        "{status:#x}"
+    );
+    let v = s
+        .take()
+        .expect("the frame the child's copy held is still there");
+    let heap = v.heap().expect("the trailer names the arena");
+    let run = &heap[usize::try_from(off).unwrap()..][..1 << 16];
+    assert!(
+        run.iter().all(|&b| b == 5),
+        "the frame's block was rewritten"
+    );
+    // Still owned by its slot: the next frame's block is another.
+    let other = publish(&mut p, 6, 1 << 16);
+    assert_ne!(other, off, "the frame's block was freed");
+    assert!(run.iter().all(|&b| b == 5));
+}
+
+/// Runs only as the child of `a_process_that_exits_normally_leaves_none_of_its_names`: makes a
+/// channel whose frame needs the arena, names what it made, and exits normally.
+#[test]
+fn child_makes_an_arena_and_exits() {
+    if std::env::var("FLUX_ARENA_CHILD").as_deref() != Ok("exits") {
+        return;
+    }
+    let (mut p, mut s) = pair("exits", 2);
+    publish(&mut p, 3, 1 << 16);
+    assert!(s.take().is_some());
+    let arena = flux_core::arena::existing().expect("the frame made the arena");
+    let exists = |n: &str| {
+        std::path::Path::new("/dev/shm")
+            .join(n.trim_start_matches('/'))
+            .exists()
+    };
+    assert!(exists(arena.name()), "the arena file is there");
+    let signpost = signpost_name(&format!("/a{}_exits", std::process::id()), NO_SCHEMA).unwrap();
+    let epoch = flux_core::read_channel_stats(&signpost).epoch;
+    println!("\nleft name {}", arena.name());
+    println!("left name {signpost}");
+    println!("left name {signpost}.e{epoch}");
+}
+
+/// A clean exit leaves no name behind: the channels go with their drops, the arena file at exit.
+#[test]
+fn a_process_that_exits_normally_leaves_none_of_its_names() {
+    let test = "child_makes_an_arena_and_exits";
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env("FLUX_ARENA_CHILD", "exits")
+        .env("FLUX_ARENA_BYTES", (64u32 << 20).to_string())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{test} failed in its child:\n{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let names: Vec<&str> = stdout
+        .lines()
+        .filter_map(|l| l.strip_prefix("left name "))
+        .collect();
+    assert_eq!(names.len(), 3, "{stdout}");
+    for n in names {
+        let path = std::path::Path::new("/dev/shm").join(n.trim_start_matches('/'));
+        assert!(!path.exists(), "{n} is left after a clean exit");
+    }
+}

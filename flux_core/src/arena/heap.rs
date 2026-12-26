@@ -436,4 +436,412 @@ mod tests {
         h.free(a);
         assert!(h.alloc(4000, 16, &mut no_grow).is_some());
     }
+
+    /// Words past the end of a test heap's memory, which the heap must never touch.
+    const GUARD_WORDS: usize = 8;
+    const GUARD: u64 = 0;
+
+    /// A heap over the first `bytes` of a buffer that has guard words after them.
+    fn guarded(bytes: usize, step: Option<u64>) -> (Vec<u64>, Heap) {
+        let mut mem = vec![GUARD; bytes / 8 + GUARD_WORDS];
+        let base = NonNull::new(mem.as_mut_ptr().cast::<u8>()).unwrap();
+        let h = match step {
+            None => Heap::new(base, bytes as u64, GRAIN, None),
+            Some(step) => Heap::new(
+                base,
+                bytes as u64,
+                step,
+                Some(&mut |_: u64, _: u64| -> io::Result<()> { Ok(()) }),
+            ),
+        };
+        (mem, h.unwrap())
+    }
+
+    fn guard_intact(h: &Heap) -> bool {
+        (0..GUARD_WORDS as u64).all(|i| h.get(h.size + 8 * i) == GUARD)
+    }
+
+    /// A live block of the model: payload offset, bytes asked, alignment asked, fill byte.
+    #[derive(Clone, Copy)]
+    struct Live {
+        at: u64,
+        bytes: u64,
+        align: u64,
+        fill: u8,
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn body(h: &Heap, l: &Live) -> *mut u8 {
+        // SAFETY: the block is live, inside the test's memory.
+        unsafe { h.base.as_ptr().add(l.at as usize) }
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn fill(h: &Heap, l: &Live) {
+        let at = body(h, l);
+        // SAFETY: the block is live and at least `bytes` long; the test owns its memory.
+        unsafe { at.write_bytes(l.fill, l.bytes as usize) };
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn filled(h: &Heap, l: &Live) -> bool {
+        let at = body(h, l);
+        // SAFETY: as in fill.
+        let bytes = unsafe { std::slice::from_raw_parts(at, l.bytes as usize) };
+        bytes.iter().all(|&b| b == l.fill)
+    }
+
+    /// Checks the heap against the model after a step: every live block is as large as asked,
+    /// aligned, inside the arena and apart from every other; the blocks tile the arena, each
+    /// either live or on the list its size names, with no two free ones side by side; and the
+    /// tags agree with their neighbours.
+    fn check(h: &Heap, live: &[Live], step: usize) {
+        let mut want: Vec<u64> = Vec::with_capacity(live.len());
+        for l in live {
+            assert_eq!(
+                l.at % l.align,
+                0,
+                "step {step}: block at {} off its alignment",
+                l.at
+            );
+            assert!(
+                l.at >= HEADER,
+                "step {step}: block at {} before the arena",
+                l.at
+            );
+            assert!(
+                h.usable(l.at) >= l.bytes,
+                "step {step}: block at {} holds {} of {} bytes asked",
+                l.at,
+                h.usable(l.at),
+                l.bytes
+            );
+            assert!(
+                l.at + h.usable(l.at) <= h.size,
+                "step {step}: block at {} runs past the arena",
+                l.at
+            );
+            assert!(
+                l.at + l.bytes <= h.committed,
+                "step {step}: block at {} runs past the usable pages",
+                l.at
+            );
+            want.push(l.at - HEADER);
+        }
+        want.sort_unstable();
+        let mut sorted: Vec<&Live> = live.iter().collect();
+        sorted.sort_unstable_by_key(|l| l.at);
+        for w in sorted.windows(2) {
+            assert!(
+                w[0].at + w[0].bytes <= w[1].at - HEADER,
+                "step {step}: blocks at {} and {} overlap",
+                w[0].at,
+                w[1].at
+            );
+        }
+
+        let listed = listed(h, step);
+        let (used, free) = walk(h, step);
+        assert_eq!(used, want, "step {step}: used blocks are not the live ones");
+        assert_eq!(
+            free, listed,
+            "step {step}: free blocks are not the listed ones"
+        );
+        assert!(
+            guard_intact(h),
+            "step {step}: the words past the arena changed"
+        );
+    }
+
+    /// Every block on a free list, each on the list its size names and linked both ways.
+    fn listed(h: &Heap, step: usize) -> Vec<u64> {
+        let mut listed = Vec::new();
+        for f in 0..FL {
+            for s in 0..SL {
+                let mut b = h.heads[f][s];
+                assert_eq!(
+                    h.sl_map[f] & (1 << s) != 0,
+                    b != NIL,
+                    "step {step}: list ({f}, {s}) and its bit disagree"
+                );
+                let mut prev = NIL;
+                while b != NIL {
+                    assert!(
+                        b < h.size,
+                        "step {step}: list ({f}, {s}) links past the arena"
+                    );
+                    assert_eq!(
+                        list_of(h.block_size(b)),
+                        (f, s),
+                        "step {step}: block {b} on another size's list"
+                    );
+                    assert_eq!(h.get(b + 24), prev, "step {step}: block {b}'s back link");
+                    listed.push(b);
+                    prev = b;
+                    b = h.get(b + 16);
+                }
+            }
+        }
+        listed.sort_unstable();
+        listed
+    }
+
+    /// The used and the free blocks in arena order, walked by their tags from the start.
+    fn walk(h: &Heap, step: usize) -> (Vec<u64>, Vec<u64>) {
+        let (mut used, mut free) = (Vec::new(), Vec::new());
+        let (mut off, mut left, mut left_used) = (0, 0, true);
+        while off < h.size {
+            let tag = h.get(off);
+            let size = tag & !FLAGS;
+            assert!(
+                size >= MIN_BLOCK && off + size <= h.size,
+                "step {step}: block at {off} of {size} bytes"
+            );
+            assert_eq!(
+                tag & PREV_USED != 0,
+                left_used,
+                "step {step}: block at {off} has the wrong mark of its left neighbour"
+            );
+            if !left_used {
+                assert_eq!(
+                    h.get(off + 8),
+                    left,
+                    "step {step}: block at {off} links its free neighbour"
+                );
+            }
+            let is_used = tag & USED != 0;
+            assert!(
+                is_used || left_used,
+                "step {step}: free blocks at {left} and {off} side by side"
+            );
+            if is_used { &mut used } else { &mut free }.push(off);
+            (left, left_used) = (off, is_used);
+            off += size;
+        }
+        assert_eq!(
+            off, h.size,
+            "step {step}: the blocks do not end at the arena's end"
+        );
+        (used, free)
+    }
+
+    /// Byte counts whose block sizes land on, just under and just over the start of each list,
+    /// and a few inside them.
+    fn boundary_sizes(max_block: u64) -> Vec<u64> {
+        let mut out = vec![0, 1, 8, 15, 16, 17];
+        for fl in 5..=max_block.ilog2() {
+            for j in 0..SL as u64 {
+                let start = (1u64 << fl) + j * (1 << (fl - SL_BITS));
+                for block in [start - GRAIN, start, start + GRAIN] {
+                    if (MIN_BLOCK..=max_block).contains(&block) {
+                        out.extend([block - HEADER, block - HEADER - 1, block - HEADER - 9]);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            // xorshift64*
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    const MIXED: &[u64] = &[16, 16, 16, 16, 32, 64, 64, 256];
+
+    fn model_run(seed: u64, bytes: usize, step: Option<u64>, aligns: &[u64], steps: usize) {
+        let (_mem, mut h) = guarded(bytes, step);
+        let mut grow = |_: u64, _: u64| -> io::Result<()> { Ok(()) };
+        let sizes = boundary_sizes(4096);
+        let mut rng = Rng(seed);
+        let mut live: Vec<Live> = Vec::new();
+        check(&h, &live, 0);
+        for i in 1..=steps {
+            let alloc = live.is_empty() || rng.below(10) < 6;
+            if alloc {
+                let n = if rng.below(4) == 0 {
+                    rng.next() % 3000
+                } else {
+                    sizes[rng.below(sizes.len())]
+                };
+                let align = aligns[rng.below(aligns.len())];
+                if let Some(at) = h.alloc(n, align, &mut grow) {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let l = Live {
+                        at,
+                        bytes: n,
+                        align,
+                        fill: (i % 251) as u8 + 1,
+                    };
+                    fill(&h, &l);
+                    live.push(l);
+                } else {
+                    assert!(
+                        !live.is_empty(),
+                        "step {i}: an empty arena refused {n} bytes"
+                    );
+                }
+            } else {
+                let l = live.swap_remove(rng.below(live.len()));
+                assert!(
+                    filled(&h, &l),
+                    "step {i}: block at {} was written by someone else",
+                    l.at
+                );
+                h.free(l.at);
+            }
+            check(&h, &live, i);
+        }
+        while !live.is_empty() {
+            let l = live.swap_remove(rng.below(live.len()));
+            assert!(
+                filled(&h, &l),
+                "block at {} was written by someone else",
+                l.at
+            );
+            h.free(l.at);
+            check(&h, &live, steps);
+        }
+        assert_eq!(
+            h.lists_in_use(),
+            1,
+            "everything freed leaves one free block"
+        );
+        let (f, s) = list_of(h.size);
+        assert_eq!(
+            h.block_size(h.heads[f][s]),
+            h.size,
+            "the one free block is the whole arena"
+        );
+        let all = h.alloc(h.size - HEADER, 16, &mut grow);
+        assert_eq!(all, Some(HEADER), "the whole arena is one block again");
+    }
+
+    /// Allocations and frees of many sizes, on every list's boundary, in a seeded order, checked
+    /// after each step against a model of the live blocks.
+    #[test]
+    fn a_random_run_of_allocs_and_frees_keeps_every_block_whole_and_apart() {
+        for seed in [1, 0x9E37_79B9_7F4A_7C15, 0xDEAD_BEEF] {
+            model_run(seed, 32 << 10, None, MIXED, 3000);
+        }
+    }
+
+    /// As above, with the arena's memory made usable a step at a time as blocks reach it. A run
+    /// without alignment slack reaches no further than each block needs.
+    #[test]
+    fn a_random_run_on_a_growing_heap_writes_only_pages_made_usable() {
+        for seed in [7, 0x1234_5678_9ABC_DEF1] {
+            model_run(seed, 64 << 10, Some(4096), &[GRAIN], 3000);
+            model_run(seed, 64 << 10, Some(4096), MIXED, 3000);
+        }
+    }
+
+    /// A free block on a list that also holds smaller sizes is not handed to a request it cannot
+    /// hold: a 1024-byte hole heads the list a 1040-byte request starts at.
+    #[test]
+    fn a_hole_smaller_than_the_request_on_its_list_is_passed_over() {
+        let (_mem, mut h) = guarded(1 << 16, None);
+        let hole = h.alloc(1024 - HEADER, 16, &mut no_grow).unwrap();
+        let fence = h.alloc(16, 16, &mut no_grow).unwrap();
+        h.free(hole);
+        assert_eq!(list_of(h.block_size(hole - HEADER)), list_of(1024 + HEADER));
+        let p = h.alloc(1024, 16, &mut no_grow).unwrap();
+        assert_ne!(p, hole, "the hole is too small");
+        assert!(h.usable(p) >= 1024);
+        assert!(
+            p > fence,
+            "the block is past the fence, apart from the hole"
+        );
+    }
+
+    /// A block that takes a hole whole marks itself used to its right neighbour, so freeing that
+    /// neighbour does not merge into it.
+    #[test]
+    fn freeing_the_neighbour_of_a_block_that_filled_a_hole_exactly_leaves_it_alone() {
+        let (_mem, mut h) = guarded(1 << 16, None);
+        let hole = h.alloc(1024 - HEADER, 16, &mut no_grow).unwrap();
+        let right = h.alloc(16, 16, &mut no_grow).unwrap();
+        let _fence = h.alloc(16, 16, &mut no_grow).unwrap();
+        h.free(hole);
+        let a = h.alloc(1024 - HEADER, 16, &mut no_grow).unwrap();
+        assert_eq!(a, hole, "the hole is taken whole");
+        h.free(right);
+        let b = h.alloc(1024 - HEADER, 16, &mut no_grow).unwrap();
+        assert!(
+            b + (1024 - HEADER) <= a - HEADER || b >= a + (1024 - HEADER),
+            "a new block at {b} overlaps the one at {a}"
+        );
+    }
+
+    /// The gap split off before an aligned block can be exactly the smallest block; it stays a
+    /// proper member of its list, so it is handed out once.
+    #[test]
+    fn the_smallest_gap_before_an_aligned_block_is_handed_out_once() {
+        let (_mem, mut h) = guarded(1 << 16, None);
+        let first = h.alloc(64, 16, &mut no_grow).unwrap();
+        let aligned = h.alloc(100, 64, &mut no_grow).unwrap();
+        let gap = first - HEADER + h.block_size(first - HEADER);
+        assert_eq!(
+            aligned - HEADER - gap,
+            MIN_BLOCK,
+            "the test needs a gap of the smallest block"
+        );
+        let a = h.alloc(16, 16, &mut no_grow).unwrap();
+        assert_eq!(a, gap + HEADER, "the gap serves the first small request");
+        let b = h.alloc(16, 16, &mut no_grow).unwrap();
+        assert_ne!(a, b, "the gap is handed out twice");
+        h.free(aligned);
+        h.free(a);
+        h.free(b);
+        h.free(first);
+        assert_eq!(h.lists_in_use(), 1);
+    }
+
+    /// Blocks that reach the arena's last byte are made and freed without a read or write past
+    /// it, taken whole or split.
+    #[test]
+    fn blocks_at_the_arenas_end_touch_nothing_past_it() {
+        let (_mem, mut h) = guarded(4096, None);
+        // Taken whole: the arena's only block.
+        let all = h.alloc(4096 - HEADER, 16, &mut no_grow).unwrap();
+        assert!(guard_intact(&h));
+        h.free(all);
+        assert!(guard_intact(&h));
+        // Split: blocks to the end, then freed from the end back.
+        let mut got = Vec::new();
+        while let Some(p) = h.alloc(100, 16, &mut no_grow) {
+            got.push(p);
+        }
+        let last = *got.last().unwrap();
+        assert_eq!(
+            last - HEADER + h.block_size(last - HEADER),
+            h.size,
+            "the last block ends the arena"
+        );
+        assert!(guard_intact(&h));
+        for p in got.iter().rev() {
+            h.free(*p);
+            assert!(guard_intact(&h));
+        }
+        assert_eq!(h.lists_in_use(), 1);
+    }
+
+    /// A request larger than every list is refused rather than looked up past them.
+    #[test]
+    fn a_request_past_the_largest_list_is_refused() {
+        let (_mem, mut h) = guarded(4096, None);
+        assert!(h.alloc(1 << 40, 16, &mut no_grow).is_none());
+        assert!(h.alloc(1 << 41, 16, &mut no_grow).is_none());
+        assert!(h.alloc(16, 16, &mut no_grow).is_some());
+    }
 }

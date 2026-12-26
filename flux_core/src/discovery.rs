@@ -1142,6 +1142,60 @@ mod tests {
         assert!(epoch != 0 && epoch != 1, "epoch {epoch}");
     }
 
+    /// A segment whose publisher died with it still named is removed by the sweep, and so is its
+    /// signpost that nobody uses; a live publisher's segment is kept.
+    #[test]
+    fn the_sweep_removes_a_dead_publishers_segment_and_keeps_a_live_one() {
+        let exists = |n: &str| std::path::Path::new("/dev/shm").join(&n[1..]).exists();
+        let dead =
+            signpost_name(&format!("/d{}_sweep_dead", std::process::id()), NO_SCHEMA).unwrap();
+        let live =
+            signpost_name(&format!("/d{}_sweep_live", std::process::id()), NO_SCHEMA).unwrap();
+        // SAFETY: the child makes a publisher's segment and leaves without running a destructor.
+        let pid = unsafe { crate::sys::test_fork() };
+        if pid == 0 {
+            let made = open_publisher_segment(
+                &dead,
+                64,
+                1,
+                DEFAULT_MAX_SUBSCRIBERS,
+                0,
+                NO_SCHEMA,
+                None,
+                1,
+            );
+            let ok = made.is_ok();
+            std::mem::forget(made);
+            // SAFETY: ends the child without running the parent's destructors.
+            unsafe { libc::_exit(i32::from(!ok)) };
+        }
+        let mut status = 0;
+        // SAFETY: reaps our own child.
+        unsafe { libc::waitpid(pid, &raw mut status, 0) };
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "{status:#x}"
+        );
+        let left = super::segment_name(&dead, read_channel_stats(&dead).epoch);
+        let p =
+            open_publisher_segment(&live, 64, 1, DEFAULT_MAX_SUBSCRIBERS, 0, NO_SCHEMA, None, 1)
+                .unwrap();
+        let kept = super::segment_name(&live, read_channel_stats(&live).epoch);
+        // Another process's sweep may have removed it already; then this one has nothing to do.
+        let was_left = exists(&left);
+        sweep_dead();
+        let (gone, signpost_gone, still) = (!exists(&left), !exists(&dead), exists(&kept));
+        crate::sys::shm_unlink(&left);
+        crate::sys::shm_unlink(&dead);
+        drop(p);
+        assert!(
+            gone,
+            "the dead publisher's segment is left (it was there: {was_left})"
+        );
+        assert!(signpost_gone, "the signpost nobody uses is left");
+        assert!(still, "the live publisher's segment was removed");
+    }
+
     /// An object of another user is left alone, dead or not: root would otherwise remove it, and
     /// any user could on a /dev/shm without the sticky bit.
     #[test]

@@ -1140,3 +1140,164 @@ fn a_killed_subscriber_leaves_the_count() {
     child.wait().unwrap();
     assert_eq!(p.subscriber_count(), 0);
 }
+
+/// One byte from `fd`; false at EOF, when every writer is gone.
+fn read_one(fd: libc::c_int) -> bool {
+    let mut b = 0u8;
+    // SAFETY: b is a one-byte buffer.
+    unsafe { libc::read(fd, (&raw mut b).cast(), 1) == 1 }
+}
+
+/// A forked child killed and reaped when the test is done with it, or when it fails first.
+struct Killed(libc::pid_t);
+
+impl Killed {
+    fn kill(self) -> i32 {
+        let pid = self.0;
+        std::mem::forget(self);
+        // SAFETY: our own child, not yet reaped.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        wait_child(pid)
+    }
+}
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        // SAFETY: our own child, not yet reaped.
+        unsafe { libc::kill(self.0, libc::SIGKILL) };
+        wait_child(self.0);
+    }
+}
+
+/// A publisher killed with its segment's name left behind. While it lives but sends nothing, the
+/// subscriber's probe finds it alive; once it is dead the probe marks the channel orphaned, a new
+/// subscription is refused its segment, and the next publisher's segment is attached.
+#[test]
+fn a_killed_publisher_is_seen_dead_and_its_successor_followed() {
+    let _g = alone();
+    let t = Topic::new("killed");
+    let ready = pipe();
+    // SAFETY: fork; the child publishes, says so and waits to be killed.
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        child_exit(|| {
+            // SAFETY: plain syscall; a child the test never kills dies of SIGALRM.
+            unsafe { libc::alarm(120) };
+            let mut p = publisher(&t, 2);
+            if p.publish(b"one") != Published::Ok {
+                return 1;
+            }
+            write_byte(ready[1]);
+            loop {
+                // SAFETY: plain syscall.
+                unsafe { libc::pause() };
+            }
+        });
+    }
+    let child = Killed(pid);
+    // SAFETY: the parent's copy of the write end; EOF then means the child ended before it wrote.
+    unsafe { libc::close(ready[1]) };
+    let up = read_one(ready[0]);
+    // SAFETY: our pipe end.
+    unsafe { libc::close(ready[0]) };
+    assert!(up, "the child publisher ended before it published");
+    let mut s = subscriber(&t);
+    s.set_qos(QoS::new(1).unwrap().transient_local(1)).unwrap();
+    assert_eq!(s.take().unwrap().data(), b"one");
+    // The first probe comes at the eighth empty take.
+    for _ in 0..10 {
+        assert!(s.take().is_none());
+    }
+    assert!(
+        !s.orphaned(),
+        "a live publisher that sends nothing was taken for dead"
+    );
+
+    let status = child.kill();
+    assert!(
+        libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGKILL,
+        "{status:#x}"
+    );
+    // The name is left until a sweep, but no live publisher holds it.
+    assert!(
+        matches!(
+            Channel::open(&t.0, NO_SCHEMA, MemoryPolicy::default()),
+            Err(Error::NotReady(_))
+        ),
+        "subscribed to a dead publisher's segment"
+    );
+    // Probes are at most one a 100 ms, so the death is seen at a later one.
+    let until = Instant::now() + Duration::from_secs(30);
+    while !s.orphaned() && Instant::now() < until {
+        assert!(s.take().is_none());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(s.orphaned(), "the killed publisher was not seen dead");
+
+    let mut p = publisher(&t, 2);
+    assert!(s.take().is_none());
+    assert!(!s.orphaned(), "still orphaned after the restart");
+    assert_eq!(p.publish(b"two"), Published::Ok);
+    assert_eq!(s.take().unwrap().data(), b"two");
+}
+
+/// Closing one liveness descriptor leaves the others on the list a fork closes in the child. A
+/// publisher's process that dropped another publisher, forked and was then killed is seen dead:
+/// its child holds none of its locks.
+#[test]
+fn a_child_forked_after_another_publisher_went_does_not_keep_a_killed_one_alive() {
+    let _g = alone();
+    let t = Topic::new("fork_after_drop");
+    let ready = pipe();
+    let hold = pipe();
+    // SAFETY: fork; the child makes a publisher, forks a grandchild and waits to be killed.
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        child_exit(|| {
+            // SAFETY: plain syscall; a child the test never kills dies of SIGALRM.
+            unsafe { libc::alarm(120) };
+            let p = publisher(&t, 2);
+            drop(publisher(&Topic::new("fork_after_drop_gone"), 2));
+            // SAFETY: the grandchild only calls async-signal-safe functions before _exit.
+            if unsafe { libc::fork() } == 0 {
+                // SAFETY: plain syscall; a grandchild left waiting dies of SIGALRM.
+                unsafe { libc::alarm(120) };
+                // SAFETY: its own copy; it reads EOF on hold once every write end is gone.
+                unsafe { libc::close(hold[1]) };
+                write_byte(ready[1]);
+                read_byte(hold[0]);
+                // SAFETY: ends the grandchild without unwinding into the test harness.
+                unsafe { libc::_exit(0) };
+            }
+            write_byte(ready[1]);
+            std::mem::forget(p);
+            loop {
+                // SAFETY: plain syscall.
+                unsafe { libc::pause() };
+            }
+        });
+    }
+    let child = Killed(pid);
+    // SAFETY: the parent's copy of the write end; EOF then means a child ended before it wrote.
+    unsafe { libc::close(ready[1]) };
+    let up = read_one(ready[0]) && read_one(ready[0]);
+    // SAFETY: our pipe end.
+    unsafe { libc::close(ready[0]) };
+    assert!(up, "a child ended before it was ready");
+    child.kill();
+    // The grandchild lives on, holding whatever the fork left it.
+    let again = Channel::create(
+        &t.0,
+        64,
+        2,
+        DEFAULT_MAX_SUBSCRIBERS,
+        0,
+        NO_SCHEMA,
+        MemoryPolicy::default(),
+    );
+    for fd in hold {
+        // SAFETY: our pipe ends; closing hold's write end releases the grandchild.
+        unsafe { libc::close(fd) };
+    }
+    assert!(again.is_ok(), "{:?}", again.err());
+}

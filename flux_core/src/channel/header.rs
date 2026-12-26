@@ -346,3 +346,130 @@ fn a_committed_loan_can_keep_its_memory_past_the_channel() {
     assert_eq!(unsafe { *at }, 7);
     drop(keep);
 }
+
+/// How long a test waits for what a working wake does at once.
+const WAKE_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether thread `tid` of this process is blocked in system call `nr`, as a sleeping waiter is.
+fn blocked_in(tid: libc::pid_t, nr: libc::c_long) -> bool {
+    std::fs::read_to_string(format!("/proc/self/task/{tid}/syscall"))
+        .is_ok_and(|s| s.split_whitespace().next() == Some(nr.to_string().as_str()))
+}
+
+fn this_thread() -> libc::pid_t {
+    // SAFETY: plain syscall.
+    unsafe { libc::gettid() }
+}
+
+fn until_blocked(tid: libc::pid_t, nr: libc::c_long) -> bool {
+    let until = std::time::Instant::now() + WAKE_BOUND;
+    while std::time::Instant::now() < until {
+        if blocked_in(tid, nr) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    false
+}
+
+/// A waiter without a subscriber number, as one in the publisher's own process is, counts under
+/// the header. The commit reads that count too and wakes it; the wait has no limit to end it.
+#[test]
+fn a_waiter_without_a_number_is_woken_by_a_commit() {
+    let (sh, mut p, _s) = pair();
+    let (tid_tx, tid) = std::sync::mpsc::channel();
+    let (woke_tx, woke) = std::sync::mpsc::channel();
+    let waiter = Arc::clone(&sh);
+    // Left asleep if the wake is lost.
+    std::thread::spawn(move || {
+        tid_tx.send(this_thread()).unwrap();
+        let seq = waiter.wake_seq();
+        let _ = woke_tx.send(waiter.wait(seq, -1));
+    });
+    let tid = tid.recv().unwrap();
+    assert!(
+        until_blocked(tid, libc::SYS_futex),
+        "the waiter never slept"
+    );
+    assert_eq!(
+        sh.seg.ctrl().waiters.load(Ordering::SeqCst),
+        1,
+        "counted under the header"
+    );
+    assert_eq!(p.publish(b"x"), Published::Ok);
+    let woken = woke
+        .recv_timeout(WAKE_BOUND)
+        .expect("the commit did not wake a waiter counted under the header");
+    assert!(woken);
+}
+
+fn shm_pair(what: &str) -> (Channel, Channel) {
+    let name = crate::discovery::signpost_name(
+        &format!("/hdr{}_{what}", std::process::id()),
+        crate::layout::NO_SCHEMA,
+    )
+    .unwrap();
+    let mem = MemoryPolicy::default();
+    let p = Channel::create(&name, 64, 4, 4, 0, crate::layout::NO_SCHEMA, mem).unwrap();
+    let s = Channel::open(&name, crate::layout::NO_SCHEMA, mem).unwrap();
+    (p, s)
+}
+
+/// Lifts this thread's park limit of `take_blocking`, so a wake that never comes is a take that
+/// never ends rather than one the next park ends.
+fn without_park_limit() {
+    super::MAX_PARK_FOR_TEST.with(|p| p.set(3_600_000_000_000));
+}
+
+/// A blocking take, with no deadline and with a far one, sleeps in the kernel until the publish
+/// wakes it: it neither spins past a wake word that moved before nor waits for a park to end.
+#[test]
+fn a_blocking_take_sleeps_until_the_publish_wakes_it() {
+    for (i, timeout_ns) in [-1, 3_600_000_000_000i64].into_iter().enumerate() {
+        let (mut p, mut s) = shm_pair(&format!("sleep{i}"));
+        // A frame first, so the wake word is no longer the 0 it starts at.
+        assert_eq!(p.publish(b"w"), Published::Ok);
+        assert!(s.take().is_some());
+        let (tid_tx, tid) = std::sync::mpsc::channel();
+        let (got_tx, got) = std::sync::mpsc::channel();
+        // Left waiting if the wake is lost.
+        std::thread::spawn(move || {
+            without_park_limit();
+            tid_tx.send(this_thread()).unwrap();
+            let v = s.take_blocking(timeout_ns).map(|v| v.data().to_vec());
+            let _ = got_tx.send(v);
+        });
+        let tid = tid.recv().unwrap();
+        assert!(
+            until_blocked(tid, libc::SYS_futex),
+            "timeout {timeout_ns}: the blocking take never slept"
+        );
+        assert_eq!(p.publish(b"x"), Published::Ok);
+        let v = got
+            .recv_timeout(WAKE_BOUND)
+            .expect("the publish did not wake the blocking take");
+        assert_eq!(v.as_deref(), Some(&b"x"[..]), "timeout {timeout_ns}");
+    }
+}
+
+/// A deadline ends a blocking take that nothing wakes, however long one park may be.
+#[test]
+fn a_blocking_take_ends_at_its_deadline_without_a_park_limit() {
+    let (_p, mut s) = shm_pair("deadline");
+    let (got_tx, got) = std::sync::mpsc::channel();
+    // On a thread of its own, so a take that waits past its deadline fails the test.
+    std::thread::spawn(move || {
+        without_park_limit();
+        let start = std::time::Instant::now();
+        let none = s.take_blocking(50_000_000).is_none();
+        let _ = got_tx.send((none, start.elapsed()));
+    });
+    let (none, waited) = got
+        .recv_timeout(WAKE_BOUND)
+        .expect("the blocking take did not end at its deadline");
+    assert!(none, "no frame was published");
+    assert!(
+        waited >= std::time::Duration::from_millis(50),
+        "{waited:?}: ended before its deadline"
+    );
+}

@@ -53,6 +53,24 @@ pub use view::{Frame, GpuBlock, GpuHeap};
 const MAX_RETRIES: u32 = 64;
 // Bounds one park inside take_blocking: the next take is what notices a publisher restart.
 const MAX_PARK_NS: i64 = 100_000_000;
+
+#[cfg(test)]
+thread_local! {
+    /// A test's bound on one park of its thread's `take_blocking`: a long one makes a lost wake a
+    /// wait that does not end, where `MAX_PARK_NS` would end it.
+    pub(crate) static MAX_PARK_FOR_TEST: Cell<i64> = const { Cell::new(MAX_PARK_NS) };
+}
+
+#[cfg(not(test))]
+const fn max_park_ns() -> i64 {
+    MAX_PARK_NS
+}
+
+#[cfg(test)]
+fn max_park_ns() -> i64 {
+    MAX_PARK_FOR_TEST.with(Cell::get)
+}
+
 const PROBE_EVERY: u32 = 8;
 // A live publisher that sends rarely would otherwise pay for a probe every PROBE_EVERY takes,
 // and an executor takes every quiet source on each wake.
@@ -1012,6 +1030,7 @@ impl Channel {
     /// `timeout_ns` < 0 waits forever.
     pub fn take_blocking(&mut self, timeout_ns: i64) -> Option<Frame> {
         let deadline = (timeout_ns >= 0).then(|| sys::monotonic_ns() + timeout_ns.unsigned_abs());
+        let max_park = max_park_ns();
         loop {
             let seq = self.wake_seq();
             if let Some(v) = self.take() {
@@ -1027,15 +1046,13 @@ impl Channel {
                 return None;
             }
             let park = match deadline {
-                None => MAX_PARK_NS,
+                None => max_park,
                 Some(d) => {
                     let now = sys::monotonic_ns();
                     if now >= d {
                         return None;
                     }
-                    i64::try_from(d - now)
-                        .unwrap_or(MAX_PARK_NS)
-                        .min(MAX_PARK_NS)
+                    i64::try_from(d - now).unwrap_or(max_park).min(max_park)
                 }
             };
             self.sh.wait(seq, park);

@@ -1060,3 +1060,201 @@ mod race {
         }
     }
 }
+
+/// Waits that no look ends: an executor with no source, or one that has its poke before the
+/// wait. A wake that is lost, or a poke never counted heard, shows as a wait that does not end or
+/// as one that ends at once, where a look would end it either way.
+#[cfg(test)]
+mod wakes {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
+
+    use super::{Channel, Executor, Result, Source, thread};
+    use crate::channel::{Frame, Published};
+    use crate::discovery::signpost_name;
+    use crate::layout::NO_SCHEMA;
+    use crate::qos::{MemoryPolicy, QoS};
+    use crate::trace::{self, Word};
+
+    /// How long a test waits for what a working wake does at once.
+    const BOUND: Duration = Duration::from_secs(30);
+
+    fn this_thread() -> libc::pid_t {
+        // SAFETY: plain syscall.
+        unsafe { libc::gettid() }
+    }
+
+    /// Whether thread `tid` of this process is blocked in system call `nr`.
+    fn blocked_in(tid: libc::pid_t, nr: libc::c_long) -> bool {
+        std::fs::read_to_string(format!("/proc/self/task/{tid}/syscall"))
+            .is_ok_and(|s| s.split_whitespace().next() == Some(nr.to_string().as_str()))
+    }
+
+    fn until_blocked(tid: libc::pid_t, nr: libc::c_long) -> bool {
+        let until = Instant::now() + BOUND;
+        while Instant::now() < until {
+            if blocked_in(tid, nr) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        false
+    }
+
+    /// What ended this thread's last wait, from its wake event.
+    fn woke() -> u64 {
+        let events = trace::drain();
+        let wake = events.iter().rev().find(|(n, _)| *n == "wake");
+        wake.expect("a wait emits a wake event").1[1]
+    }
+
+    #[test]
+    fn a_wake_is_heard_by_one_wait() {
+        let mut ex = Executor::new().unwrap();
+        let h = ex.handle();
+        trace::drain();
+        ex.wait_for_work(0).unwrap();
+        assert_eq!(woke(), trace::WAKE_TIMEOUT.word(), "nothing ends the first");
+        h.wake();
+        ex.wait_for_work(0).unwrap();
+        assert_eq!(woke(), trace::WAKE_ALREADY.word(), "the wake ends the next");
+        ex.wait_for_work(0).unwrap();
+        assert_eq!(woke(), trace::WAKE_TIMEOUT.word(), "heard, it ends no more");
+    }
+
+    #[test]
+    fn a_wake_ends_a_wait_nothing_else_would_end() {
+        let mut ex = Executor::new().unwrap();
+        let h = ex.handle();
+        let nr = if ex.parked {
+            libc::SYS_futex
+        } else {
+            libc::SYS_futex_waitv
+        };
+        let (tid_tx, tid) = mpsc::channel();
+        let (woke_tx, got) = mpsc::channel();
+        // Left waiting if the wake is lost: with no source, no look ends the wait.
+        thread::spawn(move || {
+            tid_tx.send(this_thread()).unwrap();
+            trace::drain();
+            ex.wait_for_work(-1).unwrap();
+            let _ = woke_tx.send(woke());
+        });
+        let tid = tid.recv().unwrap();
+        assert!(until_blocked(tid, nr), "the executor never slept");
+        h.wake();
+        let how = got
+            .recv_timeout(BOUND)
+            .expect("the wake did not end the wait");
+        assert_eq!(how, trace::WAKE_CONTROL.word());
+    }
+
+    fn topic(what: &str) -> (Channel, Channel) {
+        let name =
+            signpost_name(&format!("/t{}_wakes_{what}", std::process::id()), NO_SCHEMA).unwrap();
+        let mem = MemoryPolicy::default();
+        let publisher = Channel::create(&name, 8, 4, 4, 0, NO_SCHEMA, mem).unwrap();
+        let subscriber = Channel::open(&name, NO_SCHEMA, mem).unwrap();
+        (publisher, subscriber)
+    }
+
+    /// Keeps the view of every frame it takes.
+    struct Keeping {
+        ch: Channel,
+        held: Arc<Mutex<Vec<Frame>>>,
+    }
+
+    impl Source for Keeping {
+        fn attach(&mut self) -> Result<bool> {
+            Ok(true)
+        }
+        fn deliver_one(&mut self) -> Result<bool> {
+            let v = self.ch.take();
+            let took = v.is_some();
+            self.held.lock().unwrap().extend(v);
+            Ok(took)
+        }
+        fn channel(&self) -> Option<&Channel> {
+            Some(&self.ch)
+        }
+    }
+
+    /// A source at `max_borrow` with a frame ready ends its pass; the release of a view then
+    /// pokes the executor, so its next wait ends at once rather than by a look.
+    #[test]
+    fn a_release_at_max_borrow_ends_the_next_wait_at_once() {
+        let (mut publisher, mut ch) = topic("release");
+        ch.set_qos(QoS::new(4).unwrap().max_borrow(1).unwrap())
+            .unwrap();
+        for b in [b"a", b"b"] {
+            assert_eq!(publisher.publish(b), Published::Ok);
+        }
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let mut ex = Executor::new().unwrap();
+        let src = Keeping {
+            ch,
+            held: Arc::clone(&held),
+        };
+        ex.add(src, 0).unwrap();
+        let (passed_tx, passed) = mpsc::channel();
+        let (released_tx, released) = mpsc::channel::<()>();
+        // Left running if a pass at max_borrow never ends.
+        thread::spawn(move || {
+            let first = ex.dispatch().unwrap();
+            passed_tx.send((first, 0)).unwrap();
+            released.recv().unwrap();
+            trace::drain();
+            ex.wait_for_work(-1).unwrap();
+            let how = woke();
+            let second = ex.dispatch().unwrap();
+            let _ = passed_tx.send((second, how));
+        });
+        let (first, _) = passed
+            .recv_timeout(BOUND)
+            .expect("the pass at max_borrow did not end");
+        assert_eq!(first, 1, "one frame within max_borrow");
+        held.lock().unwrap().clear();
+        released_tx.send(()).unwrap();
+        let (second, how) = passed.recv_timeout(BOUND).expect("the wait did not end");
+        assert_eq!(
+            how,
+            trace::WAKE_ALREADY.word(),
+            "the release did not poke the executor"
+        );
+        assert_eq!(second, 1, "the other frame after the release");
+        drop(publisher);
+    }
+
+    /// Takes nothing, however ready its channel: as a source whose takes its channel refuses.
+    struct Declining(Channel);
+
+    impl Source for Declining {
+        fn attach(&mut self) -> Result<bool> {
+            Ok(true)
+        }
+        fn deliver_one(&mut self) -> Result<bool> {
+            Ok(false)
+        }
+        fn channel(&self) -> Option<&Channel> {
+            Some(&self.0)
+        }
+    }
+
+    /// A ready source that takes nothing below `max_borrow` is left for the next wait: the pass
+    /// does not try it again and again.
+    #[test]
+    fn a_pass_ends_when_a_ready_source_takes_nothing() {
+        let (mut publisher, ch) = topic("declining");
+        assert_eq!(publisher.publish(b"a"), Published::Ok);
+        let mut ex = Executor::new().unwrap();
+        ex.add(Declining(ch), 0).unwrap();
+        let (done_tx, done) = mpsc::channel();
+        // Left running if the pass never ends.
+        thread::spawn(move || {
+            let _ = done_tx.send(ex.dispatch().unwrap());
+        });
+        let n = done.recv_timeout(BOUND).expect("the pass did not end");
+        assert_eq!(n, 0);
+        drop(publisher);
+    }
+}
