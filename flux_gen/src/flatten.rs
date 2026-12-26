@@ -85,6 +85,8 @@ pub struct Leaf {
     pub elem_type: Option<String>,
     /// A ROS `byte`: u8 on the wire, but rclpy holds it as `bytes`.
     pub ros_byte: bool,
+    /// The `pkg/Msg` the last name of `path` is a field of, for the ROS adapter.
+    pub owner: Option<String>,
 }
 
 impl Leaf {
@@ -97,6 +99,7 @@ impl Leaf {
             path,
             elem_type: None,
             ros_byte: false,
+            owner: None,
         }
     }
 
@@ -297,6 +300,7 @@ fn frame_meta(
 
 fn flatten(msg: &Message, reg: &Registry, seen: &[String], top: bool) -> Result<Vec<Leaf>, Stop> {
     let package = msg.package.as_deref();
+    let ident = msg.ident();
     let mut out = Vec::new();
     for fld in &msg.fields {
         let meta = if top {
@@ -304,9 +308,14 @@ fn flatten(msg: &Message, reg: &Registry, seen: &[String], top: bool) -> Result<
         } else {
             None
         };
+        let start = out.len();
         match meta {
             Some(meta) => out.push(meta),
             None => out.extend(expand(fld, reg, seen, package)?),
+        }
+        // A nested message's leaves already name theirs.
+        for leaf in &mut out[start..] {
+            leaf.owner.get_or_insert_with(|| ident.clone());
         }
         if out.len() > MAX_LEAVES {
             return Err(Stop::Reject(format!(

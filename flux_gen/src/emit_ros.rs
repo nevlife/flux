@@ -11,7 +11,7 @@ use crate::dtypes::DType;
 use crate::emit_cpp::{at, guard, namespace};
 use crate::flatten::{DYNAMIC_COUNT, LeafKind, PathPart};
 use crate::inline::has_gpu_data;
-use crate::layout::{Block, DESC_ALIGN, DESC_SIZE, Layout, walk};
+use crate::layout::{Block, DESC_ALIGN, DESC_SIZE, Layout, Placed, walk};
 use crate::text::{cpp_ident, py_ident, py_module, snake};
 
 /// `array.array` typecodes `rosidl_generator_py` uses for a primitive sequence. Bool sequences
@@ -30,6 +30,33 @@ fn array_typecode(dtype: DType) -> Option<char> {
         DType::F64 => 'd',
         DType::Bool => return None,
     })
+}
+
+/// Whether `frame_to_msg` stores a fresh numeric array of its own in the field's slot rather than
+/// through rosidl's setter, which copies it again unless `ROS_PYTHON_CHECK_FIELDS` is set and
+/// otherwise stores it as it is. Bytes and bools are lists there, which the setter stores as they
+/// are.
+fn stored(p: &Placed) -> bool {
+    let array = match p.kind() {
+        LeafKind::Column => true,
+        LeafKind::Fixed => p.leaf.count != 1,
+        _ => false,
+    };
+    array && !p.leaf.ros_byte && p.leaf.dtype.is_some_and(|d| d != DType::Bool)
+}
+
+/// The field a leaf is, and the message object holding it under `base`.
+fn holder(base: &str, path: &[PathPart]) -> (String, String) {
+    let (last, outer) = path.split_last().expect("a leaf has a path");
+    let PathPart::Name(field) = last else {
+        unreachable!("a leaf's path ends in its field name")
+    };
+    (access(base, outer), field.clone())
+}
+
+/// The variable `frame_to_msg` stores the field of a message type through.
+fn store_var(alias: &str, field: &str) -> String {
+    format!("{alias}__{field}")
 }
 
 fn split_type(type_name: &str) -> (&str, &str) {
@@ -497,6 +524,12 @@ struct PyToMsg<'a> {
 }
 
 impl PyToMsg<'_> {
+    /// The variable a `stored` field of `p` is written through.
+    fn store(&self, p: &Placed, field: &str) -> String {
+        let owner = p.leaf.owner.as_ref().expect("a leaf has an owner");
+        store_var(&self.alias[owner], field)
+    }
+
     /// Spends what the copy that follows reads. `Reader.elems` checks the region and copies
     /// nothing, so the budget is spent before the bytes are.
     fn spend(&mut self, ind: &str, bytes: &str) {
@@ -577,20 +610,23 @@ impl PyToMsg<'_> {
                 LeafKind::Fixed if p.leaf.dtype == Some(DType::Bool) => {
                     self.out.push(format!("{ind}{dst} = {view}.{n}.tolist()"));
                 }
+                // One copy out of the frame, in the container rclpy holds the field in.
                 LeafKind::Column => {
                     let dt = p.leaf.dtype.expect("columns have a dtype");
                     self.region(ind, &off, dt.size());
-                    // From an ndarray rclpy's setter makes one Python call per element; from
-                    // bytes it is one memcpy.
-                    self.out.push(match array_typecode(dt) {
-                        Some(tc) => {
-                            format!("{ind}{dst} = array.array(\"{tc}\", {view}.{n}.tobytes())")
-                        }
-                        None => format!("{ind}{dst} = {view}.{n}.tolist()"),
-                    });
+                    let tc = array_typecode(dt).expect("bool columns are rejected");
+                    let (obj, field) = holder(msg, &p.leaf.path);
+                    let var = self.store(p, &field);
+                    self.out
+                        .push(format!("{ind}{var}({obj}, _array(\"{tc}\", {view}.{n}))"));
                 }
                 // A view would pin the slot for as long as the message lives.
-                LeafKind::Fixed => self.out.push(format!("{ind}{dst} = {view}.{n}.copy()")),
+                LeafKind::Fixed => {
+                    let (obj, field) = holder(msg, &p.leaf.path);
+                    let var = self.store(p, &field);
+                    self.out
+                        .push(format!("{ind}{var}({obj}, {view}.{n}.copy())"));
+                }
                 LeafKind::String => {
                     self.region(ind, &off, 1);
                     self.out.push(format!("{ind}{dst} = {view}.{n}"));
@@ -695,8 +731,78 @@ fn py_bodies(
     )
 }
 
+/// Every `stored` field as (its message type, its name), once each, and whether one is a column.
+fn stored_fields(layout: &Layout) -> (Vec<(String, String)>, bool) {
+    let (mut out, mut column) = (Vec::new(), false);
+    for path in walk(&layout.root) {
+        let p = path[path.len() - 1];
+        if !stored(p) {
+            continue;
+        }
+        column |= p.kind() == LeafKind::Column;
+        let owner = p.leaf.owner.clone().expect("a leaf has an owner");
+        let field = holder("", &p.leaf.path).1;
+        if !out.contains(&(owner.clone(), field.clone())) {
+            out.push((owner, field));
+        }
+    }
+    (out, column)
+}
+
+/// The module-level helpers and variables the `stored` fields are written through.
+fn py_stores(fields: &[(String, String)], column: bool, alias: &HashMap<String, String>) -> String {
+    if fields.is_empty() {
+        return String::new();
+    }
+    let vars = fields
+        .iter()
+        .map(|(owner, field)| {
+            let a = &alias[owner];
+            format!("{} = _slot({a}, \"{field}\")", store_var(a, field))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let array = if column {
+        r#"
+
+def _array(typecode, view):
+    """A copy of `view` in an array.array, as rosidl holds a primitive sequence."""
+    a = array.array(typecode)
+    a.frombytes(memoryview(view).cast("B"))
+    return a
+"#
+    } else {
+        ""
+    };
+    format!(
+        r#"
+
+def _slot(cls, name):
+    """How frame_to_msg stores a fresh array of its own in field `name` of a `cls`.
+
+    rosidl keeps the field in the slot `_<name>`. Its setter stores such an array as it is when
+    ROS_PYTHON_CHECK_FIELDS=1 and copies it again otherwise, so the slot holds the same either way.
+    A class without that slot gets the setter.
+    """
+    slot = "_" + name
+    if slot in getattr(cls, "__slots__", ()):
+        return getattr(cls, slot).__set__
+    return lambda m, value: setattr(m, name, value)
+{array}
+
+{vars}
+"#
+    )
+}
+
 pub fn emit_py(layout: &Layout, source: &str) -> String {
-    let types = element_types(layout);
+    let (fields, column) = stored_fields(layout);
+    let mut types = element_types(layout);
+    for (owner, _) in &fields {
+        if !types.contains(owner) {
+            types.push(owner.clone());
+        }
+    }
     let alias: HashMap<String, String> = types
         .iter()
         .enumerate()
@@ -746,6 +852,7 @@ def frame_to_msg_without_data(v, m=None):
         ""
     };
     let module = py_module(&layout.name);
+    let stores = py_stores(&fields, column, &alias);
     format!(
         r#""""ROS message bridge for {type_name}.
 
@@ -762,7 +869,7 @@ import array
 from .{module} import Builder, View  # noqa: F401
 
 MESSAGE = {root}
-
+{stores}
 
 def msg_to_frame(m, b):
     """Copy every field of a {type_name} into a Builder over a loaned slot.

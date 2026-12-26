@@ -555,6 +555,130 @@ def test_ros_bridge_round_trips_real_messages(tmp_path):
         sys.path.remove(py)
 
 
+# Run with and without ROS_PYTHON_CHECK_FIELDS, which rosidl reads when a message module loads.
+_AS_THE_SETTERS_GIVE = r"""
+import array
+import os
+
+import numpy as np
+from nav_msgs.msg import Odometry
+from rclpy.serialization import deserialize_message, serialize_message
+from sensor_msgs.msg import CameraInfo, Image, LaserScan, PointCloud2, PointField
+
+import nav_msgs_flux.odometry_ros as odom_ros
+import sensor_msgs_flux.camera_info_ros as ci_ros
+import sensor_msgs_flux.image_ros as img_ros
+import sensor_msgs_flux.laser_scan_ros as scan_ros
+import sensor_msgs_flux.point_cloud2_ros as pc2_ros
+
+CHECKED = os.environ.get("ROS_PYTHON_CHECK_FIELDS") == "1"
+
+
+def is_msg(x):
+    return hasattr(x, "get_fields_and_field_types")
+
+
+def by_setters(msg):
+    # Every field given again through its setter, which is how frame_to_msg stored the arrays
+    # it made before it wrote them to their slots.
+    out = type(msg)()
+    for name in msg.get_fields_and_field_types():
+        value = getattr(msg, name)
+        if is_msg(value):
+            value = by_setters(value)
+        elif isinstance(value, list) and value and is_msg(value[0]):
+            value = [by_setters(e) for e in value]
+        setattr(out, name, value)
+    return out
+
+
+def same(a, b, where, frame):
+    assert type(a) is type(b), (where, type(a), type(b))
+    if is_msg(a):
+        assert a._check_fields is CHECKED, where
+        for name in a.get_fields_and_field_types():
+            same(getattr(a, name), getattr(b, name), f"{where}.{name}", frame)
+    elif isinstance(a, list):
+        assert len(a) == len(b), where
+        for i, (x, y) in enumerate(zip(a, b)):
+            same(x, y, f"{where}[{i}]", frame)
+    elif isinstance(a, array.array):
+        assert (a.typecode, a.tobytes()) == (b.typecode, b.tobytes()), where
+        assert not np.shares_memory(np.frombuffer(a, np.uint8), frame), where
+    elif isinstance(a, np.ndarray):
+        assert (a.dtype, a.shape, a.flags.writeable) == (b.dtype, b.shape, b.flags.writeable)
+        assert a.flags.owndata and a.tobytes() == b.tobytes(), where
+        assert not np.shares_memory(a, frame), where
+    else:
+        assert a == b, where
+
+
+def check(mod, msg):
+    buf = bytearray(1 << 16)
+    b = mod.Builder(buf)
+    mod.msg_to_frame(msg, b)
+    back = mod.frame_to_msg(mod.View(memoryview(buf)[: b.size__]))
+    ref = by_setters(back)
+    same(back, ref, type(msg).__name__, np.frombuffer(buf, np.uint8))
+    assert back == ref == msg
+    wire = serialize_message(back)
+    assert wire == serialize_message(ref) == serialize_message(msg)
+    assert deserialize_message(wire, type(msg)) == msg
+
+
+im = Image(height=2, width=3, encoding="rgb8", step=9)
+im.header.frame_id = "cam"
+im.data = bytes(range(18))
+check(img_ros, im)
+
+pc = PointCloud2(height=1, width=2, point_step=8, row_step=16, is_dense=True)
+pc.fields = [PointField(name=n, offset=4 * i, datatype=7, count=1) for i, n in enumerate("xy")]
+pc.data = bytes(range(100, 116))
+check(pc2_ros, pc)
+
+scan = LaserScan(angle_min=-1.0, angle_max=1.0, range_max=30.0)
+scan.ranges = [0.5, 1.5, float("inf")]
+check(scan_ros, scan)  # intensities stays empty
+
+ci = CameraInfo(width=640, height=480, distortion_model="plumb_bob")
+ci.d = [0.1, -0.2, 0.0, 0.0, 0.3]
+ci.k = np.arange(9, dtype=np.float64)
+ci.p[3] = -7.5
+check(ci_ros, ci)
+
+od = Odometry(child_frame_id="base")
+od.pose.covariance = np.linspace(0.0, 3.5, 36)
+od.twist.covariance[35] = 2.0
+check(odom_ros, od)  # fixed arrays in messages nested in the root
+print("ok")
+"""
+
+
+@needs_rclpy
+@pytest.mark.parametrize("checked", ["", "1"])
+def test_ros_bridge_gives_what_the_setters_give(tmp_path, checked):
+    # frame_to_msg writes the one copy it makes of a numeric array to the field's slot, past the
+    # setter that copies it again when ROS_PYTHON_CHECK_FIELDS is unset. The message must still
+    # be the one the setters make, with field checks and without.
+    py = str(tmp_path / "py")
+    for key in (
+        "sensor_msgs/Image",
+        "sensor_msgs/PointCloud2",
+        "sensor_msgs/LaserScan",
+        "sensor_msgs/CameraInfo",
+        "nav_msgs/Odometry",
+    ):
+        generate(installed(key), key.split("/")[0], py=py)
+    for pkg in ("nav_msgs_flux", "sensor_msgs_flux"):
+        open(os.path.join(py, pkg, "__init__.py"), "a").close()
+    env = dict(os.environ, ROS_PYTHON_CHECK_FIELDS=checked)
+    env["PYTHONPATH"] = os.pathsep.join([py, env.get("PYTHONPATH", "")])
+    proc = subprocess.run(
+        [sys.executable, "-c", _AS_THE_SETTERS_GIVE], env=env, capture_output=True, text=True
+    )
+    assert proc.returncode == 0 and proc.stdout == "ok\n", proc.stderr
+
+
 def _ros_include_dirs():
     """Every installed ROS package's include dir, as rosidl headers reference each other."""
     dirs = []

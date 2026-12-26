@@ -318,3 +318,27 @@ fn a_ros_byte_is_marked_for_the_ros_bridge() {
     let marks: Vec<bool> = r.leaves.iter().map(|l| l.ros_byte).collect();
     assert_eq!(marks, [true, false, false, true]);
 }
+
+#[test]
+fn a_leaf_names_the_type_its_field_is_in() {
+    let mut reg = Registry::new();
+    let inner = parse_msg("float64[2] v\n", "Inner", None, Some("q")).unwrap();
+    reg.add(inner, false).unwrap();
+    let r = flat_of(
+        &mut reg,
+        "uint8 x\nq/Inner one\nq/Inner[2] two\nq/Inner[] many\n",
+    );
+    let owners: Vec<&str> = r
+        .leaves
+        .iter()
+        .map(|l| l.owner.as_deref().unwrap())
+        .collect();
+    assert_eq!(
+        owners,
+        ["p/Carrier", "q/Inner", "q/Inner", "q/Inner", "p/Carrier"]
+    );
+    assert_eq!(
+        r.leaves[4].record_leaves[0].owner.as_deref(),
+        Some("q/Inner")
+    );
+}

@@ -241,3 +241,51 @@ fn the_cpp_bridge_names_the_adapter_of_its_ros_type() {
         "struct RosAdapter<::p::msg::Carried>\n{\n  using type = ::p::flux_msg::Carried;\n};"
     ));
 }
+
+#[test]
+fn the_py_bridge_stores_a_fresh_numeric_array_in_its_slot() {
+    // rosidl's setter copies an array.array or an ndarray once more unless ROS_PYTHON_CHECK_FIELDS
+    // is set, so frame_to_msg writes the one copy it made to the field's slot, through the type
+    // that holds the field. A byte or bool field is a list, which the setter stores as it is.
+    let mut reg = test_registry();
+    let inner = parse_msg("float64[2] v\nuint16[] w\n", "Inner", None, Some("q")).unwrap();
+    reg.add(inner, false).unwrap();
+    let text = "uint8[] data\nfloat32[] ranges\nfloat64[3] block\nbyte[] raw\nbyte[2] pair\n\
+                bool[2] flags\nuint8 one\nq/Inner inner\nq/Inner[] many\n";
+    let msg = parse_msg(text, "Carrier", None, Some("p")).unwrap();
+    let layout = build_layout(&flatten_message(&msg, &reg).unwrap()).unwrap();
+    let py = emit_py(&layout, "p/msg/Carrier.msg");
+    for line in [
+        "from q.msg import Inner as _Ros1\n",
+        "_Ros0__data = _slot(_Ros0, \"data\")\n",
+        "_Ros1__v = _slot(_Ros1, \"v\")\n",
+        "    _Ros0__data(m, _array(\"B\", v.data))\n",
+        "    _Ros0__ranges(m, _array(\"f\", v.ranges))\n",
+        "    _Ros0__block(m, v.block.copy())\n",
+        "    _Ros1__v(m.inner, v.inner__v.copy())\n",
+        "    _Ros1__w(m.inner, _array(\"H\", v.inner__w))\n",
+        "        _Ros1__v(_l0[_i0], _e0.v.copy())\n",
+        "    m.raw = [bytes((x,)) for x in v.raw.tobytes()]\n",
+        "    m.pair = [bytes((x,)) for x in v.pair.tobytes()]\n",
+        "    m.flags = v.flags.tolist()\n",
+        "    m.one = v.one\n",
+    ] {
+        assert!(py.contains(line), "{line}");
+    }
+    // Once per field of a type, however many places reach it.
+    assert_eq!(py.matches(" = _slot(").count(), 5);
+    assert!(!py.contains("array.array(\"") && !py.contains(".tobytes())"));
+
+    let fixed = parse_msg("float64[9] k\nuint8 x\n", "Fixed", None, Some("p")).unwrap();
+    let py = emit_py(
+        &build_layout(&flatten_message(&fixed, &reg).unwrap()).unwrap(),
+        "F.msg",
+    );
+    assert!(py.contains("def _slot(") && !py.contains("def _array("));
+    let scalar = parse_msg("uint8 x\nbool[2] b\n", "Scalar", None, Some("p")).unwrap();
+    let py = emit_py(
+        &build_layout(&flatten_message(&scalar, &reg).unwrap()).unwrap(),
+        "S.msg",
+    );
+    assert!(!py.contains("_slot") && !py.contains("_array"));
+}
