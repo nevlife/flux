@@ -868,4 +868,93 @@ mod tests {
             s.slot(1);
         }));
     }
+
+    /// A segment of `layout` in a memory file of its own, as a subscriber maps a publisher's.
+    fn shm_segment(layout: crate::layout::SegmentLayout) -> Segment {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        // SAFETY: a valid C string and no other arguments.
+        let raw = unsafe { libc::memfd_create(c"flux-layout".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(raw >= 0);
+        // SAFETY: a fresh descriptor this process owns.
+        let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(raw) });
+        let bytes = layout.total_bytes();
+        file.set_len(bytes as u64).unwrap();
+        let base = crate::sys::map_shared(file.as_raw_fd(), bytes).unwrap();
+        // SAFETY: a fresh mapping of total_bytes that nothing else uses.
+        let header = unsafe { super::init_header(base, layout, 7, None, None, layout.slot_count) };
+        Segment::adopt_shm(
+            base,
+            bytes,
+            header,
+            String::new(),
+            super::SegmentId::default(),
+        )
+    }
+
+    /// Every counter a number uses, every index entry, slot header, aux region and payload is
+    /// bytes of its own inside the mapping, for layouts with more than the default 16 numbers.
+    #[test]
+    fn every_counter_and_region_of_a_segment_has_bytes_of_its_own() {
+        use crate::layout::{ControlHeader, MAX_SUBSCRIBERS, SegmentLayout, SlotHeader};
+        for (max_subscribers, slot_count, aux_size) in [
+            (16, 2, 0),
+            (17, 3, 100),
+            (64, 5, 1000),
+            (MAX_SUBSCRIBERS, 2, 64),
+        ] {
+            let layout = SegmentLayout {
+                slot_size: 100,
+                slot_count,
+                max_subscribers,
+                aux_size,
+            };
+            let seg = shm_segment(layout);
+            let (base, len) = seg.raw();
+            let at = |p: *const u8| p as usize - base.as_ptr() as usize;
+            let word = |w: &std::sync::atomic::AtomicU32| at(std::ptr::from_ref(w).cast());
+            let mut regions = vec![(0, size_of::<ControlHeader>(), "control header".to_owned())];
+            for i in 0..max_subscribers {
+                let w = seg.waiter(i);
+                assert!(
+                    std::ptr::eq(w, &raw const seg.waiters()[i as usize]),
+                    "waiter {i}"
+                );
+                regions.push((at(std::ptr::from_ref(w).cast()), 4, format!("waiter {i}")));
+            }
+            for t in 0..layout.index_len() as u64 {
+                regions.push((word(seg.index_entry(t)), 4, format!("index entry {t}")));
+            }
+            for s in 0..slot_count {
+                let header = std::ptr::from_ref(seg.slot(s)).cast();
+                regions.push((at(header), size_of::<SlotHeader>(), format!("slot {s}")));
+                for i in 0..max_subscribers {
+                    let r = seg.reader(s, i);
+                    assert!(
+                        std::ptr::eq(r, &raw const seg.readers(s)[i as usize]),
+                        "reader {s} {i}"
+                    );
+                    regions.push((word(r), 4, format!("reader {i} of slot {s}")));
+                }
+                if aux_size > 0 {
+                    regions.push((at(seg.aux(s)), aux_size as usize, format!("aux {s}")));
+                }
+                regions.push((at(seg.payload(s)), 100, format!("payload {s}")));
+            }
+            regions.sort();
+            for pair in regions.windows(2) {
+                let [(a, n, what), (b, _, other)] = pair else {
+                    unreachable!()
+                };
+                assert!(
+                    a + n <= *b,
+                    "{what} overlaps {other} ({max_subscribers} numbers)"
+                );
+            }
+            let (a, n, what) = regions.last().unwrap();
+            assert!(a + n <= len, "{what} is past the mapping");
+            for (a, n, what) in &regions {
+                assert!(*n != 4 || a % 4 == 0, "{what} is not aligned");
+            }
+        }
+    }
 }

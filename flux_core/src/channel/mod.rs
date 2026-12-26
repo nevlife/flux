@@ -1518,9 +1518,15 @@ mod grow;
 mod header;
 mod loan;
 #[cfg(test)]
+mod numbers;
+#[cfg(test)]
+mod peer;
+#[cfg(test)]
 mod race;
 #[cfg(test)]
 mod release_twice;
 mod resize;
 mod shared;
+#[cfg(test)]
+mod trailer;
 mod view;

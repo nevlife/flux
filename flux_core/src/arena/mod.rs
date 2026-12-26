@@ -928,4 +928,68 @@ mod tests {
         assert!(crate::manifest::parse_signpost(&n).is_none());
         assert!(!is_arena_entry(&format!("{}{:015x}", prefix(), 0xabc)));
     }
+
+    /// An arena file of `size` bytes starting with `first`, held as a live arena holds its own, and
+    /// unlinked on drop.
+    struct FakeArena {
+        name: String,
+        _live: LiveFd,
+    }
+
+    impl FakeArena {
+        fn new(size: u64, first: u8) -> FakeArena {
+            use std::os::unix::fs::FileExt;
+            loop {
+                let name = format!("/{}{:016x}", prefix(), random());
+                let live = LiveFd::open(|| {
+                    sys::shm_open(&name, libc::O_CREAT | libc::O_EXCL | libc::O_RDWR)
+                })
+                .unwrap();
+                // A sweep may unlink it before it is locked.
+                if !sys::lock_read(live.raw(), LOCK_BYTE) || !name_still_bound(&name, live.raw()) {
+                    continue;
+                }
+                let file = std::fs::File::from(sys::reopen(live.raw()).unwrap());
+                file.set_len(size).unwrap();
+                if size > 0 {
+                    file.write_all_at(&[first], 0).unwrap();
+                }
+                return FakeArena { name, _live: live };
+            }
+        }
+
+        /// A frame whose trailer names this arena.
+        fn frame(&self) -> Vec<u8> {
+            let mut frame = vec![0u8; 8];
+            let mut t = trailer(None, false, 0, 0);
+            t[MAGIC.len()..MAGIC.len() + self.name.len()].copy_from_slice(self.name.as_bytes());
+            frame.extend_from_slice(&t);
+            frame
+        }
+    }
+
+    impl Drop for FakeArena {
+        fn drop(&mut self) {
+            sys::shm_unlink(&self.name);
+        }
+    }
+
+    /// A frame gets the mapping of the arena its trailer names, also while another arena is
+    /// mapped, and none for an arena file of no bytes or past the largest arena.
+    #[test]
+    fn a_frame_maps_the_arena_its_trailer_names_and_no_other() {
+        let a = FakeArena::new(4096, 0xA1);
+        let b = FakeArena::new(4096, 0xB2);
+        let ma = map_for(&a.frame()).expect("arena a");
+        let mb = map_for(&b.frame()).expect("arena b");
+        assert_eq!((ma.bytes()[0], mb.bytes()[0]), (0xA1, 0xB2));
+        assert!(ma.names(&a.frame()) && !ma.names(&b.frame()));
+        drop((ma, mb));
+        let largest = FakeArena::new(MAX_ARENA_BYTES as u64, 0xC3);
+        assert_eq!(map_for(&largest.frame()).map(|m| m.bytes()[0]), Some(0xC3));
+        for size in [0, MAX_ARENA_BYTES as u64 + 4096] {
+            let bad = FakeArena::new(size, 0xD4);
+            assert!(map_for(&bad.frame()).is_none(), "{size} bytes");
+        }
+    }
 }
