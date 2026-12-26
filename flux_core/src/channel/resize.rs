@@ -1,6 +1,6 @@
 //! A publisher whose slot size was left to flux moves to a segment of larger slots when a frame
-//! does not fit (`flux_docs/design/variable_slot.md`). That frame is refused; `flux-filler` makes
-//! the segment, and the publisher's next publish or loan advertises it and moves over.
+//! does not fit. That frame is refused; `flux-filler` makes the segment, and the publisher's next
+//! publish or loan advertises it and moves over.
 //! Subscribers re-attach as on a restart and count it in `resizes`.
 
 use std::sync::Arc;
