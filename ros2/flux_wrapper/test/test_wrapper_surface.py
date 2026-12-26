@@ -1,6 +1,13 @@
 """The Python flux_wrapper mirrors its C++ headers, as flux_py's test_surface compares flux: the same
 rules, read in a build with flux and CUDA, which has the most of the C++ surface.
 
+A build without flux installs the same Python module; only use_flux() tells the builds apart, and
+the module takes the ROS path. So that build's headers are compared with the same module too. A
+declaration both builds share is held by the first comparison; one they declare differently is
+held by the second, with its own reasons. flux_wrapper::Executor is one:
+rclcpp::executors::SingleThreadedExecutor there, whose header is not read, so its members are
+compared by name (RCLCPP_EXECUTOR).
+
 The rules beyond test_surface's, which are no differences:
 - A class's public members include those of its `detail` base, and a specialization's
   (`View<sensor_msgs::msg::Image>`) are the class's.
@@ -44,6 +51,18 @@ NOT_COMPARED = {
     "flux_wrapper.hpp": "includes the others",
 }
 DEFINED = {"USE_FLUX_ENABLED", "FLUX_WRAPPER_CUDA"}
+WITHOUT_FLUX = {"FLUX_WRAPPER_CUDA"}
+# The members of rclcpp::executors::SingleThreadedExecutor the executor table of the docs names.
+RCLCPP_EXECUTOR = (
+    "add_node",
+    "cancel",
+    "remove_node",
+    "spin",
+    "spin_all",
+    "spin_once",
+    "spin_some",
+    "spin_until_future_complete",
+)
 MESSAGES = {"Image": Image, "PointCloud2": PointCloud2, "CompressedImage": CompressedImage}
 
 OPTIONS = {
@@ -120,13 +139,34 @@ ALLOWED = {
         " of that name"
     ),
 }
+# Differences of a build without flux in what the two builds declare differently, which the
+# reasons above do not hold for.
+ALLOWED_WITHOUT_FLUX = {
+    ("member", "Executor.add"): (
+        f"{IDIOM}: one Python module for both builds; on the ROS path add() takes the subscription"
+        " and does nothing"
+    ),
+    ("member", "Executor.on_callback"): (
+        f"{IDIOM}: one Python module for both builds; on the ROS path it takes the hook and calls"
+        " none"
+    ),
+    ("member", "Executor.spin_all"): (
+        f"{SCOPE}: rclcpp's, which a C++ build with flux refuses and Python has on neither path"
+    ),
+    ("member", "Executor.spin_once"): (
+        f"{SCOPE}: rclcpp's, which a C++ build with flux refuses and Python has on neither path"
+    ),
+    ("member", "Executor.spin_some"): (
+        f"{SCOPE}: rclcpp's, which a C++ build with flux refuses and Python has on neither path"
+    ),
+}
 # Numbered as the proposals of the mirror check record.
 PENDING = {}
 
 
-def read():
+def read(defined=DEFINED):
     return {
-        h: surface.Header(INCLUDE / h, root="flux_wrapper", hidden=(), defined=DEFINED)
+        h: surface.Header(INCLUDE / h, root="flux_wrapper", hidden=(), defined=defined)
         for h in COMPARED
     }
 
@@ -159,11 +199,12 @@ def merged(headers):
     return headers
 
 
-def wrapper_surface():
-    headers = merged(read())
-    # flux_wrapper::Executor is flux::Executor in a build with flux.
-    flux_executor = surface.Header(surface.INCLUDE / "executor.hpp").types["Executor"]
-    headers["executor.hpp"].types["Executor"] = flux_executor
+def wrapper_surface(defined=DEFINED):
+    headers = merged(read(defined))
+    if "USE_FLUX_ENABLED" in defined:
+        # flux_wrapper::Executor is flux::Executor in a build with flux.
+        flux_executor = surface.Header(surface.INCLUDE / "executor.hpp").types["Executor"]
+        headers["executor.hpp"].types["Executor"] = flux_executor
     found = {name: getattr(flux_wrapper, name) for name in flux_wrapper.__all__}
     mf = flux_wrapper.message_filters
     for name in ("Stamped", "Subscriber"):
@@ -178,12 +219,37 @@ def wrapper_surface():
     )
 
 
-def differences():
-    s = wrapper_surface()
+def cpp_facts(defined=DEFINED):
+    s = wrapper_surface(defined)
     cpp = surface.cpp_facts(s)
-    # detail::default_max_borrow() is flux's QoS default.
-    cpp[("default", "SubscriptionOptions.max_borrow")] = flux.QoS().max_borrow
-    return surface.differences(s, cpp)
+    if "USE_FLUX_ENABLED" in defined:
+        # detail::default_max_borrow() is flux's QoS default.
+        cpp[("default", "SubscriptionOptions.max_borrow")] = flux.QoS().max_borrow
+    else:
+        cpp[("default", "SubscriptionOptions.max_borrow")] = 4  # its #else
+        for m in RCLCPP_EXECUTOR:
+            cpp[("member", f"Executor.{m}")] = True
+    return s, cpp
+
+
+def differences(defined=DEFINED):
+    s, cpp = cpp_facts(defined)
+    diff = surface.differences(s, cpp)
+    if "USE_FLUX_ENABLED" in defined:
+        return diff
+    # rclcpp's executor header is not read: its members by name only.
+    return {k: v for k, v in diff.items() if k[0] == "member" or not k[1].startswith("Executor.")}
+
+
+def declared_differently():
+    """The subjects whose C++ facts differ between the build with flux and the one without."""
+    (_, a), (_, b) = cpp_facts(DEFINED), cpp_facts(WITHOUT_FLUX)
+    return {k[1] for k in set(a) | set(b) if a.get(k) != b.get(k)}
+
+
+def differences_without_flux():
+    changed = declared_differently()
+    return {k: v for k, v in differences(WITHOUT_FLUX).items() if k[1] in changed}
 
 
 def test_every_header_is_compared_or_says_why_not():
@@ -205,6 +271,13 @@ def test_the_headers_read_as_declarations():
         assert anchor in facts, anchor
 
 
+def test_a_build_without_flux_reads_its_own_branches():
+    """With every branch read, or the flux branch read in both, nothing would differ."""
+    assert {"Executor.add", "Executor.spin_once", "Executor.cancel"} <= declared_differently()
+    _, cpp = cpp_facts(WITHOUT_FLUX)
+    assert ("member", "Publisher.publish") in cpp and ("name", "use_flux") in cpp
+
+
 def test_python_mirrors_cpp_but_for_the_listed_differences():
     diff = differences()
     missing = surface.unlisted(diff, ALLOWED, PENDING)
@@ -216,6 +289,20 @@ def test_every_listed_difference_still_differs():
     assert not gone, f"no longer differ, take them out of their list: {gone}"
 
 
+def test_python_mirrors_cpp_built_without_flux_but_for_the_listed_differences():
+    diff = differences_without_flux()
+    missing = surface.unlisted(diff, ALLOWED_WITHOUT_FLUX, PENDING)
+    assert not missing, "differences not in ALLOWED_WITHOUT_FLUX or PENDING:\n" + surface.report(
+        missing, diff
+    )
+
+
+def test_every_difference_listed_for_a_build_without_flux_still_differs():
+    gone = surface.stale(differences_without_flux(), ALLOWED_WITHOUT_FLUX)
+    assert not gone, f"no longer differ, take them out of ALLOWED_WITHOUT_FLUX: {gone}"
+
+
 def test_each_list_holds_its_kind():
-    assert all(r.startswith((f"{FORCED}:", f"{IDIOM}:", f"{SCOPE}:")) for r in ALLOWED.values())
+    reasons = [*ALLOWED.values(), *ALLOWED_WITHOUT_FLUX.values()]
+    assert all(r.startswith((f"{FORCED}:", f"{IDIOM}:", f"{SCOPE}:")) for r in reasons)
     assert all(r.startswith("pending ") for r in PENDING.values())

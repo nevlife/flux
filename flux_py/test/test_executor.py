@@ -263,7 +263,7 @@ def test_a_dispatch_cut_short_finishes_before_the_next_frame(node):
     for _ in range(30):
         pub.publish(b"f")
         time.sleep(0.02)
-    time.sleep(0.05)
+    assert eventually_true(lambda: all(len(g) >= 30 for g in got)), [len(g) for g in got]
     ex.cancel()
     t.join()
     ros_node.destroy_node()
@@ -319,7 +319,7 @@ def test_misuse_is_refused(node):
     assert len(ex) == 1
     t = threading.Thread(target=ex.spin)
     t.start()
-    time.sleep(0.05)
+    assert eventually_true(lambda: ex._spinning), "spin() had not started after 3 s"
     with pytest.raises(flux.UsageError):
         ex.add(flux.Subscription(node, topic("late"), callback=print))
     ex.cancel()
@@ -544,7 +544,7 @@ def test_two_threads_cannot_spin_at_once(node):
     threads = [threading.Thread(target=run, daemon=True) for _ in range(2)]
     for t in threads:
         t.start()
-    time.sleep(0.3)
+    assert eventually_true(lambda: errors), "neither spin() was refused within 3 s"
     ex.cancel()
     for t in threads:
         t.join(timeout=2)
@@ -1074,6 +1074,7 @@ def test_remove_node_stops_its_ros_callbacks_while_spinning_and_keeps_the_flux_o
     seen = len(ticks)
     pub.publish(b"x")
     time.sleep(0.1)
+    assert eventually_true(lambda: got), "the frame published after remove_node() did not arrive"
     ex.cancel()
     t.join()
     other.destroy_node()

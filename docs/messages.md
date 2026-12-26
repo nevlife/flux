@@ -36,6 +36,15 @@ flux_generate_adapters(msg/Cloud.msg)
 - fingerprint에는 중첩된 타입을 펼친 모양까지 반영되고, 중첩된 `.msg`를 고치면 그것을 사용하는 어댑터가 다시 생성된다.
 - 발행 쪽과 구독 쪽 어댑터가 다른 `.msg`에서 생성되면 fingerprint가 달라 다른 채널이 된다. 오류는 발생하지 않는다.
 
+ROS 쪽 두 파일의 함수는 두 언어에서 이름과 인자 순서가 같다. 다른 점은 아래와 같다.
+
+| C++ `<snake>_ros.hpp` | Python `<snake>_ros.py` |
+| --- | --- |
+| `frame_to_msg(v, m)`은 `m`에 쓰고, `frame_to_msg(v)`는 새 메시지를 반환한다 | `frame_to_msg(v, m=None)` 하나다. `m`이 없으면 새 메시지를 만들고, 두 경우 모두 그 메시지를 반환한다. `frame_to_msg_without_data()`도 같다 |
+| `msg_to_frame(m, b)`는 값을 반환하지 않는다 | `msg_to_frame(m, b)`는 `b`를 반환한다. `msg_to_frame_without_data()`도 같다 |
+| `flux::RosAdapter<<pkg>::msg::<Msg>>`가 ROS 타입에서 어댑터를 찾는다 | 없다. 어댑터 모듈을 import한다 |
+| 없다. ROS 타입은 `<pkg>::msg::<Msg>`다 | `MESSAGE`가 rclpy 메시지 클래스다 |
+
 ### flux 없이도 빌드되는 메시지 패키지
 
 flux_wrapper를 쓰는 드라이버의 메시지 패키지처럼 flux 없이도 빌드되어야 하면, 어댑터 생성을 flux_wrapper와 같은 조건(빌드 시 `ENABLE_FLUX=1`)으로 둔다. 조건이 거짓이면 flux를 찾지 않고 일반 메시지 패키지가 된다.

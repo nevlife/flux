@@ -156,9 +156,10 @@ impl FrameMeta {
     }
 }
 
-/// Followed in the segment by `max_subscribers` reader counters, packed into shared lines: a claim
-/// reads every counter of the slot, so one line beats one per subscriber. Padding them gained
-/// nothing with eight subscribers borrowing one frame at once, and slowed claims under cache load.
+/// Followed in the segment by `max_subscribers` reader counters, sixteen to a cache line: a claim
+/// reads the counters below `readers_high`, and packed they span fewer lines. Measured with three
+/// subscribers, one line per subscriber gained nothing at 1 kHz and lowered the publish rate of a
+/// publisher that never paused.
 #[repr(C, align(64))]
 pub struct SlotHeader {
     /// The frame's ticket, `TICKET_EMPTY`, or `TICKET_CLAIMED` while the publisher owns the

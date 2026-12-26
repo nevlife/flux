@@ -1,6 +1,9 @@
 """Generated adapters mirror each other: what flux_gen emits for C++ and for Python, for a message
 with a field of every kind (msg/Every.msg) and a tensor message, and flux::wire's DeviceSpan and
-Tensor against flux.wire's, compared as test_surface compares the library.
+Tensor against flux.wire's, compared as test_surface compares the library. The ROS side files
+(<snake>_ros.hpp, <snake>_ros.py) are compared too, for those two and for msg/Plain.msg, which has
+no `data` and so no `_without_data` pair: the functions of the C++ namespace and the
+flux::RosAdapter specialization against the module's own names.
 
 The rules beyond test_surface's, which are no differences:
 - A generated name that is no field ends in `__` or joins a field with `__` (`ok__`, `alloc__x`,
@@ -11,13 +14,16 @@ The rules beyond test_surface's, which are no differences:
 - A C++ `<x>__size()` beside `<x>(i)` is Python's property `<x>`, a sequence, and so is the
   `<Elem>Array` a C++ Builder's `alloc__<x>(n)` returns: `size()` and `[i]` are len() and `[i]`.
 - A C++ `empty()` is Python's falsy value, len() being 0.
-Python's protocols (`__dlpack__`, `__len__`, `__bool__`) are no members.
+- What a ROS side module imports under its own name (Builder, View, array) is no member of it, as
+  what a C++ header includes is none of its own.
+Return types are not compared. Python's protocols (`__dlpack__`, `__len__`, `__bool__`) are no members.
 """
 
 import importlib
 import inspect
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -31,6 +37,7 @@ TENSOR_MSG = Path(__file__).resolve().parents[2] / "flux_gen" / "test" / "msg" /
 GEN = Path(get_package_prefix("flux_gen")) / "lib" / "flux_gen" / "flux_gen"
 PKG = "flux_surface"
 MESSAGES = {"Every": "every", "DlTensor": "dl_tensor"}
+ROS_MODULES = ("every_ros", "dl_tensor_ros", "plain_ros")
 
 FORCED, IDIOM, SCOPE = surface.FORCED, surface.IDIOM, surface.SCOPE
 ALLOWED = {
@@ -95,6 +102,20 @@ ALLOWED = {
         f"{FORCED}: a C++ header registers through a static, Python on import"
     ),
 }
+for _ros in ROS_MODULES:
+    ALLOWED[("overloads", f"{_ros}.frame_to_msg")] = (
+        f"{FORCED}: no overloads; frame_to_msg(v) makes the message, as C++ frame_to_msg(v)"
+    )
+    ALLOWED[("member", f"{_ros}.MESSAGE")] = (
+        f"{FORCED}: the rclpy class; C++ names <pkg>::msg::<Msg> at compile time"
+    )
+    ALLOWED[("member", f"{_ros}.flux::RosAdapter")] = (
+        f"{FORCED}: C++ finds the adapter of a ROS type at compile time; Python imports its module"
+    )
+for _ros in ("every_ros", "dl_tensor_ros"):
+    ALLOWED[("overloads", f"{_ros}.frame_to_msg_without_data")] = (
+        f"{FORCED}: no overloads; frame_to_msg_without_data(v) makes the message, as in C++"
+    )
 # Numbered as the proposals of the mirror check record.
 PENDING = {}
 
@@ -103,24 +124,52 @@ PENDING = {}
 
 
 @pytest.fixture(scope="module")
-def generated(tmp_path_factory):
+def out(tmp_path_factory):
     out = tmp_path_factory.mktemp("surface")
-    for msg in (MSG / "Every.msg", TENSOR_MSG):
-        cmd = [GEN, "--pkg", PKG, "--msg", msg, "--out-cpp", out, "--out-py", out, "--no-ros"]
+    for msg in (MSG / "Every.msg", TENSOR_MSG, MSG / "Plain.msg"):
+        cmd = [GEN, "--pkg", PKG, "--msg", msg, "--out-cpp", out, "--out-py", out]
         subprocess.run([str(c) for c in cmd], check=True, capture_output=True, text=True)
     sys.path.insert(0, str(out))
     try:
-        yield {
-            msg: (
-                surface.Header(
-                    out / PKG / "flux" / f"{module}.hpp", root=f"{PKG}::flux_msg", hidden=()
-                ),
-                importlib.import_module(f"{PKG}_flux.{module}"),
-            )
-            for msg, module in MESSAGES.items()
-        }
+        yield out
     finally:
         sys.path.remove(str(out))
+
+
+@pytest.fixture(scope="module")
+def generated(out):
+    return {
+        msg: (
+            surface.Header(
+                out / PKG / "flux" / f"{module}.hpp", root=f"{PKG}::flux_msg", hidden=()
+            ),
+            importlib.import_module(f"{PKG}_flux.{module}"),
+        )
+        for msg, module in MESSAGES.items()
+    }
+
+
+@pytest.fixture(scope="module")
+def generated_ros(out):
+    """{module: (its C++ header, the module)} of the ROS side files."""
+    # They import the rosidl types of flux_surface, which no package builds: a stand-in gives a
+    # class of each name. Only the names are read.
+    rosidl = types.ModuleType(f"{PKG}.msg")
+    rosidl.__getattr__ = lambda name: type(name, (), {})
+    stand_in = {PKG: types.ModuleType(PKG), f"{PKG}.msg": rosidl}
+    saved = {n: sys.modules.get(n) for n in stand_in}
+    sys.modules.update(stand_in)
+    try:
+        yield {
+            m: (out / PKG / "flux" / f"{m}.hpp", importlib.import_module(f"{PKG}_flux.{m}"))
+            for m in ROS_MODULES
+        }
+    finally:
+        for n, m in saved.items():
+            if m is None:
+                sys.modules.pop(n, None)
+            else:
+                sys.modules[n] = m
 
 
 def params(entry):
@@ -243,6 +292,48 @@ def adapter_differences(generated):
     return diff
 
 
+# The ROS side files.
+
+
+def ros_cpp_facts(path, subject):
+    facts = {}
+    for name, overloads in surface.Header(
+        path, root=f"{PKG}::flux_msg", hidden=()
+    ).functions.items():
+        facts[("member", f"{subject}.{name}")] = True
+        if len(overloads) > 1:
+            facts[("overloads", f"{subject}.{name}")] = len(overloads)
+        else:
+            facts[("params", f"{subject}.{name}")] = params(overloads[0])
+    for name in surface.Header(path, root="flux", hidden=()).types:
+        facts[("member", f"{subject}.flux::{name.partition('<')[0]}")] = True
+    return facts
+
+
+def imported(module, name, obj):
+    """Whether `name` is what the module imported under the name it has where it is defined."""
+    home = obj.__name__ if inspect.ismodule(obj) else getattr(obj, "__module__", module.__name__)
+    return home != module.__name__ and getattr(obj, "__name__", None) == name
+
+
+def ros_py_facts(module, subject):
+    facts = {}
+    for name, obj in vars(module).items():
+        if name.startswith("_") or imported(module, name, obj):
+            continue
+        facts[("member", f"{subject}.{name}")] = True
+        if inspect.isfunction(obj):
+            facts[("params", f"{subject}.{name}")] = py_params(obj)
+    return facts
+
+
+def ros_differences(generated_ros):
+    diff = {}
+    for subject, (path, module) in generated_ros.items():
+        diff.update(compare(ros_cpp_facts(path, subject), ros_py_facts(module, subject)))
+    return diff
+
+
 # flux::wire's spans, which generated accessors hand out.
 
 
@@ -262,8 +353,12 @@ def wire_differences():
     return surface.differences(s, cpp)
 
 
-def all_differences(generated):
-    return {**adapter_differences(generated), **wire_differences()}
+def all_differences(generated, generated_ros):
+    return {
+        **adapter_differences(generated),
+        **ros_differences(generated_ros),
+        **wire_differences(),
+    }
 
 
 def test_both_generators_are_read(generated):
@@ -284,6 +379,22 @@ def test_both_generators_are_read(generated):
         assert anchor in facts, anchor
 
 
+def test_both_ros_side_files_are_read(generated_ros):
+    path, module = generated_ros["every_ros"]
+    cpp, py = ros_cpp_facts(path, "every_ros"), ros_py_facts(module, "every_ros")
+    for anchor in (
+        ("params", "every_ros.msg_to_frame"),
+        ("overloads", "every_ros.frame_to_msg"),
+        ("params", "every_ros.msg_to_frame_without_data"),
+        ("member", "every_ros.flux::RosAdapter"),
+    ):
+        assert anchor in cpp, anchor
+    assert ("params", "every_ros.msg_to_frame") in py and ("member", "every_ros.MESSAGE") in py
+    assert ("member", "every_ros.View") not in py  # imported from the adapter
+    path, _ = generated_ros["plain_ros"]
+    assert ("member", "plain_ros.msg_to_frame_without_data") not in ros_cpp_facts(path, "plain_ros")
+
+
 def test_an_element_array_is_a_sequence_in_both(generated):
     header, module = generated["Every"]
     arrays = [t for n, t in header.types.items() if n.endswith("ElemArray")]
@@ -294,14 +405,16 @@ def test_an_element_array_is_a_sequence_in_both(generated):
     assert {"__len__", "__getitem__"} <= set(vars(seq))
 
 
-def test_generated_python_mirrors_generated_cpp_but_for_the_listed_differences(generated):
-    diff = all_differences(generated)
+def test_generated_python_mirrors_generated_cpp_but_for_the_listed_differences(
+    generated, generated_ros
+):
+    diff = all_differences(generated, generated_ros)
     missing = surface.unlisted(diff, ALLOWED, PENDING)
     assert not missing, "differences not in ALLOWED or PENDING:\n" + surface.report(missing, diff)
 
 
-def test_every_listed_difference_still_differs(generated):
-    gone = surface.stale(all_differences(generated), ALLOWED, PENDING)
+def test_every_listed_difference_still_differs(generated, generated_ros):
+    gone = surface.stale(all_differences(generated, generated_ros), ALLOWED, PENDING)
     assert not gone, f"no longer differ, take them out of their list: {gone}"
 
 

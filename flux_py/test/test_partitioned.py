@@ -152,8 +152,11 @@ def test_a_flux_group_that_holds_a_ros_entity_is_refused(node):
     ex = flux.PartitionedExecutor()
     ex.add(flux.Subscription(node, topic("mixed"), callback=print), group)
     ex.add_node(node)
+    # The node's thread starts after spin() checked the groups, so the entity below comes later.
+    started = threading.Event()
+    ex.on_thread_start(node, started.set)
     s = Spinning(ex)
-    time.sleep(0.05)
+    assert started.wait(3), "the node's thread had not started after 3 s"
     node.create_subscription(String, topic("ros"), print, 10, callback_group=group)
     assert eventually(lambda: not s.thread.is_alive())
     assert isinstance(s.stop(), ValueError)
@@ -239,8 +242,9 @@ def test_a_shutdown_racing_a_node_threads_wait_set_ends_spin_quietly(monkeypatch
 def test_frames_reach_a_group_beside_a_busy_node_thread(node):
     name = topic("busyros")
     clock = os.path.join(os.path.dirname(__file__), "clock_pub.py")
+    count = 100
     p = subprocess.Popen(
-        [sys.executable, clock, name, "100", "0.01"],
+        [sys.executable, clock, name, str(count), "0.01"],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
@@ -250,14 +254,6 @@ def test_frames_reach_a_group_beside_a_busy_node_thread(node):
     sub = flux.Subscription(
         node, name, callback=lambda v: got.append(1), qos=flux.QoS(depth=8, max_borrow=4)
     )
-
-    def busy():
-        end = time.perf_counter() + 0.001
-        while time.perf_counter() < end:
-            pass
-
-    # Always ready, so the node thread holds the GIL nearly all the time.
-    node.create_timer(0.0001, busy)
     ex = flux.PartitionedExecutor()
     ex.add(sub, MutuallyExclusiveCallbackGroup())
     ex.add_node(node)
@@ -265,9 +261,23 @@ def test_frames_reach_a_group_beside_a_busy_node_thread(node):
     assert eventually(lambda: sub.attached)
     p.stdin.write("go\n")
     p.stdin.flush()
+    late = time.monotonic() + 10  # the frames take 1 s
+
+    # The node thread ends the spin itself and is busy no more. This thread cannot be counted on
+    # to: beside the busy timer it may wait seconds for the GIL.
+    def busy():
+        if len(got) == count or time.monotonic() > late:
+            ex.cancel()
+            return
+        end = time.perf_counter() + 0.001
+        while time.perf_counter() < end:
+            pass
+
+    # Always ready, so the node thread holds the GIL nearly all the time.
+    node.create_timer(0.0001, busy)
+    s.thread.join()
+    assert s.error is None
     p.wait(timeout=20)
-    time.sleep(0.1)
-    assert s.stop() is None
     assert len(got) >= 95
 
 
@@ -398,7 +408,9 @@ def test_a_registration_racing_the_start_of_spin_is_refused_or_seen_by_it(node, 
     first, second = MutuallyExclusiveCallbackGroup(), MutuallyExclusiveCallbackGroup()
     sa = flux.Subscription(node, pa.topic_name, callback=print)
     got, seen = [], []
-    sb = flux.Subscription(node, pb.topic_name, callback=got.append)
+    # Not the frame: a kept frame keeps its slot, and once four are kept every publish below is
+    # refused, so a group thread that took its first frames late would never be seen to.
+    sb = flux.Subscription(node, pb.topic_name, callback=lambda v: got.append(1))
     ex = flux.PartitionedExecutor()
     ex.add(sa, first)
     if call == "add_sync_group":
