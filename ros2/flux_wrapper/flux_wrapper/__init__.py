@@ -22,6 +22,7 @@ from ament_index_python.packages import get_package_prefix as _get_package_prefi
 from ament_index_python.resources import has_resource as _has_resource_in
 import rclpy
 from rclpy.executors import SingleThreadedExecutor
+from rclpy.qos import HistoryPolicy
 from rclpy.qos import QoSProfile
 from rclpy.qos import ReliabilityPolicy
 from sensor_msgs.msg import CompressedImage
@@ -150,7 +151,11 @@ _SCALARS = {
 
 
 def _depth(qos):
-    return qos if isinstance(qos, int) else qos.depth
+    # rclpy gives KEEP_ALL a depth of 10 and rclcpp a depth of 0, which a flux subscription
+    # refuses: flux has no keep-all. Python refuses it the same way.
+    if isinstance(qos, int):
+        return qos
+    return 0 if qos.history == HistoryPolicy.KEEP_ALL else qos.depth
 
 
 # The aux bytes of a device="cuda" publisher's frames: a frame of the type with data empty, as the

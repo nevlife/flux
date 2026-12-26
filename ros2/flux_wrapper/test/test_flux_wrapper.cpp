@@ -819,6 +819,7 @@ TEST_F(WrapperTest, AKeepAllSubscriptionIsRefusedOverFlux)
       FAIL() << "a keep-all subscription was made over flux";
     } catch (const flux::Error & e) {
       EXPECT_EQ(e.status(), flux::Status::InvalidArgument);
+      EXPECT_NE(std::string(e.what()).find("depth must be >= 1"), std::string::npos) << e.what();
     }
     return;
   }

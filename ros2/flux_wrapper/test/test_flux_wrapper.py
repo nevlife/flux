@@ -15,6 +15,8 @@ import numpy as np
 import pytest
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import HistoryPolicy
+from rclpy.qos import QoSProfile
 from rclpy.qos import qos_profile_system_default
 from rclpy.task import Future
 from sensor_msgs.msg import Image
@@ -1487,6 +1489,21 @@ def test_a_subscription_of_depth_0_is_refused_over_flux(node):
             flux_wrapper.Subscription(node, Image, "py_depth0", lambda v: None, qos)
     else:
         sub = flux_wrapper.Subscription(node, Image, "py_depth0", lambda v: None, qos)
+        assert not sub.uses_flux
+
+
+def test_a_keep_all_subscription_is_refused_over_flux(node):
+    # As C++'s AKeepAllSubscriptionIsRefusedOverFlux: flux has no keep-all, and ROS takes it.
+    # rclpy gives KEEP_ALL a depth of 10 where rclcpp gives it 0.
+    import flux
+
+    qos = QoSProfile(history=HistoryPolicy.KEEP_ALL)
+    assert qos.depth == 10
+    if EXPECT_FLUX:
+        with pytest.raises(flux.InvalidArgument, match="depth must be >= 1"):
+            flux_wrapper.Subscription(node, Image, "py_keep_all", lambda v: None, qos)
+    else:
+        sub = flux_wrapper.Subscription(node, Image, "py_keep_all", lambda v: None, qos)
         assert not sub.uses_flux
 
 
