@@ -107,6 +107,7 @@
 * GPU 구독이 지연 해제(`ReleaseMode::Deferred`)나 시간 제한을 넘긴 해제를 남긴 채 사라지고 같은 프로세스의 다른 구독이 그 토픽에 남아 있으면, 그 슬롯이 발행자에게 돌아오지 않았다. 이제 GPU 작업이 끝나면 슬롯이 반납된다. 실패한 GPU 작업의 슬롯은 전과 같이 반납되지 않는다
 * `PartitionedExecutor::remove_node()`(C++, Python)를 `spin()`이 끝나는 중에 호출하면, 그 노드의 콜백이 실행 중인데 반환했다. 컴포넌트 컨테이너에서 unload가 종료와 겹치면 콜백이 실행 중인 노드가 소멸할 가능성이 있었다. 이제 그 노드의 스레드가 끝난 뒤 반환한다
 * Python `flux_wrapper` 구독에 `KEEP_ALL` QoS를 주면 flux 경로에서 depth 10으로 받았다. 이제 C++처럼 `flux.InvalidArgument`로 거절한다. ROS 경로는 그대로 받는다
+* 한 스레드가 프로세스의 첫 구독, 첫 고정 슬롯 발행자, 첫 arena를 만드는 중에 다른 스레드가 `fork()`하면, 자식이 처음 채널을 열 때 끝나지 않는 대기에 들어갔다. 이제 그 자식은 기다리지 않고, 부모가 만들던 reaper, filler, arena 없이 동작한다. arena를 만든 프로세스는 그 시점부터 `flux-filler` 스레드를 가진다
 
 ### 리팩터링
 
