@@ -366,3 +366,14 @@
     # 후
     stride = PointCloud2.View(frame).fields[0].STRIDE__
     ```
+
+26. `flux_wrapper` C++ `ImageCompressor::Options::backend`가 `jpeg_backend`가 되었다. `PublisherOptions`, `SubscriptionOptions`, Python `ImageCompressor`의 인자와 같은 이름이다. `image_compressor` 노드의 파라미터 `backend`는 그대로다. 헤더 안에서만 쓰던 `flux_wrapper::flux_requested()`는 `flux_wrapper::detail`로 옮겼다. flux 경로를 쓰는지는 `use_flux()`로 본다. `use_flux()`는 flux 없이 빌드하면 거짓이다. 생성된 C++ struct가 등록에 쓰는 static `kLayoutRegistered__`, `kStampRegistered__`는 `kLayoutRegistered`, `kStampRegistered`가 되었다.
+
+    ```cpp
+    // 전
+    flux_wrapper::ImageCompressor::Options o;
+    o.backend = flux_wrapper::JpegBackend::Cpu;
+    // 후
+    flux_wrapper::ImageCompressor::Options o;
+    o.jpeg_backend = flux_wrapper::JpegBackend::Cpu;
+    ```

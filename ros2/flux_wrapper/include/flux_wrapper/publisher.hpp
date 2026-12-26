@@ -243,7 +243,7 @@ private:
     }
 #else
     (void)options;
-    if (flux_requested()) {
+    if (detail::flux_requested()) {
       RCLCPP_WARN_ONCE(logger_, "ENABLE_FLUX=1, but flux_wrapper was built without flux: ROS path");
     }
 #endif
@@ -573,7 +573,7 @@ auto Publisher<MsgT>::make_compressor(
   o.qos = qos;
   o.mode = mode;
   o.jpeg_quality = quality;
-  o.backend = options.jpeg_backend;
+  o.jpeg_backend = options.jpeg_backend;
   o.input = device ? Device::Cuda : Device::Cpu;
   o.mirror_to_ros = options.mirror_to_ros;
   return std::make_unique<ImageCompressor>(node, topic, o);

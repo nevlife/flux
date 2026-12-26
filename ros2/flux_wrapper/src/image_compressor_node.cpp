@@ -54,7 +54,7 @@ public:
     const std::string topic = declare_parameter("topic", "image");
     o.mode = parse_mode(declare_parameter("mode", "always"));
     o.jpeg_quality = static_cast<int>(declare_parameter("jpeg_quality", 95));
-    o.backend = parse_backend(declare_parameter("backend", "auto"));
+    o.jpeg_backend = parse_backend(declare_parameter("backend", "auto"));
     o.input = declare_parameter("cuda_input", false) ? Device::Cuda : Device::Cpu;
     o.mirror_to_ros = declare_parameter("mirror_to_ros", false);
     compressor_ = std::make_unique<ImageCompressor>(*this, topic, o);

@@ -2601,7 +2601,7 @@ TEST_F(WrapperTest, OnDemandEncodesOnlyWhileTheCompressedTopicHasASubscriber)
   flux_wrapper::Publisher<Image> pub(node(), "on_demand", rclcpp::QoS(4));
   flux_wrapper::ImageCompressor::Options o;
   o.mode = flux_wrapper::Compressed::OnDemand;
-  o.backend = flux_wrapper::JpegBackend::Cpu;
+  o.jpeg_backend = flux_wrapper::JpegBackend::Cpu;
   flux_wrapper::ImageCompressor compressor(node(), "on_demand", o);
   const Image m = gradient_image("mono8", 0);
   std::atomic<bool> never{false};
@@ -2767,7 +2767,7 @@ TEST_F(WrapperTest, FourDecodingSubscribersShareOneEncode)
 {
   flux_wrapper::Publisher<Image> pub(node(), "shared", rclcpp::QoS(4));
   flux_wrapper::ImageCompressor::Options o;
-  o.backend = flux_wrapper::JpegBackend::Cpu;
+  o.jpeg_backend = flux_wrapper::JpegBackend::Cpu;
   flux_wrapper::ImageCompressor compressor(node(), "shared", o);
   flux_wrapper::SubscriptionOptions so;
   so.transport = flux_wrapper::Transport::Compressed;

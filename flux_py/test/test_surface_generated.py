@@ -85,14 +85,18 @@ ALLOWED = {
     ("member", "wire::Tensor.as"): f"{FORCED}: numpy, through array",
     ("member", "wire::Tensor.array"): f"{FORCED}: numpy, the view C++ as<T>() gives",
     ("member", "wire::Tensor.bits"): f"{FORCED}: numpy has no bfloat16 or float8",
+    ("member", "Every.LAYOUT_REGISTERED__"): (
+        f"{FORCED}: a C++ header registers through a static, Python on import"
+    ),
+    ("member", "Every.STAMP_REGISTERED__"): (
+        f"{FORCED}: a C++ header registers through a static, Python on import"
+    ),
+    ("member", "DlTensor.LAYOUT_REGISTERED__"): (
+        f"{FORCED}: a C++ header registers through a static, Python on import"
+    ),
 }
-# Numbered as the proposals of the mirror check record. C++ registers the layout as the
-# header's statics start and Python on import; the name is what is pending.
-PENDING = {
-    ("member", "Every.kLayoutRegistered__"): "pending 25: a kCamelCase name has no __",
-    ("member", "Every.kStampRegistered__"): "pending 25: a kCamelCase name has no __",
-    ("member", "DlTensor.kLayoutRegistered__"): "pending 25: a kCamelCase name has no __",
-}
+# Numbered as the proposals of the mirror check record.
+PENDING = {}
 
 
 # The generated code.

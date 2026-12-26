@@ -293,16 +293,15 @@ sync.registerCallback(std::bind(on_pair, std::placeholders::_1, std::placeholder
 | ROS 경로의 `device="cuda"` | `"cpu"`로 바뀐다 |
 | GPU 메모리에 있는 프레임의 `data` | `None`이다. 통합 GPU에서도 같다 |
 | 메시지 타입(C++ 템플릿 인자) | `msg_type` 인자다 |
-| View의 `stamp()`, `frame_id()` | `view.header`(rclpy `Header`)의 `stamp`, `frame_id` |
-| View의 `size()` | `len(view.data)`. GPU 메모리에 있으면 `view.device_data.nbytes` |
+| View의 `stamp()`, `frame_id()` | `view.header`(rclpy `Header`)의 `stamp`, `frame_id`. 같은 이름의 속성을 두면 그 이름의 메시지 필드를 가리므로 두지 않는다 |
+| View의 `size()` | `len(view.data)`. GPU 메모리에 있으면 `view.device_data.nbytes`. `size` 속성을 두면 같은 이름의 메시지 필드를 가리므로 두지 않는다 |
 | View의 `device_ptr()`, `after(s)` | `view.device_data`(`__dlpack__`, `__cuda_array_interface__`)와 `__dlpack__(stream=s)` |
-| `View<PointCloud2>`의 `fields_size()`, `field(i)`, `Field` | `view.fields`(rclpy `PointField`의 list) |
+| `View<PointCloud2>`의 `fields_size()`, `field(i)`, `Field` | `view.fields`(rclpy `PointField`의 list). C++ 이름은 그대로 둔다. `x__size()`와 `x(i)`의 모양은 생성 코드에만 쓴다 |
 | `alloc_buffer(n)`의 `Buffer` | `flux.Loan`이나 numpy 배열 |
 | `PublishResult::status()`의 `Published` | 문자열 `status` |
 | `ImageCompressor`, `CloudDecimator`의 소멸자 | `close()` |
-| `ImageCompressor::Options`의 `backend`, `input` | `jpeg_backend=`. `input`은 없다(Python 압축기는 호스트 사본을 받는다) |
+| `ImageCompressor::Options`의 `input` | 없다. Python 압축기는 호스트 사본을 받는다 |
 | `ImageCompressor`, `CloudDecimator`의 `produced()` | 없다. 같은 수를 `encoded`, `decimated`로 읽는다 |
-| `flux_requested()` | 없다. `use_flux()`만 있다 |
 | `Subscription` | rclpy처럼 속성 `callback_group`이 있다 |
 
 ## flux_bag

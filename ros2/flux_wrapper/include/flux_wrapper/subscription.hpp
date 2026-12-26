@@ -474,7 +474,7 @@ private:
       return;
     }
 #else
-    if (flux_requested()) {
+    if (detail::flux_requested()) {
       RCLCPP_WARN_ONCE(
         node.get_logger(), "ENABLE_FLUX=1, but flux_wrapper was built without flux: ROS path");
     }

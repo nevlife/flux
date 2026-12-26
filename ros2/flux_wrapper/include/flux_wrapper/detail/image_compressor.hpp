@@ -36,7 +36,7 @@ public:
     // OnDemand encodes only while <topic>/compressed has a subscriber; Off is not taken.
     Compressed mode = Compressed::Always;
     int jpeg_quality = 95;  // 1 to 100; image_transport's default
-    JpegBackend backend = JpegBackend::Auto;
+    JpegBackend jpeg_backend = JpegBackend::Auto;
     // The images' memory as their publisher's device: Cuda takes device frames as they are.
     Device input = Device::Cpu;
     // flux only: also publish the compressed images to ROS while a ROS subscriber wants them.
@@ -55,14 +55,14 @@ public:
     quality_(check_quality(options.jpeg_quality))
   {
     std::string error;
-    encoder_ = detail::JpegEncoder::create(options.backend, error);
+    encoder_ = detail::JpegEncoder::create(options.jpeg_backend, error);
     if (!encoder_) {
       throw std::invalid_argument("flux_wrapper: " + error);
     }
     start(
       node, topic,
-      options.input == Device::Cuda && options.backend != JpegBackend::Cpu ? Device::Cuda
-                                                                           : Device::Cpu);
+      options.input == Device::Cuda && options.jpeg_backend != JpegBackend::Cpu ? Device::Cuda
+                                                                                : Device::Cpu);
   }
 
   ~ImageCompressor() { stop(); }

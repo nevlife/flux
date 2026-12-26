@@ -6,6 +6,8 @@
 
 namespace flux_wrapper
 {
+namespace detail
+{
 
 // True when ENABLE_FLUX is "1" in the environment, read once per process.
 inline auto flux_requested() -> bool
@@ -17,12 +19,14 @@ inline auto flux_requested() -> bool
   return requested;
 }
 
+}  // namespace detail
+
 // Per process: a flux subscriber gets nothing from a ROS-path publisher, so a launch sets
 // ENABLE_FLUX for every node. Always false when this package was built without flux.
 inline auto use_flux() -> bool
 {
 #ifdef USE_FLUX_ENABLED
-  return flux_requested();
+  return detail::flux_requested();
 #else
   return false;
 #endif

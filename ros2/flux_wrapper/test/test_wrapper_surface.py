@@ -103,18 +103,25 @@ ALLOWED = {
         f"{FORCED}: msg_type is C++'s template argument; callback_group and device are"
         " SubscriptionOptions' fields"
     ),
+    ("member", "View.field"): (
+        f"{IDIOM}: view.fields, a list; the x__size() shape is for generated code only"
+    ),
+    ("member", "View.fields_size"): (
+        f"{IDIOM}: len(view.fields); the x__size() shape is for generated code only"
+    ),
+    ("member", "View.frame_id"): (
+        f"{IDIOM}: view.header.frame_id; a property would hide a message field of that name"
+    ),
+    ("member", "View.stamp"): (
+        f"{IDIOM}: view.header.stamp; a property would hide a message field of that name"
+    ),
+    ("member", "View.size"): (
+        f"{IDIOM}: len(view.data) or device_data.nbytes; a property would hide a message field"
+        " of that name"
+    ),
 }
 # Numbered as the proposals of the mirror check record.
-PENDING = {
-    ("member", "ImageCompressor::Options.backend"): "pending 29: PublisherOptions' jpeg_backend",
-    ("member", "ImageCompressor::Options.jpeg_backend"): "pending 29: C++ backend",
-    ("member", "View.field"): "pending 26: Python view.fields, a list",
-    ("member", "View.fields_size"): "pending 26: Python len(view.fields)",
-    ("member", "View.frame_id"): "pending 27: Python view.header.frame_id",
-    ("member", "View.stamp"): "pending 27: Python view.header.stamp",
-    ("member", "View.size"): "pending 28: Python len(view.data) or device_data.nbytes",
-    ("name", "flux_requested"): "pending 30: Python has use_flux() only",
-}
+PENDING = {}
 
 
 def read():
