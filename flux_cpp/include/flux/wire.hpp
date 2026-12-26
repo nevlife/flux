@@ -10,8 +10,8 @@
 
 // Runtime for flux_gen adapters: read and write the flat frame layout flux_gen computes
 // (flux_gen/src/layout.rs). Header-only and ROS-free, so a generated header pulls in nothing
-// but this. Python adapters use it too, through flux.wire. Hand-written code can use it; the
-// offsets are the generated constants.
+// but this. Python adapters use its Reader and Writer too, through the module flux._wire.
+// Hand-written code can use it; the offsets are the generated constants.
 //
 // A frame is [ scalar block | var region ]. Fixed values sit inline in the scalar block;
 // everything variable is an 8-byte descriptor {offset, length} pointing into the var region,
