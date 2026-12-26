@@ -45,7 +45,7 @@ enum class Published {
 class [[nodiscard]] PublishResult
 {
 public:
-  explicit PublishResult(Published p) noexcept : p_(p) {}
+  explicit PublishResult(Published status) noexcept : p_(status) {}
   explicit operator bool() const noexcept { return p_ == Published::Ok; }
   [[nodiscard]] auto status() const noexcept -> Published { return p_; }
 
@@ -169,6 +169,8 @@ public:
   template <
     class M = MsgT, std::enable_if_t<std::is_same_v<M, sensor_msgs::msg::PointCloud2>, int> = 0>
   void set_decimated(Decimated mode);
+  // The compressor while compressed is not Off; null otherwise.
+  [[nodiscard]] auto compressor() const noexcept -> ImageCompressor * { return compressor_.get(); }
   // The decimator while decimated is not Off, to change its method and sizes; null otherwise.
   [[nodiscard]] auto decimator() const noexcept -> CloudDecimator * { return decimator_.get(); }
 

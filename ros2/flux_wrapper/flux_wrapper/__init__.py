@@ -14,6 +14,7 @@ import keyword
 import os
 import sys
 import threading
+import time
 
 import numpy as np
 from ament_index_python.packages import PackageNotFoundError as _PackageNotFoundError
@@ -975,12 +976,14 @@ def create_subscription(node, msg_type, topic, callback, qos, **options):
 
 
 class Executor:
-    """flux.Executor on the flux path, rclpy's SingleThreadedExecutor otherwise."""
+    """flux.Executor on the flux path, rclpy's SingleThreadedExecutor otherwise: what C++
+    flux_wrapper::Executor is in a build with flux, flux::Executor, on either path."""
 
     def __init__(self):
         # The rclpy executor is made by the first add_node(), so it takes that node's context.
         self._ex = _flux.Executor() if use_flux() else None
         self._stop = False
+        self._hooked = False
 
     def add(self, subscription):
         """A Subscription, or a flux_wrapper.message_filters.Subscriber."""
@@ -995,17 +998,58 @@ class Executor:
             self._ex = SingleThreadedExecutor(context=node.context)
         self._ex.add_node(node)
 
+    def remove_node(self, node):
+        """As rclpy's: the next spin runs none of its callbacks; a node never added is left as it
+        is (C++ throws there, as rclcpp)."""
+        if self._ex is not None:
+            self._ex.remove_node(node)
+
+    def on_callback(self, hook):
+        """flux.Executor.on_callback on the flux path. The ROS path has no flux callback, so the
+        hook is kept and never called, as in C++, where ROS callbacks run without it."""
+        if use_flux():
+            self._ex.on_callback(hook)
+            return
+        error = _flux.InvalidArgument if _flux is not None else ValueError
+        if hook is None:
+            raise error("flux_wrapper: on_callback() needs a hook")
+        if self._hooked:
+            raise error("flux_wrapper: the executor already has a callback hook")
+        self._hooked = True
+
     def spin(self):
         if use_flux():
             self._ex.spin()
             return
+        self._spin_ros(None, None)
+
+    def spin_until_future_complete(self, future, timeout_sec=None):
+        """As spin(), and also ends once `future`, an rclpy Future, is done, or after timeout_sec
+        seconds (None or negative: no limit) and one pass. A future done already returns at
+        once."""
+        if use_flux():
+            self._ex.spin_until_future_complete(future, timeout_sec)
+            return
+        if future.done():
+            return
+        end = None if timeout_sec is None or timeout_sec < 0 else time.monotonic() + timeout_sec
+        self._spin_ros(future, end)
+
+    def _spin_ros(self, future, end):
         # rclpy's own spin() ends only at shutdown(), after which the executor has no nodes. With no
         # node added it runs on the default context, as rclcpp's.
         try:
             if self._ex is None and not self._stop:
                 self._ex = SingleThreadedExecutor()
+            if future is not None and not self._stop:
+                future.add_done_callback(lambda _: self._ex.create_task(_nothing))
             while not self._stop and self._ex.context.ok():
-                self._ex.spin_once()
+                wait = None if end is None else max(0.0, end - time.monotonic())
+                self._ex.spin_once(timeout_sec=wait)
+                if future is not None and future.done():
+                    return
+                if end is not None and time.monotonic() >= end:
+                    return
         finally:
             self._stop = False
 

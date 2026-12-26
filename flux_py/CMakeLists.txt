@@ -54,7 +54,7 @@ if(BUILD_TESTING)
     ENV FLUX_TRACE_LOG_LIB=$<TARGET_FILE:flux_trace_log>)
   foreach(t test_channel test_executor test_partitioned test_message_filters test_wire test_emit test_tensor test_gpu
       test_arena test_join_mirror test_callback_hook test_mirror_hooks test_surface
-      test_doc_examples)
+      test_surface_generated test_doc_examples)
     ament_add_pytest_test(${t} test/${t}.py TIMEOUT 120
       ENV FLUX_EXIT_DELAY=$<TARGET_FILE:flux_exit_delay>
       FLUX_TEST_PARKER_FALLBACK=${flux_ffi_PARKER_FALLBACK})

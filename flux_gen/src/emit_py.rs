@@ -272,8 +272,8 @@ class {cls}:
     """One element of `{dotted}`."""
 
     __slots__ = ("_r", "_at")
-    STRIDE = {stride}
-    ALIGN = {align}
+    STRIDE__ = {stride}
+    ALIGN__ = {align}
 
     def __init__(self, reader, at):
         self._r, self._at = reader, at
@@ -289,8 +289,8 @@ class {cls}:
 
 class {cls}Builder:
     __slots__ = ("_w", "_at")
-    STRIDE = {stride}
-    ALIGN = {align}
+    STRIDE__ = {stride}
+    ALIGN__ = {align}
 
     def __init__(self, writer, at):
         self._w, self._at = writer, at
@@ -298,6 +298,21 @@ class {cls}Builder:
         )
         .expect("writing to a String");
     }
+}
+
+/// The element classes of `block`, as `elem_classes` defines them.
+fn elem_class_names(block: &Block, prefix: &[&Placed]) -> Vec<String> {
+    let mut out = Vec::new();
+    for p in &block.placed {
+        let Some(e) = &p.elem else { continue };
+        let mut path = prefix.to_vec();
+        path.push(p);
+        out.extend(elem_class_names(e, &path));
+        let cls = elem_class_name(&path);
+        out.push(cls.clone());
+        out.push(format!("{cls}Builder"));
+    }
+    out
 }
 
 /// A View takes a Frame (a CUDA one's fields are read through the host mapping) or its array.
@@ -365,8 +380,15 @@ pub fn emit(layout: &Layout, source: &str) -> String {
     let view = view.join("\n") + &tensor_view;
     let builder = builder.join("\n") + &tensor_builder;
     let consts = constants(layout);
-    let aliases = layout.constants.iter().fold(String::new(), |mut s, c| {
-        writeln!(s, "    {0} = {0}", py_ident(&c.name)).expect("writing to a String");
+    // The C++ struct's members: its constants, its element classes and the .msg's constants.
+    let mut names: Vec<String> = Vec::new();
+    if !tensor_at.is_empty() {
+        names.push("TENSOR_AT__".into());
+    }
+    names.extend(elem_class_names(&layout.root, &[]));
+    names.extend(layout.constants.iter().map(|c| py_ident(&c.name)));
+    let aliases = names.iter().fold(String::new(), |mut s, n| {
+        writeln!(s, "    {n} = {n}").expect("writing to a String");
         s
     });
     let (name, type_name, tier) = (&layout.name, layout.type_name(), layout.tier);
@@ -425,6 +447,15 @@ class View:
         of its own: readable after the frame is released. Bytes copied otherwise (bytes(frame),
         numpy) hold no arena fields, and reading one there raises WireError."""
         return View(self._r.copy(FINGERPRINT__))
+
+    @_property
+    def size__(self):
+        return len(self._r)
+
+    @_property
+    def budget__(self):
+        """The bytes its fields may name: the frame's and its arenas' on the CPU."""
+        return self._r.budget()
 {view}
 
 
@@ -442,9 +473,13 @@ class Builder:
         )
         self._loan = loan
 
-    def __bool__(self):
+    @_property
+    def ok__(self):
         """False with no slot or once a field did not fit; commit__() then refuses."""
         return not self._w.bad
+
+    def __bool__(self):
+        return self.ok__
 
     @_property
     def size__(self):

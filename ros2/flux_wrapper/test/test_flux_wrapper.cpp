@@ -43,6 +43,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -397,6 +398,104 @@ TEST_F(WrapperTest, CancelEndsASpinAndTheExecutorSpinsAgain)
     EXPECT_TRUE(ran) << "spin " << spin << " ran no callback";
   }
 }
+
+// As Python's: the next spin runs none of a removed node's callbacks. A node never added is
+// rclcpp's error; rclpy leaves it as it is.
+TEST_F(WrapperTest, RemoveNodeStopsItsCallbacks)
+{
+  std::atomic<int> ticks{0};
+  auto timer = node_->create_wall_timer(std::chrono::milliseconds(5), [&] { ++ticks; });
+  flux_wrapper::Executor ex;
+  EXPECT_THROW(ex.remove_node(node_), std::runtime_error);
+  ex.add_node(node_);
+  std::thread first([&ex] { ex.spin(); });
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (ticks == 0 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  ex.cancel();
+  first.join();
+  ASSERT_GT(ticks, 0);
+  ex.remove_node(node_);
+  const int seen = ticks;
+  std::thread second([&ex] { ex.spin(); });
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  ex.cancel();
+  second.join();
+  EXPECT_EQ(ticks, seen) << "a removed node's timer ran";
+}
+
+// As Python's on both paths: the future a callback completes ends it, one done already returns at
+// once, a timeout ends it, and so does a cancel() sent before it.
+TEST_F(WrapperTest, SpinUntilFutureCompleteEndsAtTheFutureTheTimeoutOrACancel)
+{
+  using rclcpp::FutureReturnCode;
+  std::promise<void> promise;
+  const std::shared_future<void> done = promise.get_future().share();
+  std::atomic<bool> set{false};
+  auto timer = node_->create_wall_timer(std::chrono::milliseconds(5), [&] {
+    if (!set.exchange(true)) {
+      promise.set_value();
+    }
+  });
+  flux_wrapper::Executor ex;
+  ex.add_node(node_);
+  const auto start = std::chrono::steady_clock::now();
+  EXPECT_EQ(
+    ex.spin_until_future_complete(done, std::chrono::seconds(5)), FutureReturnCode::SUCCESS);
+  EXPECT_EQ(ex.spin_until_future_complete(done), FutureReturnCode::SUCCESS);
+  std::promise<void> unset;
+  const std::shared_future<void> never = unset.get_future().share();
+  EXPECT_EQ(
+    ex.spin_until_future_complete(never, std::chrono::milliseconds(50)), FutureReturnCode::TIMEOUT);
+  ex.cancel();
+  EXPECT_EQ(ex.spin_until_future_complete(never), FutureReturnCode::INTERRUPTED);
+  EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(4));
+}
+
+#ifdef USE_FLUX_ENABLED
+// As Python's: the hook runs each callback of a flux subscription, given its frame; a ROS callback,
+// which is every callback on the ROS path, runs without it.
+TEST_F(WrapperTest, OnCallbackWrapsEachFluxCallbackAndNoRosOne)
+{
+  std::atomic<bool> done{false};
+  std::vector<std::uint8_t> got;
+  flux_wrapper::Subscription<Image> sub(
+    *node_, "hooked", rclcpp::QoS(4), [&](const flux_wrapper::View<Image> & v) {
+      got.assign(v.data().begin(), v.data().end());
+      done = true;
+    });
+  flux_wrapper::Publisher<Image> pub(*node_, "hooked", rclcpp::QoS(4));
+  flux_wrapper::Executor ex;
+  EXPECT_THROW(ex.on_callback(nullptr), flux::Error);
+  std::atomic<int> hooked{0};
+  std::atomic<int> other{0};
+  ex.on_callback([&](
+                   const flux::Frame *, std::size_t count, std::size_t latest,
+                   const std::function<void()> & run) {
+    ++(count == 1 && latest == 0 ? hooked : other);
+    run();
+  });
+  ex.add_node(node_);
+  std::thread spinner([&ex] { ex.spin(); });
+  Image m;
+  m.height = 1;
+  m.width = 2;
+  m.step = 2;
+  m.encoding = "mono8";
+  m.data = {5, 6};
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (!done && std::chrono::steady_clock::now() < deadline) {
+    (void)pub.publish(m);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ex.cancel();
+  spinner.join();
+  EXPECT_EQ(got, (std::vector<std::uint8_t>{5, 6}));
+  EXPECT_EQ(hooked > 0, expect_flux());
+  EXPECT_EQ(other, 0);
+}
+#endif
 
 TEST_F(WrapperTest, SubscriptionCountSeesASubscriber)
 {
@@ -2488,9 +2587,12 @@ TEST_F(WrapperTest, CompressedPublishesTheJpegOnItsOwnTopic)
   const Decoded d = decode_jpeg(got->data.data(), got->data.size());
   EXPECT_EQ(d.width, kJpegW);
   EXPECT_LE(jpeg_error(d), 8);
+  ASSERT_NE(pub.compressor(), nullptr);
+  EXPECT_GT(pub.compressor()->encoded(), 0U);
 
   // Off stops it: the compressed topic loses its publisher.
   pub.set_compressed(flux_wrapper::Compressed::Off);
+  EXPECT_EQ(pub.compressor(), nullptr);
   EXPECT_THROW(pub.set_jpeg_quality(0), std::invalid_argument);
 }
 

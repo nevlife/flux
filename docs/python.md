@@ -138,7 +138,7 @@ flux.create_subscription(node, topic, qos, callback, *, fingerprint=flux.NO_SCHE
 | `Executor(rclpy_executor=None)` | 노드를 실행할 rclpy executor를 지정한다. 생략하면 첫 `add_node()`가 `SingleThreadedExecutor`를 생성한다 |
 | `add(source, priority=0)` | 콜백이 있는 `Subscription`, `flux.message_filters.Subscriber`, [`Join`](#join)을 추가한다. 콜백이 없는 구독이면 `flux.InvalidArgument` |
 | `add_node(node)` | rclpy 노드를 추가한다. C++처럼 spin 중에도 호출 가능하다. flux 구독만 실행하던 spin은 그때부터 rclpy executor로 실행된다 |
-| `remove_node(node)` | rclpy의 `remove_node`와 같다. spin 중에도 호출 가능하고, 추가하지 않은 노드는 그대로 둔다. `add()`로 넣은 flux 구독은 C++처럼 계속 실행된다 |
+| `remove_node(node)` | rclpy의 `remove_node`와 같다. spin 중에도 호출 가능하고, 추가하지 않은 노드는 그대로 둔다. `add()`로 넣은 flux 구독은 C++처럼 계속 실행된다. rclpy가 제거 전의 마지막 대기에서 준비된 것으로 본 콜백은 제거 뒤에 한 번 더 실행될 가능성이 있다. C++(rclcpp)는 그 콜백을 실행하지 않고, 추가하지 않은 노드에는 `std::runtime_error`를 던진다 |
 | `spin()` | `cancel()`, 콜백 예외, rclpy context 종료 중 하나가 일어날 때까지 실행한다 |
 | `spin_until_future_complete(future, timeout_sec=None)` | rclpy와 같은 이름과 인자다. `spin()`이 끝나는 경우와, rclpy `Future`가 완료되거나 취소된 때, `timeout_sec`초가 지난 때 끝난다. `None`이나 음수는 제한이 없다. 시간 제한은 준비된 일을 한 번 처리한 뒤에 보므로, `timeout_sec=0`도 준비된 콜백을 실행한다. 이미 완료되거나 취소된 `future`면 spin하지 않고 바로 반환하고, 그 전에 호출한 `cancel()`은 다음 spin까지 남는다. 셋 다 C++와 같다 |
 | `cancel()` | 어느 스레드, 콜백, signal handler에서든 spin을 끝낸다. spin 전에 호출하면 다음 `spin()`이 바로 끝난다. C++와 rclcpp의 `cancel()`과 같은 이름이다 |

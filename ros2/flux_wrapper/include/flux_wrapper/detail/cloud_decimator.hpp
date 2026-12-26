@@ -43,15 +43,15 @@ public:
 
   // Throws std::invalid_argument for Off, a voxel size that is not positive or a stride of 0.
   template <class NodeT>
-  CloudDecimator(NodeT & node, const std::string & cloud_topic, const Options & options)
+  CloudDecimator(NodeT & node, const std::string & topic, const Options & options)
   : DerivedTopic(
-      node, cloud_topic + "/decimated", options.qos, options.mirror_to_ros,
+      node, topic + "/decimated", options.qos, options.mirror_to_ros,
       check_mode(options.mode) == Decimated::OnDemand),
     method_(options.method),
     voxel_size_(check_voxel(options.voxel_size)),
     stride_(check_stride(options.stride))
   {
-    start(node, cloud_topic, Device::Cpu);
+    start(node, topic, Device::Cpu);
   }
 
   ~CloudDecimator() { stop(); }
@@ -71,7 +71,7 @@ public:
   // Any thread; from the next cloud on.
   void set_voxel_size(float size) { voxel_size_.store(check_voxel(size)); }
   void set_stride(std::uint32_t n) { stride_.store(check_stride(n)); }
-  void set_method(Decimation m) { method_.store(m); }
+  void set_method(Decimation method) { method_.store(method); }
 
   [[nodiscard]] auto mode() const noexcept -> Decimated
   {

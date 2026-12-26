@@ -7,7 +7,8 @@ Every fact that differs must be in ALLOWED or PENDING with its reason, and every
 must still differ, so the lists cannot outlive what they excuse.
 
 The rules by which each language spells the same call, which are no differences:
-- A C++ enum value `ShmDirect` is Python's `SHM_DIRECT`.
+- A C++ enum value `ShmDirect` is Python's `SHM_DIRECT`, and a C++ constant `kNoSchema` Python's
+  `NO_SCHEMA`.
 - A C++ const member function without parameters that returns a value is a Python property, as is
   a struct field; any other member function is a Python method.
 - A C++ options struct (OPTIONS) is the keyword-only arguments of the Python constructor, and the
@@ -59,7 +60,7 @@ NOT_COMPARED = {
     "node_ref.hpp": "how C++ takes any rclcpp node type; Python takes the rclpy node",
     "nvbufsurface.hpp": "NvBufSurface for Jetson engines, a C++ API",
     "ros_adapter.hpp": "finds a generated C++ adapter by its ROS type at compile time",
-    "wire.hpp": "the frame layout generated C++ code reads; generated Python has its own",
+    "wire.hpp": "the frame layout generated code reads; test_surface_generated compares its spans",
 }
 
 # C++ name: Python name, where they differ.
@@ -72,7 +73,6 @@ NAMES = {
     "gpu::Route": "Route",
     "gpu::probe": "probe",
     "gpu::wedged": "gpu_wedged",
-    "kNoSchema": "NO_SCHEMA",
     "message_filters::StampedFrame": "message_filters.StampedFrame",
     "message_filters::Subscriber": "message_filters.Subscriber",
 }
@@ -196,7 +196,6 @@ ALLOWED = {
     ("spelling", "gpu::fingerprint"): f"{IDIOM}: one flat module, where gpu_ marks the GPU one",
     ("spelling", "gpu::probe"): f"{IDIOM}: one flat module, no gpu submodule",
     ("spelling", "gpu::wedged"): f"{IDIOM}: one flat module, where gpu_ marks the GPU one",
-    ("spelling", "kNoSchema"): f"{FORCED}: Python spells a constant in capitals",
     ("params", "stamp_of"): f"{FORCED}: C++ takes the adapter as a template argument",
     ("name", "to_string"): f"{FORCED}: str(published)",
     ("spelling", "message_filters::StampedFrame"): f"{FORCED}: a module, not a namespace",
@@ -243,8 +242,39 @@ def strip(text):
     text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
     text = re.sub(r'"(?:\\.|[^"\\])*"', '""', text)
     text = re.sub(r"'(?:\\.|[^'\\])'", "''", text)
-    text = re.sub(r"^\s*#[^\n]*", "", text, flags=re.M)
+    text = re.sub(r"^\s*#(?:[^\n]*\\\n)*[^\n]*", "", text, flags=re.M)
     return re.sub(r"\[\[[^\]]*\]\]", "", text)
+
+
+def preprocess(text, defined):
+    """`text` with the branches of #if, #ifdef and #ifndef a build defining `defined` leaves out;
+    a test of a header's presence is false."""
+    kept, stack = [], []
+    for line in re.sub(r"\\\n", " ", text).split("\n"):
+        m = re.match(r"\s*#\s*(ifdef|ifndef|if|elif|else|endif)\b(.*)", line)
+        if not m:
+            kept.append(line if all(stack) else "")
+            continue
+        word, cond = m.group(1), m.group(2).strip()
+        if word in ("ifdef", "ifndef"):
+            stack.append((cond in defined) == (word == "ifdef"))
+        elif word == "if":
+            stack.append(_holds(cond, defined))
+        elif word in ("elif", "else"):
+            # Taken only if no branch before it was: a branch taken is marked None.
+            taken = stack[-1] is None or stack[-1]
+            stack[-1] = None if taken else (word == "else" or _holds(cond, defined))
+        else:
+            stack.pop()
+        kept.append("")
+    return "\n".join(kept)
+
+
+def _holds(cond, defined):
+    cond = re.sub(r"defined\s*\(?\s*(\w+)\s*\)?", lambda m: str(m.group(1) in defined), cond)
+    cond = re.sub(r"\b(?!True|False)\w+\s*\([^)]*\)", "False", cond)
+    cond = cond.replace("||", " or ").replace("&&", " and ").replace("!", " not ")
+    return bool(eval(cond, {}))  # an #if of defined(), ||, && and !
 
 
 def split_top(text, sep):
@@ -270,6 +300,20 @@ def closing(text, i):
     raise ValueError(f"unbalanced {open_}")
 
 
+def untemplated(head):
+    """`head` without its leading `template <...>`s, whose defaults hold `=` and `>`."""
+    while head.startswith("template <"):
+        depth = 0
+        for j, ch in enumerate(head):
+            depth += (ch == "<") - (ch == ">")
+            if ch == ">" and depth == 0:
+                head = head[j + 1 :].strip()
+                break
+        else:
+            return head
+    return head
+
+
 def declaration(text):
     """(type, name, default or None) of a parameter or field."""
     declared, eq, default = text.partition("=")
@@ -293,13 +337,18 @@ def call_at(head):
 
 
 class Header:
-    """The public declarations in namespace flux of one header, `detail` left out."""
+    """The public declarations in namespace `root` of one header, those in `hidden` namespaces
+    left out. A class specialization is a type of its own, `View<sensor_msgs::msg::Image>`.
+    `defined`, when given, are the macros of the build whose #if branches are read; otherwise every
+    branch is."""
 
-    def __init__(self, path):
-        self.types = {}  # name: {"kind", "values"} or {"kind", "methods", "fields", "ctor"}
+    def __init__(self, path, root="flux", hidden=("detail",), defined=None):
+        self.root, self.hidden = root, hidden
+        self.types = {}  # name: {"kind", "values"} or {"kind", "methods", "fields", "bases", ...}
         self.functions = {}  # name: [params]
         self.constants = []
-        self._scan(strip(path.read_text()))
+        text = path.read_text()
+        self._scan(strip(text if defined is None else preprocess(text, defined)))
 
     def _scan(self, text):
         scopes = []  # [kind, name, access]; kind namespace, class or skip
@@ -317,7 +366,7 @@ class Header:
             hidden = any(s[0] == "skip" for s in scopes)
             in_class = bool(scopes) and scopes[-1][0] == "class"
             visible = not hidden and (not in_class or scopes[-1][2] == "public")
-            owner = "::".join(s[1] for s in scopes if s[1] != "flux")
+            owner = "::".join(s[1] for s in scopes if s[1] != self.root)
             if c == "}":
                 scopes.pop()
                 i += 1
@@ -332,19 +381,29 @@ class Header:
     def _open(self, text, i, head, scopes, owner, visible):
         qualified = f"{owner}::" if owner else ""
         if m := re.fullmatch(r"namespace ([\w:]+)", head):
-            name = m.group(1).removeprefix("flux::")
-            flux_ns = m.group(1).startswith("flux") or (scopes and scopes[0][1] == "flux")
-            scopes.append(["namespace" if flux_ns and name != "detail" else "skip", name, ""])
+            whole, root = m.group(1), self.root
+            name = root if whole == root else whole.removeprefix(root + "::")
+            inside = (
+                whole == root or whole.startswith(root + "::") or (scopes and scopes[0][1] == root)
+            )
+            scopes.append(["namespace" if inside and name not in self.hidden else "skip", name, ""])
             return i + 1
-        if m := re.fullmatch(r"(?:template <.*?> )?(class|struct) (\w+)(?: final)?(?: :.*)?", head):
+        cls = r"(class|struct) (\w+)(<.*?>)?(?: final)?(?: : (.*))?"
+        if m := re.fullmatch(cls, untemplated(head)):
+            kind, name, args, bases = m.groups()
             if visible:
-                self.types[qualified + m.group(2)] = {
-                    "kind": m.group(1),
+                self.types[qualified + name + (args or "")] = {
+                    "kind": kind,
                     "methods": {},
                     "fields": [],
+                    "constants": [],
+                    "bases": [
+                        re.sub(r"^(public|protected|private) ", "", b)
+                        for b in split_top(bases or "", ",")
+                    ],
                 }
-            access = "public" if m.group(1) == "struct" else "private"
-            scopes.append(["class" if visible else "skip", m.group(2), access])
+            access = "public" if kind == "struct" else "private"
+            scopes.append(["class" if visible else "skip", name + (args or ""), access])
             return i + 1
         if m := re.fullmatch(r"enum class (\w+)(?: : [\w:]+)?", head):
             end = closing(text, i)
@@ -355,6 +414,7 @@ class Header:
                 self.types[qualified + m.group(1)] = {"kind": "enum", "values": values}
             return end
         end = closing(text, i)
+        head = untemplated(head)
         if visible and call_at(head) >= 0:
             self._function(head, scopes, owner)
         elif visible and scopes and scopes[-1][0] == "class" and re.search(r"[\w=]$", head):
@@ -362,6 +422,7 @@ class Header:
         return end
 
     def _statement(self, head, scopes, owner):
+        head = untemplated(head)
         if not head or head.startswith(("friend ", "static_assert", "class ", "struct ")):
             return
         if "operator" in head:
@@ -391,12 +452,14 @@ class Header:
             "const": bool(re.match(r"\s*const\b", after)),
         }
         if not (scopes and scopes[-1][0] == "class"):
+            if re.search(r"::\s*~?\w+\s*$", before):
+                return  # a member defined outside its class
             self.functions.setdefault((f"{owner}::" if owner else "") + name, []).append(entry)
             return
         cls = self.types[owner]
         if name.startswith("~") or re.search(r"=\s*(delete|default)\s*$", after):
             return
-        if name == scopes[-1][1]:
+        if name == scopes[-1][1].partition("<")[0]:
             # Copies and moves are no surface.
             if any(re.search(rf"\b{name}\s*&", t) for t, _, _ in params):
                 return
@@ -406,14 +469,13 @@ class Header:
         cls["methods"].setdefault(name, []).append(entry)
 
     def _field(self, head, owner):
+        if m := re.match(r"(?:inline )?static (?:constexpr|const) .*?(\w+) ?[={]", head):
+            self.types[owner]["constants"].append(m.group(1))
+            return
         if head.startswith(("static ", "using ", "friend ")):
             return
         declared, name, default = declaration(head)
         self.types[owner]["fields"].append((name, default, declared))
-
-
-def headers():
-    return {h: Header(INCLUDE / h) for h in COMPARED}
 
 
 def c_struct_fields(name):
@@ -436,6 +498,16 @@ def snake(value):
     return upper(value).lower()
 
 
+def upper(camel):
+    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", camel).upper()
+
+
+def constant(cpp):
+    """Python's spelling of a C++ constant `kNoSchema`, NO_SCHEMA; None for another name."""
+    m = re.fullmatch(r"k([A-Z]\w*)", cpp)
+    return upper(m.group(1)) if m else None
+
+
 def seconds(value):
     """A C++ duration's value as Python's: seconds, and None for a negative one, no limit."""
     if value == "required":
@@ -453,6 +525,10 @@ def cpp_value(expr, chrono=False):
         return f"{m.group(1)} ns" if chrono else int(m.group(1))
     if m := re.fullmatch(r"std::chrono::nanoseconds\((-?\d+)\)", expr):
         return f"{m.group(1)} ns"
+    if m := re.fullmatch(r"(-?\d+\.\d*)[fF]?", expr):
+        return float(m.group(1))
+    if m := re.fullmatch(r"(?:rclcpp::)?QoS\((\d+)\)", expr):
+        return int(m.group(1))  # a depth, as Python's qos takes it
     if expr in ("true", "false"):
         return expr == "true"
     if expr == "nullptr" or re.fullmatch(r"(\w+(::\w+)*)?(\(\)|\{\})", expr):
@@ -471,17 +547,69 @@ def py_value(value):
 
 
 def py_default(value):
-    return EMPTY if value is None or (isinstance(value, tuple | list) and not value) else value
+    return (
+        EMPTY if value is None or (isinstance(value, tuple | list | str) and not value) else value
+    )
 
 
 def render(params):
     return "(" + ", ".join(p if v == "required" else f"{p}={v!r}" for p, v in params) + ")"
 
 
-def cpp_params(params):
+# The two surfaces as facts.
+
+
+@dataclasses.dataclass
+class Surface:
+    """One comparison: the C++ headers read, and the Python module's public names. `names` and
+    the other maps are as NAMES, OPTIONS, CONSTRUCTED and INHERITED say for flux."""
+
+    read: dict
+    python: dict  # {Python name, or the C++ spelling of an unmapped one: object}
+    names: dict = dataclasses.field(default_factory=dict)
+    options: dict = dataclasses.field(default_factory=dict)
+    constructed: tuple = ()
+    inherited: dict = dataclasses.field(default_factory=dict)
+    c_structs: dict = dataclasses.field(default_factory=dict)
+    # Whether a C++ setter called after construction is the Python constructor's keyword.
+    setters: bool = True
+
+
+def flux_surface():
+    found = {name: getattr(flux, name) for name in flux.__all__}
+    for name in dir(flux.message_filters):
+        obj = getattr(flux.message_filters, name)
+        if not name.startswith("_") and getattr(obj, "__module__", "") == "flux.message_filters":
+            found[f"message_filters.{name}"] = obj
+    return Surface(
+        read={h: Header(INCLUDE / h) for h in COMPARED},
+        python=found,
+        names=NAMES,
+        options=OPTIONS,
+        constructed=CONSTRUCTED,
+        inherited=INHERITED,
+        c_structs={
+            "ChannelStats": "flux_channel_stats",
+            "Refused": "flux_refused",
+            "gpu::FenceWait": "flux_fence_wait",
+        },
+    )
+
+
+def headers():
+    return flux_surface().read
+
+
+def is_options(declared, s):
+    """Whether a parameter takes an options struct, which may be named from inside its class."""
+    t = type_of(declared)
+    return t in s.options or any(o.endswith("::" + t) for o in s.options)
+
+
+def cpp_params(params, s):
     out = []
     for declared, name, default in params:
-        if type_of(declared) in OPTIONS:
+        if is_options(declared, s):
             continue
         value = cpp_value(default, "chrono" in declared)
         if "chrono" in declared:
@@ -490,17 +618,14 @@ def cpp_params(params):
     return render(out)
 
 
-# The two surfaces as facts.
-
-
-def string_enums(read):
+def string_enums(s):
     """{name: values} of the enums that type an option field or a `set_` parameter."""
-    enums = {n: t["values"] for h in read.values() for n, t in h.types.items() if "values" in t}
+    enums = {n: t["values"] for h in s.read.values() for n, t in h.types.items() if "values" in t}
     found = {}
-    for h in read.values():
+    for h in s.read.values():
         for name, t in h.types.items():
-            declared = [d for _, _, d in t["fields"]] if name in OPTIONS else []
-            if name in OPTIONS.values():
+            declared = [d for _, _, d in t["fields"]] if name in s.options else []
+            if name in s.options.values():
                 for method, overloads in t["methods"].items():
                     if method.startswith("set_"):
                         declared += [d for o in overloads for d, _, _ in o["params"]]
@@ -508,34 +633,31 @@ def string_enums(read):
     return found
 
 
-def cpp_facts():
+def cpp_facts(s):
     facts = {}
-    read = headers()
-    strings = string_enums(read)
-    for header in read.values():
+    strings = string_enums(s)
+    for header in s.read.values():
         for name in header.constants:
             facts[("name", name)] = True
         for name, overloads in header.functions.items():
             facts[("name", name)] = True
-            facts[("params", name)] = cpp_params(overloads[0]["params"])
+            facts[("params", name)] = cpp_params(overloads[0]["params"], s)
             if len(overloads) > 1:
                 facts[("overloads", name)] = len(overloads)
         for name, t in header.types.items():
             if name in strings:
                 continue
-            if name not in OPTIONS:
+            if name not in s.options:
                 facts[("name", name)] = True
             if t["kind"] == "enum":
                 for v in t["values"]:
                     facts[("value", f"{name}.{upper(v)}")] = True
             elif t["kind"] == "alias":
-                c = {"ChannelStats": "flux_channel_stats", "Refused": "flux_refused"}
-                c["gpu::FenceWait"] = "flux_fence_wait"
-                for f in c_struct_fields(c[name]) if name in c else ():
+                for f in c_struct_fields(s.c_structs[name]) if name in s.c_structs else ():
                     facts[("member", f"{name}.{f}")] = True
                     facts[("form", f"{name}.{f}")] = "property"
             else:
-                class_facts(facts, name, t, strings)
+                class_facts(facts, name, t, strings, s)
     return facts
 
 
@@ -551,15 +673,15 @@ def cpp_default(default, declared, strings):
     return EMPTY if value is DEFAULT_OBJECT else value
 
 
-def class_facts(facts, name, t, strings):
+def class_facts(facts, name, t, strings, s):
     for field, default, declared in t["fields"]:
-        if name in OPTIONS and "chrono" in declared:
+        if name in s.options and "chrono" in declared:
             field += "_sec"
         facts[("member", f"{name}.{field}")] = True
         facts[("form", f"{name}.{field}")] = "property"
-        if name in CONSTRUCTED:
+        if name in s.constructed:
             facts[("default", f"{name}.{field}")] = cpp_default(default, declared, strings)
-    for method in INHERITED.get(name, ()):
+    for method in s.inherited.get(name, ()):
         facts[("member", f"{name}.{method}")] = True
         facts[("overloads", f"{name}.{method}")] = "rclcpp"
     for method, overloads in t["methods"].items():
@@ -574,40 +696,34 @@ def class_facts(facts, name, t, strings):
         if method != "__init__":
             facts[("form", subject)] = "property" if accessor else "method"
         if not accessor:
-            facts[("params", subject)] = cpp_params(o["params"])
-        if name in OPTIONS.values() and o["params"] and not o["returns"] and method != "__init__":
+            facts[("params", subject)] = cpp_params(o["params"], s)
+        setter = o["params"] and not o["returns"] and method != "__init__"
+        if s.setters and name in s.options.values() and setter:
             facts[("setter", subject)] = method.removeprefix("set_")
 
 
-def upper(camel):
-    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", camel).upper()
-
-
-def python_names():
-    """{C++ spelling: Python object} of the module's public names."""
-    py_to_cpp = {py: cpp for cpp, py in NAMES.items()}
-    found = {name: getattr(flux, name) for name in flux.__all__}
-    for name in dir(flux.message_filters):
-        obj = getattr(flux.message_filters, name)
-        if not name.startswith("_") and getattr(obj, "__module__", "") == "flux.message_filters":
-            found[f"message_filters.{name}"] = obj
+def python_names(s):
+    """{C++ spelling: (Python name, object)} of the module's public names."""
+    py_to_cpp = {py: cpp for cpp, py in s.names.items()}
+    for h in s.read.values():
+        py_to_cpp.update({constant(c): c for c in h.constants if constant(c)})
     return {
         py_to_cpp.get(name, name.replace("message_filters.", "message_filters::")): (name, obj)
-        for name, obj in found.items()
+        for name, obj in s.python.items()
     }
 
 
-def py_facts():
+def py_facts(s):
     facts = {}
-    for cpp, (py, obj) in python_names().items():
+    for cpp, (py, obj) in python_names(s).items():
         facts[("name", cpp)] = True
-        if cpp in NAMES:
+        if cpp in s.names:
             facts[("spelling", cpp)] = py
         if isinstance(obj, type) and issubclass(obj, enum.Enum):
             for v in obj.__members__:
                 facts[("value", f"{cpp}.{v}")] = True
         elif isinstance(obj, type) and not issubclass(obj, BaseException):
-            py_class_facts(facts, cpp, obj)
+            py_class_facts(facts, cpp, obj, s)
         elif isinstance(obj, type):
             pass  # an exception: its name
         elif callable(obj):
@@ -615,8 +731,8 @@ def py_facts():
     return facts
 
 
-def py_class_facts(facts, cpp, cls):
-    options = {v: k for k, v in OPTIONS.items()}.get(cpp)
+def py_class_facts(facts, cpp, cls, s):
+    options = {v: k for k, v in s.options.items()}.get(cpp)
     for name, attr in py_members(cls).items():
         subject = f"{cpp}.{name}"
         if name == "__init__":
@@ -719,13 +835,13 @@ def py_signature(params):
     return render(out)
 
 
-def cpp_classes():
-    return {n for h in headers().values() for n, t in h.types.items() if "methods" in t}
+def cpp_classes(s):
+    return {n for h in s.read.values() for n, t in h.types.items() if "methods" in t}
 
 
-def as_options(cpp, py):
+def as_options(cpp, py, s):
     """The C++ setters that are Python constructor keywords, as their options' fields."""
-    struct = {v: k for k, v in OPTIONS.items()}
+    struct = {v: k for k, v in s.options.items()}
     for key, option in [(k, v) for k, v in cpp.items() if k[0] == "setter"]:
         del cpp[key]
         subject = f"{struct[key[1].partition('.')[0]]}.{option}"
@@ -737,18 +853,21 @@ def as_options(cpp, py):
             py.pop(("default", subject), None)
 
 
-def differences():
-    cpp, py = cpp_facts(), py_facts()
-    as_options(cpp, py)
-    classes = cpp_classes()
-    for c, (_, obj) in python_names().items():
+def differences(s=None, cpp=None):
+    """{key: (C++, Python)} of the facts that differ. `cpp`, when given, are the C++ facts as a
+    caller has completed them."""
+    s = s or flux_surface()
+    cpp, py = cpp if cpp is not None else cpp_facts(s), py_facts(s)
+    as_options(cpp, py, s)
+    classes = cpp_classes(s)
+    for c, (_, obj) in python_names(s).items():
         if c in classes and not (isinstance(obj, type) and not issubclass(obj, BaseException)):
             cpp = {k: v for k, v in cpp.items() if not k[1].startswith(c + ".")}
             py.pop(("params", c), None)
     for key in [k for k in cpp if k[0] == "overloads"]:
         py.pop(("params", key[1]), None)
         py.pop(("form", key[1]), None)
-    one_sided = {k[1] for k in set(cpp) ^ set(py) if k[0] in ("name", "member")} - set(OPTIONS)
+    one_sided = {k[1] for k in set(cpp) ^ set(py) if k[0] in ("name", "member")} - set(s.options)
     diff = {}
     for key in sorted(set(cpp) | set(py)):
         owner = key[1].rpartition(".")[0]
@@ -768,6 +887,15 @@ def report(keys, diff):
     return "\n".join(f"{k}: C++ {diff[k][0]!r}, Python {diff[k][1]!r}" for k in keys)
 
 
+def unlisted(diff, *lists):
+    listed = set().union(*lists)
+    return [k for k in diff if k not in listed]
+
+
+def stale(diff, *lists):
+    return [k for lst in lists for k in lst if k not in diff]
+
+
 def test_every_header_is_compared_or_says_why_not():
     installed = {
         str(p.relative_to(INCLUDE)) for p in INCLUDE.rglob("*.hpp") if p.parent.name != "detail"
@@ -782,7 +910,7 @@ def test_the_headers_read_as_declarations():
         assert header.types or header.functions, name
     methods = sum(len(t.get("methods", ())) for h in read.values() for t in h.types.values())
     assert methods > 100
-    facts = cpp_facts()
+    facts = cpp_facts(flux_surface())
     for anchor in (
         ("params", "Subscription.take_blocking"),
         ("params", "Loan.copy_from"),
@@ -791,20 +919,20 @@ def test_the_headers_read_as_declarations():
         ("value", "gpu::Route.SHM_DIRECT"),
         ("member", "ChannelStats.waiters"),
         ("overloads", "PartitionedExecutor.add_node"),
+        ("name", "kNoSchema"),
     ):
         assert anchor in facts, anchor
 
 
 def test_python_mirrors_cpp_but_for_the_listed_differences():
     diff = differences()
-    unlisted = [k for k in diff if k not in ALLOWED | PENDING]
-    assert not unlisted, "differences not in ALLOWED or PENDING:\n" + report(unlisted, diff)
+    missing = unlisted(diff, ALLOWED, PENDING)
+    assert not missing, "differences not in ALLOWED or PENDING:\n" + report(missing, diff)
 
 
 def test_every_listed_difference_still_differs():
-    diff = differences()
-    stale = [k for k in ALLOWED | PENDING if k not in diff]
-    assert not stale, f"no longer differ, take them out of their list: {stale}"
+    gone = stale(differences(), ALLOWED, PENDING)
+    assert not gone, f"no longer differ, take them out of their list: {gone}"
 
 
 def test_each_list_holds_its_kind():
@@ -813,7 +941,14 @@ def test_each_list_holds_its_kind():
 
 
 def test_every_name_correspondence_names_two_live_names():
-    cpp, py = cpp_facts(), python_names()
+    s = flux_surface()
+    cpp, py = cpp_facts(s), python_names(s)
     for c, p in NAMES.items():
         assert ("name", c) in cpp, c
         assert c in py and py[c][0] == p, p
+
+
+def test_a_constant_is_spelled_by_rule():
+    assert constant("kNoSchema") == "NO_SCHEMA"
+    assert constant("kTensorAt") == "TENSOR_AT"
+    assert constant("kind") is None

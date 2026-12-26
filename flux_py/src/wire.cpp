@@ -734,14 +734,9 @@ public:
     return flux_py::tensor_dlpack(f_, addr, owner_, 1, 0);
   }
 
-  [[nodiscard]] auto shape() const -> nb::tuple
-  {
-    nb::list l;
-    for (const std::int64_t s : f_.shape) {
-      l.append(s);
-    }
-    return nb::tuple(l);
-  }
+  [[nodiscard]] auto shape() const -> nb::tuple { return tuple_of(f_.shape); }
+  // In elements, as the frame has them: empty when C-contiguous.
+  [[nodiscard]] auto strides() const -> nb::tuple { return tuple_of(f_.strides); }
 
   [[nodiscard]] auto dtype() const -> nb::tuple
   {
@@ -749,6 +744,15 @@ public:
   }
 
 private:
+  static auto tuple_of(const std::vector<std::int64_t> & v) -> nb::tuple
+  {
+    nb::list l;
+    for (const std::int64_t s : v) {
+      l.append(s);
+    }
+    return nb::tuple(l);
+  }
+
   [[nodiscard]] auto view(int type) const -> nb::object
   {
     const std::size_t size = flux::wire::dl_itemsize(f_.dtype);
@@ -950,6 +954,7 @@ void bind_wire(nb::module_ & m, nb::handle error)
     .def_prop_ro("array", &Tensor::array)
     .def_prop_ro("bits", &Tensor::bits)
     .def_prop_ro("shape", &Tensor::shape)
+    .def_prop_ro("strides", &Tensor::strides)
     .def_prop_ro("dtype", &Tensor::dtype)
     .def("__dlpack__", [](const Tensor & t, const nb::kwargs &) { return t.dlpack(); })
     .def("__dlpack_device__", [](const Tensor &) { return nb::make_tuple(1, 0); });

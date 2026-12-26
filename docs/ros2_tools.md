@@ -174,6 +174,20 @@ flux_wrapper::Subscription<my_msgs::msg::Foo> sub(
 ### 구독
 
 - 구독은 `SubscriptionOptions`로 callback group을 받는다. flux 경로의 구독은 그 그룹을 실행하는 flux executor가 처리한다. `flux_wrapper::Executor`는 flux로 빌드했으면 `flux::Executor`, 아니면 `rclcpp::executors::SingleThreadedExecutor`다. `flux::Executor`의 `spin_some()`과 `spin_once()`는 예외를 던지므로 `spin()`을 쓴다. 그룹마다 스레드를 두는 `flux::PartitionedExecutor`는 flux 빌드에만 있다. rclcpp 실행기와 API가 달라 wrapper에 별칭을 두지 않는다.
+- executor의 함수는 경로마다 아래와 같다. C++는 flux로 빌드했으면 실행 경로와 상관없이 `flux::Executor`다. Python은 flux 경로에서 `flux.Executor`, ROS 경로에서 rclpy의 `SingleThreadedExecutor`를 사용한다.
+
+  | 함수 | C++(flux로 빌드) | C++(flux 없이 빌드) | Python flux 경로 | Python ROS 경로 |
+  | --- | --- | --- | --- | --- |
+  | `add_node`, `spin`, `cancel` | 있다 | 있다 | 있다 | 있다 |
+  | `remove_node` | 있다 | 있다 | 있다 | 있다 |
+  | `spin_until_future_complete` | 있다 | 있다 | 있다 | 있다 |
+  | `on_callback(hook)` | flux 콜백마다 훅을 부른다 | 없다 | C++와 같다 | 받고 부르지 않는다 |
+  | `add(subscription)` | 없다. 그룹으로 처리한다 | 없다 | 구독을 넣는다 | 아무것도 하지 않는다 |
+  | `spin_once`, `spin_some`, `spin_all` | 예외를 던진다 | 있다 | 없다 | 없다 |
+
+- `spin_until_future_complete(future, timeout)`(Python `timeout_sec=None`)은 `future`가 완료되거나, 시간 제한이 지나거나, `cancel()`이 오면 끝난다. 이미 완료된 `future`면 spin하지 않고 반환한다. 시간 제한은 준비된 일을 한 번 처리한 뒤에 본다. spin 전의 `cancel()`도 이것을 끝낸다. flux 없이 빌드한 C++만 rclcpp대로 spin 전의 `cancel()`을 남기지 않는다.
+- `remove_node(node)` 뒤의 spin은 그 노드의 콜백을 실행하지 않는다. Python은 rclpy대로 제거 전의 마지막 대기에서 준비된 콜백을 한 번 더 실행할 가능성이 있고, 추가하지 않은 노드는 그대로 둔다. C++는 rclcpp대로 추가하지 않은 노드에 `std::runtime_error`를 던진다.
+- `on_callback(hook)`은 flux 경로에서 flux 구독의 콜백마다 훅을 부른다. ROS 콜백은 훅 없이 실행된다. 그래서 ROS 경로에서는 훅을 받지만 부르지 않는다. 두 언어 모두 훅이 없으면 `InvalidArgument`(Python은 flux 없이 빌드했으면 `ValueError`)이고, 두 번째 훅도 거절한다.
 - `View`는 복사할 수 없다. 복사본이 슬롯보다 오래 남지 않게 하기 위해서다. 콜백 뒤에도 쓰려면 아래의 `HeldCallback`을 쓴다.
 - 콜백이 `std::shared_ptr<const View<Msg>>`를 받으면(`HeldCallback`) 콜백 뒤에도 View를 보유 가능하다. 포인터가 살아 있는 동안 View가 읽는 메시지가 남고, flux 경로에서는 슬롯도 남는다. 마지막 포인터가 사라지는 시점에 반납되며, 반납하는 스레드는 무관하다.
 - `SubscriptionOptions::max_borrow`(기본 4, flux QoS의 기본값)는 한 구독에서 동시에 살아 있는 View의 최대 수다. 콜백 안의 View와 보유한 View를 합한다. 0이면 생성자가 `std::invalid_argument`를 던진다.
@@ -232,7 +246,7 @@ sync.registerCallback(std::bind(on_pair, std::placeholders::_1, std::placeholder
 - `jpeg_quality`는 1~100이고 기본값은 image_transport와 같은 95다. `jpeg_backend`는 `Cpu`(libjpeg-turbo), `Gpu`(nvJPEG), `Auto`(기본값)다. `Auto`는 GPU 메모리에 있는 영상 중 nvJPEG가 받는 인코딩(`rgb8`, `bgr8`, `mono8`)이면 nvJPEG로, 나머지는 CPU로 인코딩한다. nvJPEG는 CUDA toolkit에 nvJPEG가 있는 빌드에서만 쓴다. 그런 빌드가 아니면 `Gpu`를 준 발행자의 생성자가 `std::invalid_argument`를 던진다. `Device::Cuda` 발행자의 영상은 압축 스레드가 GPU 메모리에서 바로 읽는다.
 - 1920x1200 `bgr8` 영상 하나의 인코딩 시간(i7-14700K, RTX 4070 SUPER, quality 95)은 `Cpu`가 약 5 ms, GPU 메모리의 영상을 `Gpu`로 약 0.25 ms, 호스트 메모리의 영상을 `Gpu`로 약 0.7 ms(GPU로의 복사 포함)다.
 - 1920x1200 `bgr8` 30 Hz 연속 발행(flux 경로)에서 압축은 원본 발행과 원본 구독자의 지연을 바꾸지 않았다. 발행 프로세스의 CPU는 `Cpu`로 코어의 약 16%, `Gpu`로 약 3% 늘었다. ROS 경로의 Python 발행자는 압축기가 원본을 rclpy로 한 번 더 받아 약 39%가 늘었으므로, 그 경우에는 `image_compressor` 노드를 따로 띄우는 것을 권한다.
-- 실행 중에는 `set_compressed(mode)`와 `set_jpeg_quality(q)`로 바꾼다. `Off`로 바꾸면 압축 스레드와 `<토픽>/compressed` 발행자가 없어진다. `compressed`를 쓰는 발행자는 `node`보다 먼저 소멸해야 한다. 노드의 멤버로 두면 그렇다.
+- 실행 중에는 `set_compressed(mode)`와 `set_jpeg_quality(q)`로 바꾼다. `compressor()`는 그 `ImageCompressor`이고, `compressed`가 `Off`면 null이다. `Off`로 바꾸면 압축 스레드와 `<토픽>/compressed` 발행자가 없어진다. `compressed`를 쓰는 발행자는 `node`보다 먼저 소멸해야 한다. 노드의 멤버로 두면 그렇다.
 - 압축본은 영상 발행자와 같은 QoS로 발행한다. flux 경로에서 압축본은 flux 채널이다. `mirror_to_ros`를 켜면 압축본도 같은 방식으로 ROS 2에 mirror한다.
 - 발행자를 고칠 수 없으면 `image_compressor` 노드(컴포넌트 `flux_wrapper::ImageCompressorNode`)를 다른 프로세스로 띄운다. 압축본의 QoS는 depth 1, reliable이다. 파라미터는 `topic`(기본 `image`), `mode`(`always`, `on_demand`), `jpeg_quality`, `backend`(`auto`, `cpu`, `gpu`), `cuda_input`(`Device::Cuda` 발행자의 영상을 GPU 메모리로 받는다), `mirror_to_ros`다. 실행 중에는 `mode`와 `jpeg_quality`만 바꿀 수 있다. 같은 기능을 코드에서 쓰려면 `flux_wrapper::ImageCompressor`를 만든다.
 - 받는 쪽은 `Image` 구독에 `SubscriptionOptions::transport = Transport::Compressed`를 준다. 구독은 `<토픽>/compressed`를 받아 take한 스레드에서 디코딩하고, 콜백은 원본과 같은 `View<sensor_msgs::msg::Image>`를 받는다. 디코더는 `SubscriptionOptions::jpeg_backend`가 정한다. `Cpu`는 libjpeg-turbo, `Gpu`는 nvJPEG(허프만 복호도 GPU에서 하는 경로)이고, `Auto`(기본값)는 `Device::Cuda` 구독이면 nvJPEG, 아니면 CPU다. nvJPEG는 `rgb8`, `bgr8`, `mono8`만 쓰므로 `rgba8`, `bgra8`은 `Gpu`에서도 CPU가 디코딩한다. nvJPEG를 쓸 수 없는 곳에서 `Gpu`를 주면 생성자가 `std::invalid_argument`를 던진다. `decodes_on_gpu()`가 nvJPEG를 쓰는지 알려 준다. 1920x1200 영상(quality 95, 868 KB) 하나의 디코딩은 CPU가 약 7 ms, nvJPEG가 호스트 메모리까지 약 3.7 ms다(i7-14700K, RTX 4070 SUPER). 인코딩은 `format`이 이름 붙인 것(`rgb8`, `bgr8`, `rgba8`, `bgra8`, `mono8`)이고, 이름이 없으면 색 영상은 `bgr8`, 흑백은 `mono8`이다. `rgba8`, `bgra8`의 alpha는 255다. image_transport compressed 플러그인이 발행한 토픽도 받는다. PNG(`format`에 `png`)와 디코딩하지 못한 영상은 건너뛰고 `rejected()`로 세며, 처음 한 번 오류 로그를 남긴다. 디코딩한 영상의 버퍼는 그것을 쥔 View가 없으면 다음 영상에 다시 쓴다. 그래서 크기가 같은 영상은 할당하지 않는다. `Device::Cuda`를 주면 nvJPEG가 구독의 GPU 버퍼(`max_borrow`개)에 바로 디코딩하고, 호스트 메모리에도 복사해 둔다. CPU가 디코딩한 영상은 그 버퍼로 복사한다. `Image`가 아닌 타입에 주면 생성자가 `std::invalid_argument`를 던진다.
@@ -278,6 +292,18 @@ sync.registerCallback(std::bind(on_pair, std::placeholders::_1, std::placeholder
 | --- | --- |
 | ROS 경로의 `device="cuda"` | `"cpu"`로 바뀐다 |
 | GPU 메모리에 있는 프레임의 `data` | `None`이다. 통합 GPU에서도 같다 |
+| 메시지 타입(C++ 템플릿 인자) | `msg_type` 인자다 |
+| View의 `stamp()`, `frame_id()` | `view.header`(rclpy `Header`)의 `stamp`, `frame_id` |
+| View의 `size()` | `len(view.data)`. GPU 메모리에 있으면 `view.device_data.nbytes` |
+| View의 `device_ptr()`, `after(s)` | `view.device_data`(`__dlpack__`, `__cuda_array_interface__`)와 `__dlpack__(stream=s)` |
+| `View<PointCloud2>`의 `fields_size()`, `field(i)`, `Field` | `view.fields`(rclpy `PointField`의 list) |
+| `alloc_buffer(n)`의 `Buffer` | `flux.Loan`이나 numpy 배열 |
+| `PublishResult::status()`의 `Published` | 문자열 `status` |
+| `ImageCompressor`, `CloudDecimator`의 소멸자 | `close()` |
+| `ImageCompressor::Options`의 `backend`, `input` | `jpeg_backend=`. `input`은 없다(Python 압축기는 호스트 사본을 받는다) |
+| `ImageCompressor`, `CloudDecimator`의 `produced()` | 없다. 같은 수를 `encoded`, `decimated`로 읽는다 |
+| `flux_requested()` | 없다. `use_flux()`만 있다 |
+| `Subscription` | rclpy처럼 속성 `callback_group`이 있다 |
 
 ## flux_bag
 

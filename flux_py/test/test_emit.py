@@ -277,6 +277,22 @@ def test_constants_are_re_emitted(built):
     assert m.Status.ERROR_GNSS == 3
 
 
+def test_a_generated_name_that_is_no_field_ends_in_two_underscores(built):
+    # A .msg field or constant cannot hold `__`, so these meet none; C++ spells them kStride.
+    m = module("FixedNames")
+    with open(os.path.join(built[0], "test", "flux", "fixed_names.hpp")) as f:
+        header = f.read()
+    for cls in ("PairElem", "PairElemBuilder"):
+        elem = getattr(m, cls)
+        assert not hasattr(elem, "STRIDE") and not hasattr(elem, "ALIGN")
+        assert (elem.STRIDE__, elem.ALIGN__) == (m.PairElem.STRIDE__, m.PairElem.ALIGN__)
+        assert getattr(m.FixedNames, cls) is elem, "the namespace class holds it, as C++'s struct"
+    assert header.count(f"kStride = {m.PairElem.STRIDE__};") == 2
+    assert header.count(f"kAlign = {m.PairElem.ALIGN__};") == 2
+    t = module("DlTensor")
+    assert t.DlTensor.TENSOR_AT__ == t.TENSOR_AT__
+
+
 def test_py_bridge_raises_on_a_fixed_length_mismatch(built):
     # Executable half of the check above. A stand-in message class is enough here: the length
     # check fires before any field agreement with rosidl is at stake.
@@ -307,9 +323,9 @@ def test_py_bridge_raises_on_a_fixed_length_mismatch(built):
             buf = bytearray(8192)
             w = Writer(buf, m.SCALAR_BYTES__)
             w.put_strs(0, ["x"] * n_names)
-            pair_at = w.alloc_elems(8, n_pair, m.PairElem.STRIDE, m.PairElem.ALIGN)
+            pair_at = w.alloc_elems(8, n_pair, m.PairElem.STRIDE__, m.PairElem.ALIGN__)
             for i in range(n_pair):
-                e = m.PairElemBuilder(w, pair_at + i * m.PairElem.STRIDE)
+                e = m.PairElemBuilder(w, pair_at + i * m.PairElem.STRIDE__)
                 e.alloc__shape(1)[:] = [1]
                 e.alloc__data(1)[:] = [0.5]
             return m.View(memoryview(buf)[: w.size])
@@ -368,6 +384,7 @@ int main(int argc, char ** argv)
     for (auto d : e.data()) { std::printf("%g ", d); }
     std::printf("\n");
   }
+  std::printf("%zu %zu\n", v.size__(), v.budget__());
   return v.ok__() ? 0 : 3;
 }
 """
@@ -439,6 +456,10 @@ def test_cpp_and_python_agree_on_the_bytes(built, tmp_path):
     assert proc.stdout.split("\n")[0] == "2"
     assert proc.stdout.split("\n")[1] == "7 | 0.25 0.5 "
     assert proc.stdout.split("\n")[2] == "8 | 1.25 1.5 "
+    # The frame's bytes and those its descriptors may name, the same in both: here no arena.
+    tv = tl.View(from_py.read_bytes())
+    assert tv.size__ == tv.budget__ == from_py.stat().st_size
+    assert proc.stdout.split("\n")[3] == f"{tv.size__} {tv.budget__}"
 
     # ...and reads back what C++ wrote.
     pc = module("PointCloud")
@@ -766,7 +787,7 @@ def test_py_bridge_refuses_a_frame_that_reads_the_same_bytes_twice(tmp_path):
         frame = memoryview(buf)[: b.size__]
         at = _fields_desc_offset(cpp)
         elems = int.from_bytes(buf[at : at + 4], "little")
-        stride = pc2_ros.View(frame).fields[0].STRIDE
+        stride = pc2_ros.View(frame).fields[0].STRIDE__
         last = elems + (n - 1) * stride  # each element starts with its name's descriptor
         for i in range(n - 1):
             buf[elems + i * stride : elems + i * stride + 8] = buf[last : last + 8]
@@ -793,8 +814,10 @@ def test_py_builder_refuses_to_commit_after_a_failed_write(built):
 
     b = module("PointCloud").Builder(bytearray(64), Loan())
     b.width = 3
+    assert b.ok__ and bool(b)
     with pytest.raises(WireError):
         b.alloc__x(1000)
+    assert not b.ok__ and not bool(b), "the failed write latches ok__, as in C++"
     assert b.commit__() == flux.Published.TOO_LARGE
 
     c = module("FixedNames").Builder(bytearray(8192), Loan())

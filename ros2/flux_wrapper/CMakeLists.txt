@@ -124,6 +124,8 @@ if(BUILD_TESTING)
       ENV ENABLE_FLUX=${run} FLUX_WRAPPER_EXPECT_FLUX=${run} TIMEOUT 60)
   endforeach()
   if(FLUX_WRAPPER_WITH_FLUX)
+    # The surface of the build with flux, which reads flux_py's test_surface and imports flux.
+    ament_add_pytest_test(test_wrapper_surface test/test_wrapper_surface.py TIMEOUT 60)
     # env -u: the run must not inherit ENABLE_FLUX from the shell that started the tests.
     set(result "${AMENT_TEST_RESULTS_DIR}/${PROJECT_NAME}/test_flux_wrapper_unset.gtest.xml")
     ament_add_test(test_flux_wrapper_unset

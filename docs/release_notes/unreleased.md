@@ -156,6 +156,8 @@
 * 소비자 스트림을 frame의 스트림 뒤에 세우기: C `flux_frame_before`, C++ `Frame::before`
 * `flux_wrapper::message_filters::Subscriber`와 `Stamped`(C++), `flux_wrapper.message_filters`(Python): flux 경로와 ROS 경로에서 같은 코드로 `message_filters`의 synchronizer에 토픽을 넣는다. Python `flux_wrapper.Subscription(max_borrow=...)`
 * Python 생성 `View.copy__()`. C++ `Schemas::Type::inline_arena`가 Frame 대신 프레임 바이트와 arena를 받는 형태
+* C++와 같은 Python API(생성 코드와 `flux.wire`): 생성된 `View`의 속성 `size__`, `budget__`, `Builder`의 속성 `ok__`, 메시지 이름의 클래스(C++ struct와 같은 이름 공간)가 갖는 원소 클래스와 `TENSOR_AT__`, `flux.wire.DeviceSpan.size`, `flux.wire.Tensor.strides`(원소 단위, C-contiguous면 빈 tuple). C++ 생성 원소 `Builder`의 `kStride`, `kAlign`
+* C++와 같은 Python API(`flux_wrapper`): `Executor.remove_node()`, `Executor.spin_until_future_complete(future, timeout_sec=None)`, `Executor.on_callback(hook)`. Python과 같은 C++ API: `flux_wrapper::Publisher::compressor()`
 * 콜백이 끝난 뒤 발행: C++ `PublisherOptions::commit_after_callback`, Python `Publisher(commit_after_callback=...)`, C `flux_channel_set_commit_after_callback`. C++ `flux::CallbackScope`, Python `flux.callback_scope`. Join: C++ `flux::Join`, `flux::Executor::add(Join &)`, `flux::PartitionedExecutor::add(Join &, group)`, Python `flux.Join`. 번호로 짝짓기: C++ `flux::JoinOptions`, `flux::stamp_of`, Python `flux.stamp_of`. C `flux_join_*`(바인딩용). C `flux_source.due`
 
 ### 호환이 깨지는 변경
@@ -354,4 +356,13 @@
     group = ReentrantCallbackGroup()
     # 후
     group = MutuallyExclusiveCallbackGroup()
+    ```
+
+25. 생성된 Python 원소 클래스의 상수 `STRIDE`, `ALIGN`이 `STRIDE__`, `ALIGN__`가 되었다. 생성 코드에서 필드가 아닌 Python 상수는 모두 `__`로 끝난다(`TYPE_NAME__`, `FINGERPRINT__`와 같다). C++ `kStride`, `kAlign`은 그대로다.
+
+    ```python
+    # 전
+    stride = PointCloud2.View(frame).fields[0].STRIDE
+    # 후
+    stride = PointCloud2.View(frame).fields[0].STRIDE__
     ```

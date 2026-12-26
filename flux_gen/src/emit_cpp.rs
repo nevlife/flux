@@ -207,9 +207,9 @@ fn column_builder(p: &Placed, n: &str, at: &str, recv: &str, out: &mut Vec<Strin
     ));
     // A container filled under flux::ArenaScope, without a copy.
     out.push(format!(
-        "{IND}template <class C> bool adopt__{n}(C && c) \
+        "{IND}template <class C> bool adopt__{n}(C && a) \
          {{ static_assert(std::is_same_v<typename std::decay_t<C>::value_type, {t}>); \
-         return {recv}adopt({at}, std::forward<C>(c)); }}"
+         return {recv}adopt({at}, std::forward<C>(a)); }}"
     ));
 }
 
@@ -328,7 +328,7 @@ fn elem_classes(block: &Block, out: &mut String, prefix: &[&Placed]) {
 public:
     static constexpr std::size_t kStride = {stride};
     static constexpr std::size_t kAlign = {align};
-    {cls}(const flux::wire::Reader & r, std::size_t at) noexcept : r_(&r), at_(at) {{}}
+    {cls}(const flux::wire::Reader & reader, std::size_t at) noexcept : r_(&reader), at_(at) {{}}
 {body}
 
 private:
@@ -351,7 +351,9 @@ private:
   class {cls}Builder
   {{
 public:
-    {cls}Builder(flux::wire::Writer & w, std::size_t at) noexcept : w_(&w), at_(at) {{}}
+    static constexpr std::size_t kStride = {stride};
+    static constexpr std::size_t kAlign = {align};
+    {cls}Builder(flux::wire::Writer & writer, std::size_t at) noexcept : w_(&writer), at_(at) {{}}
 {bbody}
 
 private:
@@ -562,16 +564,16 @@ private:
     flux::wire::Writer w_;
   }};
 
-  // Loan a slot from `pub` and build into it -- the whole write side in one line. Templated so a
-  // generated header needs only flux/channel.hpp: any publisher with loan() fits.
+  // Loan a slot from `publisher` and build into it -- the whole write side in one line. Templated
+  // so a generated header needs only flux/channel.hpp: any publisher with loan() fits.
   //
   // Check it before writing. A Builder whose loan found no free slot is false, and writing into
   // it is harmless (the writer has no buffer) -- but its commit__() reports Backpressure rather
   // than pretending the frame went out.
   template <typename Pub>
-  static Builder build__(Pub & pub) noexcept
+  static Builder build__(Pub & publisher) noexcept
   {{
-    return Builder(pub.loan());
+    return Builder(publisher.loan());
   }}
 }};
 

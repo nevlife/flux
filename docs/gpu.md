@@ -165,7 +165,7 @@ if frame is not None:
 여기서 `Image`는 [python.md](python.md#패키지-설정)의 import(`from sensor_msgs_flux.image import Image`)다.
 
 - 생성 모듈은 import 시 fingerprint를 등록하므로, `device="cuda"` 발행자도 C++처럼 슬롯이 호스트 메모리다.
-- `<필드>__device`와 `alloc_device__<필드>`는 `flux.wire.DeviceSpan`을 반환한다. `DeviceSpan`은 `__dlpack__`, `__cuda_array_interface__`, `nbytes`, `dtype`을 갖고, 받는 쪽 것은 읽기 전용이다. `<필드>__device`는 GPU 주소가 없으면 None이다.
+- `<필드>__device`와 `alloc_device__<필드>`는 `flux.wire.DeviceSpan`을 반환한다. `DeviceSpan`은 `__dlpack__`, `__cuda_array_interface__`, `size`(원소 수, `len()`과 같다), `nbytes`, `dtype`을 갖고, 받는 쪽 것은 읽기 전용이다. `<필드>__device`는 GPU 주소가 없으면 None이다.
 - 생성된 `View`는 `device="cuda"` 구독의 `Frame`도 받는다. 이 `View`는 그 `with` 블록 안에서만 생성한다.
 - GPU를 선언하지 않은 발행자의 `alloc_device__<필드>`는 `WireError`이고, 그 `Builder`의 `commit__()`은 `TOO_LARGE`다.
 - data가 arena에 있는 tensor 메시지의 `__dlpack__`은 외장 GPU에서 위의 복사본을, 통합 GPU에서 등록한 arena의 주소를 반환한다. 등록이 거절되면 `RuntimeError`다.

@@ -2207,6 +2207,7 @@ NB_MODULE(_flux, m)
     .def("__dlpack__", &DeviceSpan::dlpack)
     .def("__dlpack_device__", &DeviceSpan::dlpack_device)
     .def("__len__", &DeviceSpan::size)
+    .def_prop_ro("size", &DeviceSpan::size)
     .def_prop_ro("nbytes", &DeviceSpan::nbytes)
     .def_prop_ro("dtype", &DeviceSpan::dtype);
 

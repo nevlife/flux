@@ -83,8 +83,16 @@ from sensor_msgs_flux.image_ros import frame_to_msg, msg_to_frame
 | `kGpuData` | `GPU_DATA__` | 최상위에 1바이트 원소의 `data` 배열이 있다. 그 타입은 `data`를 payload로, 나머지 필드를 aux로 보내는 GPU 메모리 채널([gpu.md](gpu.md))로도 다니고, 도구가 그 채널을 이 타입으로 읽는다 |
 | `View` | `View` | 받은 프레임을 복사 없이 읽는다 |
 | `Builder` | `Builder` | loan한 슬롯에 복사 없이 쓴다 |
-| `build__(pub)` | `build__(pub)` | 슬롯을 loan해 `Builder`를 반환한다 |
+| `build__(publisher)` | `build__(publisher)` | 슬롯을 loan해 `Builder`를 반환한다 |
+| `View::size__()`, `budget__()` | `View.size__`, `budget__` | 프레임의 bytes 수와, 필드가 가리킬 수 있는 bytes 수(프레임과 그 arena) |
+| `Builder::ok__()`, `size__()` | `Builder.ok__`, `size__` | 들어가지 않은 필드가 있었는지와, 지금까지 쓴 bytes 수 |
+| `View::ok__()` | 없다 | Python `View`는 읽지 못한 필드에서 예외를 던지고 상태를 남기지 않는다([받는 쪽의 검사](#받는-쪽의-검사)) |
+| 없다 | `View.copy__()` | 프레임을 해제한 뒤에도 읽는 사본([python.md](python.md#생성-메시지-사용)). C++는 `Frame`을 보유하거나, `flux::Schemas`의 `Type::inline_arena`로 arena의 필드까지 자기 버퍼에 복사해 `View(data, size)`로 읽는다 |
+| 원소 클래스 `<Field>Elem`, `<Field>ElemBuilder`의 `kStride`, `kAlign` | `STRIDE__`, `ALIGN__` | 원소 하나의 크기와 정렬 |
 | `.msg`의 상수 | `.msg`의 상수 | 같은 이름의 상수 |
+
+- Python에서는 메시지 이름의 클래스(`Image`)가 C++ struct와 같은 이름을 갖는다. 모듈의 이름도 같다.
+- 생성된 이름 가운데 필드가 아닌 것에는 `__`가 붙는다(`ok__`, `alloc__x`, `x__size`, `TYPE_NAME__`). `.msg`의 필드와 상수 이름에는 `__`가 올 수 없으므로 겹치지 않는다. C++ 상수(`kFingerprint`)는 필드(소문자)나 `.msg` 상수(대문자)와 겹칠 수 없어 `__`가 없다.
 
 사용 예는 [cpp.md](cpp.md#생성-메시지-사용)와 [python.md](python.md#생성-메시지-사용)에 있다.
 
@@ -121,6 +129,8 @@ geometry_msgs/Pose pose
 - 슬롯과 arena 모두 자리가 모자라면(arena가 비활성화되었거나 가득 찬 경우) C++ `alloc__`은 빈 `Span`을 반환하고, 그 뒤 `Builder`는 `false`, `commit__()`은 발행 없이 `TooLarge`를 반환한다.
 - Python 접근자와 `frame_to_msg()`는 문자열을 첫 NUL에서 자른다. rclpy도 같다. C++ `View` 접근자는 쓰인 bytes를 그대로 반환한다.
 - C++ 이름이 C++ 키워드와 겹치면 끝에 `_`를 추가한다. Python은 Python 키워드만 피한다. 메시지 이름 `View`, `Builder`는 사용 불가능하다.
+- 메시지 배열의 `alloc__<name>(n)`은 C++에서 `size()`와 `[i]`를 가진 배열을, Python에서 `len()`과 `[i]`를 가진 열을 반환한다. 받는 쪽의 `v.pts__size()`와 `v.pts(i)`도 Python에서는 `len(v.pts)`와 `v.pts[i]`다.
+- `as_tensor__()`(tensor 메시지)는 두 언어 모두 함수다. 부를 때마다 새 결과를 만든다.
 
 ## 받는 쪽의 검사
 
@@ -192,10 +202,10 @@ uint8[] data
 
 | 언어 | View | Builder |
 | --- | --- | --- |
-| Python | `as_tensor__()`는 numpy view다. numpy에 없는 dtype(bf16, fp8)은 `flux.wire.Tensor`(`.bits`, `__dlpack__`)다. View 자체도 `__dlpack__`을 제공한다 | `alloc_tensor__(dtype, shape)`. dtype은 numpy dtype이나 DLPack 이름(`"bfloat16"`, `"float8_e4m3fn"` 등)이다 |
+| Python | `as_tensor__()`는 numpy view다. numpy에 없는 dtype(bf16, fp8)은 `flux.wire.Tensor`(`shape`, `strides`, `dtype`, `.bits`, `__dlpack__`)다. View 자체도 `__dlpack__`을 제공한다 | `alloc_tensor__(dtype, shape)`. dtype은 numpy dtype이나 DLPack 이름(`"bfloat16"`, `"float8_e4m3fn"` 등)이다 |
 | C++ | `as_tensor__()`는 `flux::wire::Tensor`(첫 원소 포인터, `DlType`, shape, strides)다. `as<T>()`는 dtype이 `T`인 경우에만 포인터를 반환한다 | `alloc_tensor__(DlType, shape)`는 `void *`, `alloc_tensor__<T>(shape)`는 `Span<T>`를 반환한다 |
 
-- strides는 원소 단위이고 비어 있으면 C-contiguous다. 범위 안이면 음수 stride도 받는다.
+- strides는 원소 단위이고 비어 있으면 C-contiguous다. 범위 안이면 음수 stride도 받는다. C++ `Tensor::strides`와 Python `flux.wire.Tensor.strides`는 프레임의 값 그대로다. numpy view의 `strides`는 numpy대로 bytes 단위다.
 - 모든 원소가 `data` 안에 있어야 하고, 첫 원소가 원소 크기에 맞게 정렬되어 있어야 한다. 어기면 Python은 `WireError`, C++는 빈 결과와 `ok__() == false`다.
 - 받는 dtype은 정수와 부호 없는 정수 8~64-bit, float 16, 32, 64-bit, complex 64, 128-bit, bool 8-bit, bfloat16, float8 계열이다.
 - `Builder`는 `data`를 64 B 경계에 정렬한다.

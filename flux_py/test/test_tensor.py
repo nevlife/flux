@@ -90,6 +90,8 @@ int main(int, char ** argv)
     std::cout << +t.dtype.code << ' ' << +t.dtype.bits << " |";
     for (const std::int64_t s : t.shape) std::cout << ' ' << s;
     std::cout << " |";
+    for (const std::int64_t s : t.strides) std::cout << ' ' << s;
+    std::cout << " |";
     if (const auto * p = t.as<float>()) dump(t, p);
     if (const auto * p = t.as<std::int64_t>()) dump(t, p);
     if (t.dtype.code == flux::wire::kDlBfloat || t.as<std::uint16_t>() != nullptr) {
@@ -266,6 +268,17 @@ def test_bfloat16_goes_through_dlpack_and_raw_bits(node, mod):
         assert got.data_ptr() == t.bits.ctypes.data
 
 
+def test_a_tensor_gives_its_strides_in_elements_as_cpp(node, mod):
+    """flux.wire.Tensor.strides are the frame's, in elements and empty when C-contiguous, as C++
+    Tensor::strides, which test_python_publishes_and_cpp_reads reads from the same frames."""
+    pub, sub = channel(node, mod, "bf16_strides")
+    _, v = send(pub, sub, mod, lambda b: raw(b, 4, 16, (2, 3), (12, 2), 2 * 7, 48))
+    t = v.as_tensor__()
+    assert isinstance(t, Tensor) and t.shape == (2, 3) and t.strides == (12, 2)
+    _, v = send(pub, sub, mod, lambda b: b.alloc_tensor__("bfloat16", (2,)))
+    assert v.as_tensor__().strides == ()
+
+
 def test_float8_reads_as_its_raw_bits(node, mod):
     pub, sub = channel(node, mod, "fp8")
     frame, v = send(pub, sub, mod, lambda b: b.alloc_tensor__("float8_e4m3fn", (3,)).bits.fill(7))
@@ -390,10 +403,10 @@ def test_python_publishes_and_cpp_reads(node, mod, driver):
     )
     assert r.returncode == 0, r.stderr
     assert r.stdout.splitlines() == [
-        "2 32 | 2 3 | 0 1 2 6 7 8",
-        "1 16 | 4 | 1 2 65535 0",
-        "0 64 | 1 2 | -1099511627776 1099511627776",
-        "2 32 | 2 3 | 7 9 11 19 21 23",
-        "4 16 | 2 | 16256 49184",
+        "2 32 | 2 3 | | 0 1 2 6 7 8",
+        "1 16 | 4 | | 1 2 65535 0",
+        "0 64 | 1 2 | | -1099511627776 1099511627776",
+        "2 32 | 2 3 | 12 2 | 7 9 11 19 21 23",
+        "4 16 | 2 | | 16256 49184",
         "bad",
     ]

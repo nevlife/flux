@@ -521,6 +521,7 @@ def test_a_device_field_goes_through_the_gpu_arena(node, blob):
     with torch.cuda.stream(torch.cuda.ExternalStream(loan.stream)):
         span = b.alloc_device__data(n)
         assert span.__cuda_array_interface__["data"][1] is False and span.nbytes == n
+        assert span.size == len(span) == n, "elements, as C++ DeviceSpan::size()"
         torch.from_dlpack(span).fill_(0x41)
     items = b.alloc__items(2)
     with torch.cuda.stream(torch.cuda.ExternalStream(loan.stream)):
@@ -586,6 +587,7 @@ def _cpu_fields_reach_a_gpu_reader(node, blob, name, **publisher):
         v = blob.View(f)
         span = v.data__device
         assert isinstance(span, flux.wire.DeviceSpan) and len(span) == span.nbytes == 3 << 20
+        assert span.size == len(span) and bool(span)
         cai = span.__cuda_array_interface__
         assert cai["data"][0] != 0 and cai["data"][1] is True and cai["typestr"] == "|u1"
         d = torch.from_dlpack(span)

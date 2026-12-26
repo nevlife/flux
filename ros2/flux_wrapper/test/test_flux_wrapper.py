@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 import rclpy
 from rclpy.node import Node
+from rclpy.task import Future
 from sensor_msgs.msg import Image
 from sensor_msgs.msg import Imu
 from sensor_msgs.msg import PointCloud2
@@ -173,6 +174,74 @@ def test_a_cancel_before_spin_ends_the_next_spin_only(node, with_node):
     ran = eventually(lambda: len(ticks) > seen)
     ex.cancel()
     assert s.ended() and ran, "the spin after the one it ended did not run until cancel()"
+
+
+def test_remove_node_stops_its_callbacks_on_both_paths(node):
+    """As flux_wrapper::Executor::remove_node in C++, but for rclpy: the callbacks rclpy's last
+    wait found ready before the removal may still run once, which rclcpp does not."""
+    ticks = []
+    node.create_timer(0.005, lambda: ticks.append(1))
+    ex = flux_wrapper.Executor()
+    ex.remove_node(node)  # never added: left as it is, as rclpy's; C++ throws as rclcpp's
+    ex.add_node(node)
+    s = Spinning(ex)
+    ran = eventually(lambda: ticks)
+    ex.cancel()
+    assert s.ended() and ran
+    ex.remove_node(node)
+    for most in (1, 0):
+        seen = len(ticks)
+        s = Spinning(ex)
+        time.sleep(0.1)
+        ex.cancel()
+        assert s.ended() and len(ticks) - seen <= most, "a removed node's timer ran"
+
+
+def test_spin_until_future_complete_ends_at_the_future_the_timeout_or_a_cancel(node):
+    """As C++ on both paths: the future a callback completes ends it, one done already returns at
+    once, a timeout ends it, and so does a cancel() sent before it."""
+    ex = flux_wrapper.Executor()
+    ex.add_node(node)
+    done = Future()
+    node.create_timer(0.005, lambda: None if done.done() else done.set_result(True))
+    start = time.monotonic()
+    ex.spin_until_future_complete(done, timeout_sec=5.0)
+    assert done.done() and time.monotonic() - start < 4
+    ex.spin_until_future_complete(done)
+    never = Future()
+    start = time.monotonic()
+    ex.spin_until_future_complete(never, timeout_sec=0.05)
+    assert not never.done() and time.monotonic() - start < 4
+    ex.cancel()
+    ex.spin_until_future_complete(never)
+    assert not never.done()
+
+
+def test_on_callback_wraps_each_flux_callback_and_no_ros_one(node):
+    """As C++ flux::Executor::on_callback, which flux_wrapper::Executor is in a build with flux:
+    the hook runs each callback of a flux subscription, given its frames; a ROS callback, which is
+    every callback on the ROS path, runs without it."""
+    got, hooked, done = [], [], threading.Event()
+
+    def on_image(v):
+        got.append(bytes(v.data))
+        done.set()
+
+    def hook(frames, latest, run):
+        hooked.append((len(frames), latest))
+        run()
+
+    sub = flux_wrapper.Subscription(node, Image, "hooked", on_image, 4)
+    pub = flux_wrapper.Publisher(node, Image, "hooked", 4)
+    ex = flux_wrapper.Executor()
+    with pytest.raises(ValueError):
+        ex.on_callback(None)
+    ex.on_callback(hook)
+    msg = Image(height=1, width=2, step=2, encoding="mono8", data=[5, 6])
+    run_until(node, sub, done, lambda: pub.publish(msg), ex)
+    assert got and got[0] == bytes([5, 6])
+    assert hooked if EXPECT_FLUX else not hooked
+    assert all(h == (1, 0) for h in hooked)
 
 
 def test_create_functions_take_the_cpp_order(node):

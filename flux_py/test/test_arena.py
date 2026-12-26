@@ -65,7 +65,7 @@ int main(int, char ** argv)
   for (const std::uint8_t x : view.data()) sum += x;
   std::cout << view.name() << '|' << view.data().size() << '|' << sum << '|' << view.tags(299)
             << '|' << view.items(199).label() << '|' << view.items(199).ids()[2] << '|'
-            << view.ok__() << std::endl;
+            << view.ok__() << '|' << view.size__() << '|' << view.budget__() << std::endl;
   return 0;
 }
 """
@@ -282,13 +282,17 @@ def test_a_subscription_maps_the_arena_once_not_per_message(mod):
 @needs_cxx
 def test_cpp_reads_what_python_put_in_the_arena(node, mod, driver):
     t = topic("tocpp")
-    pub = flux.Publisher(node, t, fingerprint=mod.FINGERPRINT__, slot_size=SLOT, slot_count=4)
+    pub, sub = channel(node, mod, t)
     b = mod.build__(pub)
     fill(b)
     assert b.commit__() == flux.Published.OK
+    # size__ is the frame's bytes, budget__ those and its arenas': the same in both languages.
+    v = mod.View(sub.take())
+    assert v.size__ <= SLOT < RUN < v.budget__
     out = subprocess.run([driver, "sub", t], check=True, capture_output=True, text=True).stdout
     total = int((np.arange(RUN) * 7).astype(np.uint8).sum())
-    assert out.strip() == f"from python|{RUN}|{total}|tag299|item199|199|1"
+    want = f"from python|{RUN}|{total}|tag299|item199|199|1|{v.size__}|{v.budget__}"
+    assert out.strip() == want
 
 
 @needs_cxx

@@ -48,9 +48,9 @@ public:
   // Throws std::invalid_argument for Off, a quality out of range, or a backend that cannot be
   // had (Gpu without nvJPEG).
   template <class NodeT>
-  ImageCompressor(NodeT & node, const std::string & image_topic, const Options & options)
+  ImageCompressor(NodeT & node, const std::string & topic, const Options & options)
   : DerivedTopic(
-      node, image_topic + "/compressed", options.qos, options.mirror_to_ros,
+      node, topic + "/compressed", options.qos, options.mirror_to_ros,
       check_mode(options.mode) == Compressed::OnDemand),
     quality_(check_quality(options.jpeg_quality))
   {
@@ -60,7 +60,7 @@ public:
       throw std::invalid_argument("flux_wrapper: " + error);
     }
     start(
-      node, image_topic,
+      node, topic,
       options.input == Device::Cuda && options.backend != JpegBackend::Cpu ? Device::Cuda
                                                                            : Device::Cpu);
   }
