@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -121,6 +122,15 @@ private:
     std::thread thread;
     rclcpp::CallbackGroup::SharedPtr group;
     NodeBase::WeakPtr node;
+    // Ready at the thread's exit, once its thread_locals are destroyed; the OS thread may remain.
+    std::shared_future<void> ended;
+  };
+  // Under groups_m_: a child spin() joins unlocked, which remove_node() waits for meanwhile.
+  struct Stopping
+  {
+    NodeBase::WeakPtr node;
+    std::thread::id id;
+    std::shared_future<void> ended;
   };
 
   void rescan();
@@ -131,6 +141,7 @@ private:
   void check_sync_groups();
   void fail(std::exception_ptr e);
   void stop_children();
+  void stopping(const std::vector<Child> & children);
   static void join(std::vector<Child> & children);
 
   // Before m_ when both are held. Never held while joining: the joined may wait for it.
@@ -138,6 +149,7 @@ private:
   bool serving_ = false;
   std::vector<NodeBase::WeakPtr> nodes_;
   std::vector<Child> children_;
+  std::vector<Stopping> stopping_;
   std::size_t spawned_ = 0;
   // Weak, so a recycled address is not taken for a group already served.
   std::map<const rclcpp::CallbackGroup *, rclcpp::CallbackGroup::WeakPtr> claimed_;

@@ -249,7 +249,7 @@ def test_frames_reach_a_group_beside_a_busy_node_thread(node):
         stdout=subprocess.PIPE,
         text=True,
     )
-    assert p.stdout.readline() == "ready\n"
+    assert "ready\n" in iter(p.stdout.readline, "")  # the middleware may log to stdout first
     got = []
     sub = flux.Subscription(
         node, name, callback=lambda v: got.append(1), qos=flux.QoS(depth=8, max_borrow=4)
@@ -497,6 +497,54 @@ def test_remove_node_joins_the_nodes_thread_and_leaves_the_groups(node):
     assert s.stop() is None
     other.destroy_node()
     never.destroy_node()
+
+
+def test_remove_node_while_spin_stops_waits_for_the_nodes_thread(node):
+    # spin() takes the threads off its table before it joins them; remove_node() meanwhile still
+    # returns only once the node's thread has ended.
+    other = Node("flux_part_stopping")
+    release = threading.Event()
+    held, first = [], []
+
+    def hold():
+        held.append(threading.current_thread())
+        release.wait(30)
+
+    other.create_timer(0.001, hold)
+    node.create_timer(0.001, lambda: first.append(threading.current_thread()))
+    ex = flux.PartitionedExecutor()
+    ex.add_node(node)
+    ex.add_node(other)
+    s = Spinning(ex)
+    calling, removed, alive_on_return = threading.Event(), threading.Event(), []
+
+    def remove():
+        calling.set()
+        ex.remove_node(other)
+        alive_on_return.append(held[0].is_alive())
+        removed.set()
+
+    try:
+        assert eventually(lambda: held and first)
+        ex.cancel()
+        # Cancelled only once spin() took every thread off its table.
+        assert eventually(lambda: not first[0].is_alive()), "spin() did not stop"
+        remover = threading.Thread(target=remove, daemon=True)
+        remover.start()
+        assert calling.wait(3.0), "the remover did not start"
+        # Not returning cannot be waited for: the call gets this long to return early.
+        removed.wait(0.2)
+        release.set()
+        remover.join(20.0)
+        if remover.is_alive():
+            # The threads it waits for cannot be ended here, nor this process left normally.
+            print("remove_node() did not return within 20 s", file=sys.stderr, flush=True)
+            os._exit(1)
+    finally:
+        release.set()
+        assert s.stop() is None
+        other.destroy_node()
+    assert alive_on_return == [False], "remove_node returned while the node's thread ran a callback"
 
 
 def wakeups(tid):

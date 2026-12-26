@@ -809,6 +809,9 @@ class PartitionedExecutor:
         self._lock = threading.Lock()
         # Under _lock: {id(node): its thread} while spin() serves, None otherwise.
         self._node_threads = None
+        # Under _lock: the node threads spin() joins once it stopped serving, which remove_node()
+        # waits for meanwhile.
+        self._stopping = {}
         self._spawned = 0
         self._wake = threading.Event()
         self._ended = threading.Event()
@@ -849,17 +852,22 @@ class PartitionedExecutor:
         never added is left as it is, as by rclpy's. The group threads go on, since an rclpy group
         belongs to no node. Not from the node's own thread: UsageError."""
         with self._lock:
-            thread = (self._node_threads or {}).get(id(node))
+            serving = self._node_threads is not None
+            thread = (self._node_threads if serving else self._stopping).get(id(node))
             if thread is not None and thread.is_current():
                 raise UsageError("flux: remove_node() on the thread of the node it removes")
             if node in self._nodes:
                 self._nodes.remove(node)
             self._init.pop(id(node), None)
-            if thread is not None:
+            if thread is not None and serving:
                 del self._node_threads[id(node)]
-        if thread is not None:
+        if thread is None:
+            return
+        if serving:
             thread.cancel()
             thread.join()
+        else:
+            thread.wait()
 
     def on_thread_start(self, *args):
         """on_thread_start(unit, init) runs init() on the thread of `unit`, a group or a node,
@@ -959,11 +967,14 @@ class PartitionedExecutor:
         finally:
             with self._lock:
                 children = groups + list((self._node_threads or {}).values())
+                self._stopping = self._node_threads or {}
                 self._node_threads = None
             for c in children:
                 c.cancel()
             for c in children:
                 c.join()
+            with self._lock:
+                self._stopping = {}
             self._spinning = False
             self._stop = False
             _live.discard(self)
@@ -1155,8 +1166,11 @@ class _RosThread:
         self._stop = True
         self._ex.create_task(_nothing)
 
-    def join(self):
+    def wait(self):
         self._thread.join()
+
+    def join(self):
+        self.wait()
         self.release()
 
     def release(self):

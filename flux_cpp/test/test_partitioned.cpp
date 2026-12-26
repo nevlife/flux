@@ -82,6 +82,23 @@ auto tasks_named(const std::string & prefix) -> std::vector<std::string>
   return found;
 }
 
+// As a thread_local, sets `flag` once its thread has ended.
+struct OnExit
+{
+  std::atomic<bool> * flag = nullptr;
+  OnExit() = default;
+  OnExit(const OnExit &) = delete;
+  auto operator=(const OnExit &) -> OnExit & = delete;
+  OnExit(OnExit &&) = delete;
+  auto operator=(OnExit &&) -> OnExit & = delete;
+  ~OnExit()
+  {
+    if (flag != nullptr) {
+      *flag = true;
+    }
+  }
+};
+
 template <class P>
 auto eventually(P done, std::chrono::milliseconds limit = 3000ms) -> bool
 {
@@ -608,21 +625,6 @@ TEST_F(Partitioned, RemoveNodeEndsItsThreadsBeforeItReturns)
   auto g = other->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
   std::atomic<int> ticks{0};
   std::atomic<bool> exited{false};
-  struct OnExit
-  {
-    std::atomic<bool> * flag = nullptr;
-    OnExit() = default;
-    OnExit(const OnExit &) = delete;
-    auto operator=(const OnExit &) -> OnExit & = delete;
-    OnExit(OnExit &&) = delete;
-    auto operator=(OnExit &&) -> OnExit & = delete;
-    ~OnExit()
-    {
-      if (flag != nullptr) {
-        *flag = true;
-      }
-    }
-  };
   auto timer = other->create_wall_timer(
     1ms,
     [&] {
@@ -648,6 +650,74 @@ TEST_F(Partitioned, RemoveNodeEndsItsThreadsBeforeItReturns)
   ex.add_node(other);
   EXPECT_TRUE(eventually([&] { return ticks > after; }));
   EXPECT_EQ(spin.stop(), "");
+}
+
+// spin() takes the threads off its table before it joins them; remove_node() meanwhile still
+// returns only once the node's threads have ended.
+TEST_F(Partitioned, RemoveNodeWhileSpinStopsWaitsForTheNodesThreads)
+{
+  auto other = std::make_shared<rclcpp::Node>("flux_part_stopping");
+  auto g = other->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+  std::atomic<bool> in_callback{false};
+  std::atomic<bool> release{false};
+  std::atomic<bool> other_exited{false};
+  auto held = other->create_wall_timer(
+    1ms,
+    [&] {
+      thread_local OnExit mark;
+      mark.flag = &other_exited;
+      in_callback = true;
+      while (!release) {
+        std::this_thread::sleep_for(1ms);
+      }
+    },
+    g);
+  std::atomic<int> ticks{0};
+  std::atomic<bool> first_exited{false};
+  auto tick = node_->create_wall_timer(1ms, [&] {
+    thread_local OnExit mark;
+    mark.flag = &first_exited;
+    ++ticks;
+  });
+  flux::PartitionedExecutor ex;
+  ex.add_node(node_);
+  ex.add_node(other);
+  auto spin = std::async(std::launch::async, [&] { ex.spin(); });
+  // Destroyed ahead of `spin`, whose destructor waits for spin() to return.
+  const std::shared_ptr<void> unblock(nullptr, [&](void *) {
+    release = true;
+    ex.cancel();
+  });
+  ASSERT_TRUE(eventually([&] { return in_callback && ticks > 0; }));
+  ex.cancel();
+  // Cancelled only once spin() took every thread off its table.
+  ASSERT_TRUE(eventually([&] { return first_exited.load(); })) << "spin() did not stop";
+  std::atomic<bool> calling{false};
+  std::atomic<bool> removed{false};
+  bool exited_on_return = false;
+  auto remover = std::async(std::launch::async, [&] {
+    calling = true;
+    ex.remove_node(other);
+    exited_on_return = other_exited;
+    removed = true;
+  });
+  // Destroyed ahead of `remover`, whose destructor waits for remove_node() to return.
+  const std::shared_ptr<void> let_go(nullptr, [&](void *) { release = true; });
+  // A future's destructor waits too: a hung one ends the process, not the test.
+  const auto returns = [](std::future<void> & f, const char * what) {
+    if (f.wait_for(20s) != std::future_status::ready) {
+      std::cerr << what << " did not return within 20 s\n";
+      std::_Exit(1);
+    }
+    f.get();
+  };
+  ASSERT_TRUE(eventually([&] { return calling.load(); })) << "the remover did not start";
+  // Not returning cannot be waited for: the call gets this long to return early.
+  static_cast<void>(eventually([&] { return removed.load(); }, 200ms));
+  release = true;
+  returns(remover, "remove_node()");
+  returns(spin, "spin()");
+  EXPECT_TRUE(exited_on_return) << "remove_node returned while the node's thread ran a callback";
 }
 
 TEST_F(Partitioned, AGroupAnotherExecutorServesIsLeftToIt)

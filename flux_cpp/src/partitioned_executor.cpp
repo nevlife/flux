@@ -81,6 +81,7 @@ void PartitionedExecutor::add_node(const NodeBase::SharedPtr & node)
 void PartitionedExecutor::remove_node(const NodeBase::SharedPtr & node)
 {
   std::vector<Child> gone;
+  std::vector<std::shared_future<void>> ending;
   std::vector<const rclcpp::CallbackGroup *> groups;
   {
     const std::lock_guard<std::mutex> lk(groups_m_);
@@ -100,6 +101,12 @@ void PartitionedExecutor::remove_node(const NodeBase::SharedPtr & node)
       gone.push_back(std::move(*it));
       it = children_.erase(it);
     }
+    // Being joined by spin(); a thread does not wait for itself.
+    for (const Stopping & c : stopping_) {
+      if (c.id != std::this_thread::get_id() && c.node.lock() == node) {
+        ending.push_back(c.ended);
+      }
+    }
     for (const rclcpp::CallbackGroup * group : groups) {
       claimed_.erase(group);
     }
@@ -114,6 +121,9 @@ void PartitionedExecutor::remove_node(const NodeBase::SharedPtr & node)
     }
   }
   join(gone);
+  for (const auto & e : ending) {
+    e.wait();
+  }
 }
 
 void PartitionedExecutor::on_thread_start(
@@ -273,8 +283,18 @@ void PartitionedExecutor::stop_children()
     serving_ = false;
     all.swap(children_);
     claimed_.clear();
+    stopping(all);
   }
   join(all);
+  const std::lock_guard<std::mutex> lk(groups_m_);
+  stopping_.clear();
+}
+
+void PartitionedExecutor::stopping(const std::vector<Child> & children)
+{
+  for (const Child & c : children) {
+    stopping_.push_back({c.node, c.thread.get_id(), c.ended});
+  }
 }
 
 void PartitionedExecutor::join(std::vector<Child> & children)
@@ -339,10 +359,12 @@ void PartitionedExecutor::rescan()
       gone.push_back(std::move(*it));
       it = children_.erase(it);
     }
+    stopping(gone);
   }
   join(gone);
 
   const std::lock_guard<std::mutex> lk(groups_m_);
+  stopping_.clear();
   for (auto it = claimed_.begin(); it != claimed_.end();) {
     it = it->second.expired() ? claimed_.erase(it) : std::next(it);
   }
@@ -422,10 +444,14 @@ void PartitionedExecutor::spawn(
   claimed_.emplace(group.get(), group);
 
   Executor * raw = ex.get();
+  std::promise<void> ended;
+  std::shared_future<void> ended_f = ended.get_future().share();
   // Named on the thread itself, ahead of the hooks: a hook may rename it.
   std::thread t([this, raw, init = std::move(init), any = std::move(any), make = std::move(make),
                  name = "flux-g" + std::to_string(spawned_++), weak_node = NodeBase::WeakPtr(node),
-                 weak_group = rclcpp::CallbackGroup::WeakPtr(group)] {
+                 weak_group = rclcpp::CallbackGroup::WeakPtr(group),
+                 ended = std::move(ended)]() mutable {
+    ended.set_value_at_thread_exit();
     pthread_setname_np(pthread_self(), name.c_str());
     try {
       // Not held while spinning: the thread ends once this executor is the group's last owner.
@@ -449,7 +475,7 @@ void PartitionedExecutor::spawn(
       fail(std::current_exception());
     }
   });
-  children_.push_back({std::move(ex), std::move(t), group, node});
+  children_.push_back({std::move(ex), std::move(t), group, node, std::move(ended_f)});
 }
 
 }  // namespace flux
