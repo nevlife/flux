@@ -720,6 +720,63 @@ TEST_F(WrapperTest, HeldViewsOutliveTheirCallback)
   }
 }
 
+// Kept Views still read their frame once their executor and subscription are gone, and give its
+// slot back when let go. Another subscription of this process keeps the subscriber number, so a
+// borrow left behind would leave the four slots too few for three more kept Views.
+TEST_F(WrapperTest, HeldViewsOutliveTheirSubscription)
+{
+  flux_wrapper::PublisherOptions options;
+  options.slot_count = 4;
+  flux_wrapper::Publisher<Image> pub(*node_, "outlive", rclcpp::QoS(4), options);
+  // In a group no executor serves: it takes nothing, so the four slots are the other's.
+  flux_wrapper::SubscriptionOptions keeper_options;
+  keeper_options.max_borrow = 1;
+  keeper_options.callback_group =
+    node_->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive, false);
+  const flux_wrapper::Subscription<Image> keeper(
+    *node_, "outlive", rclcpp::QoS(4), [](const flux_wrapper::View<Image> &) {}, keeper_options);
+  flux_wrapper::SubscriptionOptions sub_options;
+  sub_options.max_borrow = 3;
+  std::vector<std::shared_ptr<const flux_wrapper::View<Image>>> kept;
+  std::vector<Image> seen;
+  std::atomic<bool> done{false};
+  const auto hold = [&](std::shared_ptr<const flux_wrapper::View<Image>> v) {
+    if (kept.size() < 3) {
+      seen.push_back(capture(*v));
+      kept.push_back(std::move(v));
+    }
+    done = kept.size() == 3;
+  };
+  std::int32_t sec = 0;
+  int refused = 0;
+  const auto publish = [&] {
+    ++sec;
+    if (!pub.publish(image(sec, std::vector<std::uint8_t>(6, static_cast<std::uint8_t>(sec))))) {
+      ++refused;
+    }
+  };
+  {
+    const flux_wrapper::Subscription<Image> sub(
+      *node_, "outlive", rclcpp::QoS(4), hold, sub_options);
+    run_until(done, publish);
+  }
+  ASSERT_TRUE(done);
+  for (int i = 0; i < 8; ++i) {
+    publish();
+  }
+  for (std::size_t i = 0; i < kept.size(); ++i) {
+    EXPECT_EQ(capture(*kept[i]), seen[i]);
+  }
+  kept.clear();
+  done = false;
+  const flux_wrapper::Subscription<Image> again(
+    *node_, "outlive", rclcpp::QoS(4), hold, sub_options);
+  run_until(done, publish);
+  EXPECT_TRUE(done) << "three Views could not be kept again";
+  publish();
+  EXPECT_EQ(refused, 0);
+}
+
 TEST_F(WrapperTest, APublisherWithNoMoreSlotsThanMaxBorrowIsRefused)
 {
   const auto ignore = [](const flux_wrapper::View<Image> &) {};
@@ -747,6 +804,27 @@ TEST_F(WrapperTest, APublisherWithNoMoreSlotsThanMaxBorrowIsRefused)
     *node_, "few_slots", rclcpp::QoS(4), ignore, sub_options);
   EXPECT_TRUE(sub.uses_flux());
 #endif
+}
+
+// flux has no keep-all: its depth of 0 is refused over flux, and taken over ROS.
+TEST_F(WrapperTest, AKeepAllSubscriptionIsRefusedOverFlux)
+{
+  const auto ignore = [](const flux_wrapper::View<Image> &) {};
+  const rclcpp::QoS all{rclcpp::KeepAll()};
+  ASSERT_EQ(all.depth(), 0U);
+#ifdef USE_FLUX_ENABLED
+  if (expect_flux()) {
+    try {
+      const flux_wrapper::Subscription<Image> sub(*node_, "keep_all", all, ignore);
+      FAIL() << "a keep-all subscription was made over flux";
+    } catch (const flux::Error & e) {
+      EXPECT_EQ(e.status(), flux::Status::InvalidArgument);
+    }
+    return;
+  }
+#endif
+  const flux_wrapper::Subscription<Image> sub(*node_, "keep_all", all, ignore);
+  EXPECT_FALSE(sub.uses_flux());
 }
 
 // Written through a device buffer from host and from device memory, read by a host subscription:

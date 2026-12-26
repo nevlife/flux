@@ -451,6 +451,31 @@ fn subscriptions_of_one_process_share_one_mapping() {
     assert_eq!(first.take().unwrap().data(), b"two");
 }
 
+/// Views that outlive their subscription keep its number and their slots, and give both back once
+/// let go, while the publisher stays up. Another subscription of this process keeps the number, so
+/// then only the releases can give the slots back.
+#[test]
+fn views_outliving_their_subscription_give_their_slots_back() {
+    let _g = shared();
+    for other in [false, true] {
+        let t = Topic::new("outlive");
+        let mut p = publisher(&t, 2);
+        let mut s = subscriber(&t);
+        let other = other.then(|| subscriber(&t));
+        assert_eq!(p.publish(b"one"), Published::Ok);
+        assert_eq!(p.publish(b"two"), Published::Ok);
+        let (one, two) = take_both(&mut s);
+        drop(s);
+        assert_eq!(p.publish(b"three"), Published::Backpressure);
+        assert_eq!(p.subscriber_count(), 1);
+        assert_eq!((one.data(), two.data()), (&b"one"[..], &b"two"[..]));
+        drop((one, two));
+        assert_eq!(p.publish(b"three"), Published::Ok);
+        assert_eq!(p.publish(b"four"), Published::Ok);
+        assert_eq!(p.subscriber_count(), u32::from(other.is_some()));
+    }
+}
+
 /// A consumer further behind than the ticket index reaches (four entries for two slots) still
 /// gets the oldest frame left, here one another consumer holds.
 #[test]

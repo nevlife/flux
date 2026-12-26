@@ -62,7 +62,7 @@ HOLD = (
 def hold_the_only_place(pub, fingerprint=0):
     args = [sys.executable, "-c", HOLD, pub.signpost_name, pub.topic_name, str(fingerprint)]
     p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-    assert p.stdout.readline() == "ready\n"
+    assert "ready\n" in iter(p.stdout.readline, "")  # the middleware may log to stdout first
     return p
 
 
@@ -379,7 +379,7 @@ def test_sigterm_ends_a_spin(kind):
         stdout=subprocess.PIPE,
         text=True,
     )
-    assert p.stdout.readline() == "ready\n"
+    assert "ready\n" in iter(p.stdout.readline, "")  # the middleware may log to stdout first
     time.sleep(0.5)
     p.send_signal(signal.SIGTERM)
     sent = time.monotonic()
@@ -429,7 +429,7 @@ def test_frames_reach_a_spin_whose_ros_side_is_busy(node, ros_executor):
         stdout=subprocess.PIPE,
         text=True,
     )
-    assert p.stdout.readline() == "ready\n"
+    assert "ready\n" in iter(p.stdout.readline, "")  # the middleware may log to stdout first
     got = []
     ex = flux.Executor(ros_executor())
 

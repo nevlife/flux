@@ -1,4 +1,5 @@
 import ctypes
+import gc
 import glob
 import os
 import struct
@@ -14,6 +15,7 @@ import numpy as np
 import pytest
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import qos_profile_system_default
 from rclpy.task import Future
 from sensor_msgs.msg import Image
 from sensor_msgs.msg import Imu
@@ -1432,6 +1434,60 @@ def test_four_decoding_subscriptions_share_one_encode(node):
     assert done.is_set()
     assert 3 <= compressor.encoded <= sent[0]
     compressor.close()
+
+
+def test_held_views_outlive_their_subscription(node):
+    # Kept Views still read their frame once their executor and subscription are gone, and give
+    # its slot back when let go. Another subscription of this process keeps the subscriber number,
+    # so a borrow left behind would leave the four slots too few for three more kept Views.
+    pub = flux_wrapper.Publisher(node, Image, "py_outlive", 4, slot_count=4)
+    # Given to no executor: it takes nothing, so the four slots are the other's.
+    keeper = flux_wrapper.Subscription(node, Image, "py_outlive", lambda v: None, 4, max_borrow=1)
+    kept, seen, refused, done = [], [], [], threading.Event()
+    sec = [0]
+
+    def hold(v):
+        if len(kept) < 3:
+            kept.append(v)
+            seen.append((v.header.stamp.sec, bytes(v.data)))
+        if len(kept) == 3:
+            done.set()
+
+    def publish():
+        sec[0] += 1
+        # image() takes up to 250.
+        if not pub.publish(image(sec[0] % 250)):
+            refused.append(sec[0])
+
+    sub = flux_wrapper.Subscription(node, Image, "py_outlive", hold, 4, max_borrow=3)
+    run_until(node, sub, done, publish)
+    del sub
+    gc.collect()
+    assert done.is_set()
+    for _ in range(8):
+        publish()
+    assert [(v.header.stamp.sec, bytes(v.data)) for v in kept] == seen
+    kept.clear()
+    gc.collect()
+    done.clear()
+    again = flux_wrapper.Subscription(node, Image, "py_outlive", hold, 4, max_borrow=3)
+    run_until(node, again, done, publish)
+    assert done.is_set(), "three Views could not be kept again"
+    publish()
+    assert refused == []
+    del keeper
+
+
+def test_a_subscription_of_depth_0_is_refused_over_flux(node):
+    # flux has no keep-all; rclpy's system default profile has depth 0, which ROS takes.
+    qos = qos_profile_system_default
+    assert qos.depth == 0
+    if EXPECT_FLUX:
+        with pytest.raises(ValueError):
+            flux_wrapper.Subscription(node, Image, "py_depth0", lambda v: None, qos)
+    else:
+        sub = flux_wrapper.Subscription(node, Image, "py_depth0", lambda v: None, qos)
+        assert not sub.uses_flux
 
 
 def test_a_held_decoded_view_is_not_written_over(node):

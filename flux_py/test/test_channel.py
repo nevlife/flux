@@ -120,6 +120,35 @@ def test_a_held_view_holds_its_slot_until_collected(node):
     assert pub.publish(b"c")
 
 
+@pytest.mark.parametrize(
+    ("what", "hold"),
+    [("array", lambda f: f.array), ("dlpack", np.from_dlpack), ("aux", flux.aux)],
+)
+def test_an_array_outliving_its_subscription_holds_its_slot_until_collected(node, what, hold):
+    # Another subscription of this process keeps the subscriber number, so only the release of
+    # the frame can give its slot back.
+    name = topic(f"outlive_{what}")
+    pub = flux.Publisher(node, name, slot_size=64, slot_count=2, aux_size=8)
+    keeper = flux.Subscription(node, name, qos=flux.QoS(depth=2))
+    sub = flux.Subscription(node, name, qos=flux.QoS(depth=2, max_borrow=2))
+    for data in (b"ab", b"cd"):
+        loan = pub.loan((2,), "u1")
+        loan.aux[:2] = np.frombuffer(data, np.uint8)
+        loan.aux_len = 2
+        loan.array[:] = list(data)
+        assert loan.commit()
+    held = [hold(sub.take()), hold(sub.take())]
+    del sub
+    gc.collect()
+    assert pub.publish(b"x") == flux.Published.BACKPRESSURE
+    assert [bytes(np.asarray(h)) for h in held] == [b"ab", b"cd"]
+    del held
+    gc.collect()
+    assert pub.publish(b"x")
+    assert pub.publish(b"y")
+    del keeper
+
+
 def test_a_loan_publishes_only_on_commit_and_seals_its_arrays(node):
     pub = flux.Publisher(node, topic("loan"), slot_size=64, slot_count=2)
     sub = flux.Subscription(node, topic("loan"), qos=flux.QoS(depth=2))
@@ -437,7 +466,7 @@ def test_sigterm_ends_a_take_blocking_loop():
         "print('returned', flush=True)\n"
     )
     p = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
-    assert p.stdout.readline() == "ready\n"
+    assert "ready\n" in iter(p.stdout.readline, "")  # the middleware may log to stdout first
     time.sleep(0.2)
     p.send_signal(signal.SIGTERM)
     try:

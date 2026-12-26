@@ -370,6 +370,45 @@ TEST_F(Ros, NoFrameIsDeliveredWhileMaxBorrowFramesAreKept)
   EXPECT_EQ(text(kept.back()), "c");
 }
 
+// Frames kept past their executor, subscription, node and context give their slots back once let
+// go. Another subscription of this process keeps its subscriber number meanwhile, so only the
+// releases can give them back.
+TEST_F(Ros, FramesKeptPastTheirSubscriptionAndContextGiveTheirSlotsBack)
+{
+  flux::Publisher pub(*node_, topic("outlive"), slots(kSlot, 2));
+  flux::Subscription other(*node_, topic("outlive"), flux::QoS{}, {}, {});
+  std::vector<flux::Frame> kept;
+  std::atomic<std::size_t> got{0};
+  auto ctx = std::make_shared<rclcpp::Context>();
+  ctx->init(0, nullptr);
+  {
+    auto node = std::make_shared<rclcpp::Node>("flux_outlive", rclcpp::NodeOptions().context(ctx));
+    flux::Subscription sub(
+      *node, topic("outlive"), flux::QoS(2).max_borrow(2),
+      [&](flux::Frame && v) {
+        kept.push_back(std::move(v));
+        ++got;
+      },
+      {});
+    ex_->add(sub);
+    {
+      const Spinning spin{*ex_};
+      for (const char c : std::string("ab")) {
+        ASSERT_EQ(pub.publish(&c, 1), flux::Published::Ok);
+      }
+      ASSERT_TRUE(eventually([&] { return got == 2; }));
+    }
+    ex_.reset();
+  }
+  ctx->shutdown("test");
+  EXPECT_EQ(pub.publish("c", 1), flux::Published::Backpressure);
+  ASSERT_EQ(kept.size(), 2U);
+  EXPECT_EQ(text(kept[0]) + text(kept[1]), "ab");
+  kept.clear();
+  EXPECT_EQ(pub.publish("c", 1), flux::Published::Ok);
+  EXPECT_EQ(pub.publish("d", 1), flux::Published::Ok);
+}
+
 TEST_F(Ros, APublisherWithFewerSlotsThanRequiredIsRefused)
 {
   flux::Publisher pub(*node_, topic("few"), slots(kSlot, kSlots));

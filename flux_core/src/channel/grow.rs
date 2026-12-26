@@ -100,6 +100,22 @@ fn a_count_asked_for_has_every_slot_and_never_adds() {
     assert_eq!(p.slots_ready(), 4);
 }
 
+/// No slot is added to a count asked for: a deeper subscriber gets the newest frames the slots
+/// hold, in order, and counts the rest lost.
+#[test]
+fn a_subscriber_deeper_than_the_count_asked_for_gets_what_its_slots_hold() {
+    let n = name("deeper");
+    let mut p = publisher(&n, 4);
+    let mut s = subscriber(&n, QoS::new(20).unwrap());
+    for i in 0..30u8 {
+        assert_eq!(p.publish(&[i]), Published::Ok);
+    }
+    assert_eq!(p.slots_ready(), 4);
+    let got: Vec<u8> = std::iter::from_fn(|| s.take().map(|v| v.data()[0])).collect();
+    assert_eq!(got, (26..30).collect::<Vec<_>>());
+    assert_eq!(s.lost(), 26);
+}
+
 fn slot_publisher(name: &str, count: u32, max_count: u32, on_subscriber: bool) -> Channel {
     let config = crate::channel::PublisherConfig {
         alloc: crate::channel::Alloc::Slot,
@@ -167,6 +183,36 @@ fn a_slot_publisher_with_every_slot_held_gets_one_more_off_its_loan() {
     assert_eq!(p.publish(&[8]), Published::Backpressure);
     std::thread::sleep(std::time::Duration::from_millis(50));
     assert_eq!(p.slots_ready(), 6, "max_slot_count");
+}
+
+/// A subscriber deeper than a slot publisher's limit has it add slots up to that limit and no
+/// further; every frame is taken, in order, or counted lost.
+#[test]
+fn a_subscriber_deeper_than_a_slot_publishers_limit_gets_what_its_slots_hold() {
+    let n = name("deeper_slots");
+    let mut p = slot_publisher(&n, 0, 0, false);
+    let mut s = subscriber(&n, QoS::new(100).unwrap());
+    let mut sent = 0u32;
+    assert!(soon(|| {
+        assert_eq!(p.publish(&sent.to_le_bytes()), Published::Ok);
+        sent += 1;
+        p.slots_ready() == crate::sizing::SLOT_ALLOC_MAX_SLOTS
+    }));
+    // Each claim past the limit could ask for one more.
+    for _ in 0..50 {
+        assert_eq!(p.publish(&sent.to_le_bytes()), Published::Ok);
+        sent += 1;
+    }
+    let got: Vec<u32> = std::iter::from_fn(|| {
+        s.take()
+            .map(|v| u32::from_le_bytes(v.data()[..4].try_into().unwrap()))
+    })
+    .collect();
+    assert_eq!(p.slots_ready(), crate::sizing::SLOT_ALLOC_MAX_SLOTS);
+    assert_eq!(got.len(), crate::sizing::SLOT_ALLOC_MAX_SLOTS as usize);
+    assert!(got.windows(2).all(|w| w[0] + 1 == w[1]), "{got:?}");
+    assert_eq!(got.last(), Some(&(sent - 1)));
+    assert_eq!(u64::from(sent), got.len() as u64 + s.lost());
 }
 
 /// `flux-filler`'s context switches in this process.

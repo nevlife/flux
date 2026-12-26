@@ -147,7 +147,8 @@ public:
   Executor(const Executor &) = delete;
   auto operator=(const Executor &) -> Executor & = delete;
 
-  // Not owned: `src` outlives the executor. Equal priorities take turns. Not while spinning.
+  // Not owned: called by add(), spin(), dispatch(), wait_for_work() and ready(), which `src`
+  // outlives; never by the destructor. Equal priorities take turns. Not while spinning.
   void add(Source & src, std::int32_t priority = 0)
   {
     st_->entries.push_back(std::make_unique<Entry>(Entry{&src, st_.get()}));
