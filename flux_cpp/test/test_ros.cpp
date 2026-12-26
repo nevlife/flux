@@ -1813,14 +1813,18 @@ TEST_F(Ros, ARosTimeTimerFollowsTheRosClock)
   auto timer = rclcpp::create_timer(node_, clock, 50ms, [&] { ++ticks; });
   ex_->add_node(node_);
   const Spinning spin{*ex_};
-  // As /clock in 10 ms steps, a period at a time: the timer runs once each period comes due, and
-  // without the clock's jump an idle spin would never look at it.
+  // As /clock in 10 ms steps: the timer runs once each 50 ms of ROS time comes due, and without
+  // the clock's jump an idle spin would never look at it. The clock keeps stepping, as /clock
+  // does: a step that came before the spin waited is followed by one that comes after.
+  const rcl_time_point_value_t start = now;
   for (int i = 0; i < 20; ++i) {
-    for (int step = 0; step < 5; ++step) {
+    const bool ran = eventually([&] {
       now += 10'000'000;
       set(now);
-    }
-    ASSERT_TRUE(eventually([&] { return ticks.load() > i; })) << "period " << i;
+      return ticks.load() > i;
+    });
+    ASSERT_TRUE(ran) << "period " << i;
+    ASSERT_LE(ticks.load(), (now - start) / 50'000'000) << "the timer ran ahead of the ROS clock";
   }
 }
 
