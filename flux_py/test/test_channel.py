@@ -125,20 +125,16 @@ def test_a_held_view_holds_its_slot_until_collected(node):
     del keeper
 
 
+def _from_dlpack(f):
+    # NumPy before 2 imports no read-only DLPack array: there the frame's own array stands in.
+    if np.lib.NumpyVersion(np.__version__) >= "2.0.0":
+        return np.from_dlpack(f)
+    return f.array
+
+
 @pytest.mark.parametrize(
     ("what", "hold"),
-    [
-        ("array", lambda f: f.array),
-        pytest.param(
-            "dlpack",
-            np.from_dlpack,
-            marks=pytest.mark.skipif(
-                np.lib.NumpyVersion(np.__version__) < "2.0.0",
-                reason="NumPy before 2 imports no read-only DLPack array",
-            ),
-        ),
-        ("aux", flux.aux),
-    ],
+    [("array", lambda f: f.array), ("dlpack", _from_dlpack), ("aux", flux.aux)],
 )
 def test_an_array_outliving_its_subscription_holds_its_slot_until_collected(node, what, hold):
     # Another subscription of this process keeps the subscriber number, so only the release of
