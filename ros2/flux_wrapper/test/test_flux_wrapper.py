@@ -109,6 +109,72 @@ def test_run_switch_picks_the_path(node):
     assert pub.uses_flux == EXPECT_FLUX
 
 
+def eventually(done, limit=5.0):
+    end = time.monotonic() + limit
+    while not done() and time.monotonic() < end:
+        time.sleep(0.005)
+    return done()
+
+
+class Spinning:
+    """ex.spin() on a thread; ended() waits up to 5 s for it and reraises what it raised."""
+
+    def __init__(self, ex):
+        self.error = None
+        self.thread = threading.Thread(target=self._run, args=(ex,))
+        self.thread.start()
+
+    def _run(self, ex):
+        try:
+            ex.spin()
+        except BaseException as e:  # noqa: B036 reraised by ended()
+            self.error = e
+
+    def ended(self):
+        self.thread.join(5)
+        if self.error is not None:
+            raise self.error
+        return not self.thread.is_alive()
+
+
+def test_cancel_ends_a_spin_and_the_executor_spins_again(node):
+    """On both paths, as flux.Executor and C++: cancel() from another thread ends this spin only."""
+    ticks = []
+    node.create_timer(0.005, lambda: ticks.append(1))
+    ex = flux_wrapper.Executor()
+    ex.add_node(node)
+    for spin in range(2):
+        seen = len(ticks)
+        s = Spinning(ex)
+        ran = eventually(lambda: len(ticks) > seen)
+        ex.cancel()
+        assert s.ended(), f"spin {spin}: cancel() did not end it"
+        assert ran, f"spin {spin} ran no callback"
+
+
+@pytest.mark.parametrize("with_node", [False, True])
+def test_a_cancel_before_spin_ends_the_next_spin_only(node, with_node):
+    ticks = []
+    ex = flux_wrapper.Executor()
+    if with_node:
+        node.create_timer(0.005, lambda: ticks.append(1))
+        ex.add_node(node)
+    ex.cancel()
+    s = Spinning(ex)
+    held = s.ended()
+    if not held:
+        ex.cancel()
+        s.ended()
+    assert held, "the cancel() before spin() was dropped"
+    if not with_node:
+        return
+    seen = len(ticks)
+    s = Spinning(ex)
+    ran = eventually(lambda: len(ticks) > seen)
+    ex.cancel()
+    assert s.ended() and ran, "the spin after the one it ended did not run until cancel()"
+
+
 def test_create_functions_take_the_cpp_order(node):
     got, done = [], threading.Event()
 

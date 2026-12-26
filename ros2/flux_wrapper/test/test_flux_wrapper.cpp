@@ -378,6 +378,26 @@ TEST_F(WrapperTest, RunSwitchPicksThePath)
   EXPECT_EQ(pub.uses_flux(), expect_flux());
 }
 
+TEST_F(WrapperTest, CancelEndsASpinAndTheExecutorSpinsAgain)
+{
+  std::atomic<int> ticks{0};
+  auto timer = node_->create_wall_timer(std::chrono::milliseconds(5), [&] { ++ticks; });
+  flux_wrapper::Executor ex;
+  ex.add_node(node_);
+  for (int spin = 0; spin < 2; ++spin) {
+    const int seen = ticks;
+    std::thread t([&ex] { ex.spin(); });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (ticks == seen && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const bool ran = ticks > seen;
+    ex.cancel();
+    t.join();
+    EXPECT_TRUE(ran) << "spin " << spin << " ran no callback";
+  }
+}
+
 TEST_F(WrapperTest, SubscriptionCountSeesASubscriber)
 {
   flux_wrapper::Publisher<Image> pub(*node_, "counted", rclcpp::QoS(1));

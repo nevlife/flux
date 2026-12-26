@@ -15,6 +15,7 @@
 * 컴포넌트 컨테이너 `flux_components`(`component_container`). 로드한 노드의 콜백 그룹마다 스레드 하나를 생성하고, 컴포넌트의 flux 구독도 처리한다
 * C++ flux 구독을 콜백 그룹에 넣으면, 그 그룹을 실행하는 flux executor가 구독도 처리한다. 노드 코드에서 executor를 알 필요가 없다
 * C++ `PartitionedExecutor`에 spin 중에도 노드를 추가, 제거 가능하고, 모든 그룹 스레드에서 실행되는 훅을 지정 가능하다. 다른 executor가 이미 실행하는 그룹은 건드리지 않는다
+* Python `Executor.add_node()`도 C++처럼 spin 중에 호출 가능하다. 전에는 `flux.UsageError`였다. flux 구독만 실행하던 spin은 그때부터 rclpy executor로 실행된다
 * Python `PartitionedExecutor`도 spin 중에 노드를 추가, 제거 가능하다. 전에는 spin 중의 `add_node()`가 `flux.UsageError`였다. `remove_node()`는 노드의 스레드만 멈추고 그룹 스레드는 그대로 둔다. rclpy 콜백 그룹은 노드에 속하지 않기 때문이다
 * `flux` 명령의 bash Tab 자동완성. 하위 명령과 이 호스트에 보이는 채널 이름을 채운다
 * 외장 GPU에서 CPU와 GPU의 네 조합을 모두 받는다. GPU 메모리 채널의 CPU 구독과 호스트 메모리 채널의 GPU 구독은 구독자가 take마다 한 번 복사한다. GPU 메모리 채널의 `publish(호스트 배열)`은 슬롯으로 복사해 발행한다. 전에는 각각 `MISMATCH`, `INVALID_ARGUMENT`, `WrongDevice`였다
@@ -67,6 +68,10 @@
 
 ### 버그 수정
 
+* Python `Executor.spin_until_future_complete(future, timeout_sec=0)`이 노드가 있으면 준비된 콜백을 하나도 실행하지 않았다. 이제 C++와 rclpy처럼 준비된 일을 한 번 처리한 뒤에 시간 제한을 본다
+* Python `Executor.spin_until_future_complete()`에 이미 완료된 future를 주면, 노드가 있을 때 그 전에 호출한 `cancel()`을 지웠다. 이제 C++처럼 spin하지 않고 반환하고, `cancel()`은 다음 spin을 끝낸다
+* Python `flux_wrapper.Executor.cancel()`이 ROS 경로에서 rclpy executor를 shutdown해서, 그 뒤의 `spin()`은 노드 없이 바로 끝났고 노드를 추가하기 전에 부르면 `AttributeError`였다. 이제 flux 경로처럼 지금의 spin만 끝내고, spin 전에 호출하면 다음 spin을 끝낸다
+* Python `PartitionedExecutor`의 `add()`, `on_thread_start()`, `on_callback()`, `add_sync_group()`이 `spin()`의 시작과 겹치면 거절되지도 그 spin에 반영되지도 않을 수 있었다. 이제 C++처럼 확인과 등록을 spin이 시작할 때 잡는 lock 아래에서 한다
 * Python `PartitionedExecutor`의 그룹 스레드가 노드 스레드보다 먼저 시작한다. 전에는 노드 스레드가 먼저 떠서, 노드의 콜백이 쉬지 않고 도는 프로세스에서는 그룹 스레드가 시작하지 못한 채 몇 초에서 20초까지 밀렸고 그동안 온 프레임을 놓쳤다. Fast DDS에서 일어났다.
 * 한 발행자의 loan 둘을 두 스레드가 동시에 commit하고 먼저 시작한 commit이 나중에 끝나면, 나중 프레임이 다음 commit까지 어느 구독자에게도 보이지 않았다. 마지막 프레임이면 끝내 전달되지 않았다. 이제 commit이 끝나는 순서와 상관없이 가장 새 프레임이 보인다
 * 발행자가 재시작한 직후, 바로 앞의 take에서 프레임을 받은 구독자의 첫 take가 옛 발행자를 읽어 빈 결과를 냈다. `take_blocking`은 이미 와 있는 프레임을 두고 약 100 ms를 기다렸고, executor는 다음 tick에서야 새 발행자를 따라갔다. 이제 take마다 재시작을 확인한다
@@ -341,3 +346,12 @@
     ```
 
 23. Linux 5.16 이상(`futex_waitv`)을 요구한다. 그보다 오래된 커널에서는 구독마다 대기 스레드를 두는 방식으로 동작했지만, 이제 executor 생성이 `Unsupported`(C `FLUX_UNSUPPORTED`, C++ `flux::Error`, Python `flux.Error`)로 실패하고 메시지가 "Linux 5.16 or later"를 적는다. 환경 변수 `FLUX_DISABLE_FUTEX_WAITV`도 읽지 않는다. 커널 5.15 이하인 JetPack 5와 6의 Jetson Orin은 지원하지 않는다. 커널을 5.16 이상으로 올린다(Jetson은 JetPack 7.2).
+
+24. Python `PartitionedExecutor`가 ROS 엔티티를 Reentrant 그룹에 둔 노드를 C++처럼 거절한다(`flux.InvalidArgument`). 전에는 받아서 그 노드의 스레드 하나로 콜백을 차례로 실행했다. 그러면 같은 그룹의 다른 콜백을 기다리는 콜백은 교착한다. `create_rate()`의 타이머는 그대로 받는다. 그 엔티티는 MutuallyExclusive 그룹에 둔다.
+
+    ```python
+    # 전
+    group = ReentrantCallbackGroup()
+    # 후
+    group = MutuallyExclusiveCallbackGroup()
+    ```

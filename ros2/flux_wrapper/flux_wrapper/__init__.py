@@ -980,6 +980,7 @@ class Executor:
     def __init__(self):
         # The rclpy executor is made by the first add_node(), so it takes that node's context.
         self._ex = _flux.Executor() if use_flux() else None
+        self._stop = False
 
     def add(self, subscription):
         """A Subscription, or a flux_wrapper.message_filters.Subscriber."""
@@ -995,14 +996,33 @@ class Executor:
         self._ex.add_node(node)
 
     def spin(self):
-        self._ex.spin()
+        if use_flux():
+            self._ex.spin()
+            return
+        # rclpy's own spin() ends only at shutdown(), after which the executor has no nodes. With no
+        # node added it runs on the default context, as rclcpp's.
+        try:
+            if self._ex is None and not self._stop:
+                self._ex = SingleThreadedExecutor()
+            while not self._stop and self._ex.context.ok():
+                self._ex.spin_once()
+        finally:
+            self._stop = False
 
     def cancel(self):
-        """Ends spin(), from any thread, as flux.Executor.cancel() and rclcpp's cancel()."""
+        """Ends spin() from any thread, as flux.Executor.cancel(): held if spin() has not started,
+        and the executor spins again after it."""
         if use_flux():
             self._ex.cancel()
-        else:
-            self._ex.shutdown(timeout_sec=0)
+            return
+        self._stop = True
+        # A task, since wake() leaves spin_once() waiting.
+        if self._ex is not None:
+            self._ex.create_task(_nothing)
+
+
+def _nothing():
+    pass
 
 
 # JPEG: the C++ encoders and decoder of libflux_wrapper_jpeg, through its C functions.

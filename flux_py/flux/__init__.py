@@ -655,13 +655,16 @@ class Executor:
 
     def add_node(self, node):
         with self._lock:
-            if self._spinning:
-                raise UsageError("flux: add_node() while spinning")
-            if node not in self._nodes:
-                if self._ros is None:
-                    self._ros = SingleThreadedExecutor(context=node.context)
-                self._ros.add_node(node)
-                self._nodes.append(node)
+            if node in self._nodes:
+                return
+            made = self._ros is None
+            if made:
+                self._ros = SingleThreadedExecutor(context=node.context)
+            self._ros.add_node(node)
+            self._nodes.append(node)
+            # A spin serving flux alone moves onto the new rclpy executor.
+            if made and self._spinning:
+                self._flux.ask()
 
     def remove_node(self, node):
         """As rclpy's, at any time, and a node never added is left as it is. The flux sources given
@@ -681,6 +684,8 @@ class Executor:
     def spin_until_future_complete(self, future, timeout_sec=None):
         """As rclpy's: spin() that also ends once `future`, an rclpy Future, is done or cancelled,
         or timeout_sec seconds have passed (None or negative: no limit)."""
+        if _over(future, None):
+            return
         end = None if timeout_sec is None or timeout_sec < 0 else time.monotonic() + timeout_sec
         self._spin(future, end)
 
@@ -693,20 +698,19 @@ class Executor:
         _live.add(self)
         timer = None
         try:
-            if future is not None and future.done():
-                return
-            if self._ros is not None:
-                if future is not None:
-                    future.add_done_callback(lambda _: self._ros.create_task(_nothing))
-                self._spin_with_ros(future, end)
-            else:
+            if self._ros is None:
                 if future is not None:
                     future.add_done_callback(lambda _: self._flux.ask())
                 if end is not None:
                     timer = threading.Timer(max(0.0, end - time.monotonic()), self._flux.ask)
                     timer.daemon = True
                     timer.start()
-                self._flux.serve(functools.partial(self._running, future, end))
+                self._flux.serve(functools.partial(self._alone, future, end))
+                if self._ros is None or self._stop or not self._running(future, end):
+                    return
+            if future is not None:
+                future.add_done_callback(lambda _: self._ros.create_task(_nothing))
+            self._spin_with_ros(future, end)
         finally:
             if timer is not None:
                 timer.cancel()
@@ -717,6 +721,9 @@ class Executor:
 
     def _running(self, future, end):
         return self._contexts_ok() and not _over(future, end)
+
+    def _alone(self, future, end):
+        return self._ros is None and self._running(future, end)
 
     def cancel(self):
         """Ends spin() from any thread, callback or signal handler. Held if spin() has not
@@ -735,11 +742,14 @@ class Executor:
             threading.Thread(target=self._flux.bridge, name="flux-bridge", daemon=True),
             threading.Thread(target=self._flux.poster, args=(post,), name="flux-post", daemon=True),
         ]
-        for h in helpers:
-            h.start()
         try:
-            while not self._stop and self._ros.context.ok() and not _over(future, end):
+            # The end is looked at after a pass, as in C++. The helpers start after the first one:
+            # a task of theirs would take a ready ROS callback's place in that spin_once().
+            while not self._stop and self._ros.context.ok():
                 self._flux.dispatch_pending(_TURN_NS)
+                if helpers[0].ident is None:
+                    for h in helpers:
+                        h.start()
                 wait = _ROS_LOOK_S
                 if end is not None:
                     wait = max(0.0, min(wait, end - time.monotonic()))
@@ -754,10 +764,13 @@ class Executor:
                 if self._error is not None:
                     error, self._error = self._error, None
                     raise error
+                if _over(future, end):
+                    break
         finally:
             self._flux.close_bridge()
             for h in helpers:
-                h.join()
+                if h.ident is not None:
+                    h.join()
 
     # On the post thread. cancel() leaves the waking to it: a signal handler that took the rclpy
     # executor's task lock would deadlock if the main thread held it.
@@ -802,27 +815,32 @@ class PartitionedExecutor:
 
     def add(self, source, group, priority=0):
         """A Subscription with a callback, a flux.message_filters.Subscriber, or a Join."""
-        self._idle("add")
-        if not isinstance(group, CallbackGroup):
-            raise TypeError("flux: add() takes an rclpy CallbackGroup")
-        if isinstance(group, ReentrantCallbackGroup):
-            raise InvalidArgument("flux: a Reentrant group cannot run on one thread")
-        source = _served(source)
-        assigned = {
-            id(s) for _, entries in self._groups.values() for e, _ in entries for s in _inputs(e)
-        }
-        if any(id(s) in assigned for s in _inputs(source)):
-            raise InvalidArgument("flux: subscription assigned twice")
-        self._groups.setdefault(id(group), (group, []))[1].append((source, priority))
+        # As in C++, registrations are checked and made under the lock spin() starts under.
+        with self._lock:
+            self._idle("add")
+            if not isinstance(group, CallbackGroup):
+                raise TypeError("flux: add() takes an rclpy CallbackGroup")
+            if isinstance(group, ReentrantCallbackGroup):
+                raise InvalidArgument("flux: a Reentrant group cannot run on one thread")
+            source = _served(source)
+            assigned = {
+                id(s)
+                for _, entries in self._groups.values()
+                for e, _ in entries
+                for s in _inputs(e)
+            }
+            if any(id(s) in assigned for s in _inputs(source)):
+                raise InvalidArgument("flux: subscription assigned twice")
+            self._groups.setdefault(id(group), (group, []))[1].append((source, priority))
 
     def add_node(self, node):
         """While spinning too: returns with the node's thread started, or raises with none started,
-        as for a node with a ROS entity in a group given flux sources."""
+        as for a node with a ROS entity in a group given flux sources or in a Reentrant group."""
         with self._lock:
             if node in self._nodes:
                 return
             if self._node_threads is not None:
-                self._check_flux_only([node])
+                self._check_nodes([node])
                 self._spawn(node)
             self._nodes.append(node)
 
@@ -848,18 +866,19 @@ class PartitionedExecutor:
         before it serves. on_thread_start(init) runs init(node, group) on every thread, ahead of
         that: (None, group) on a group's thread and (node, None) on a node's, since an rclpy group
         belongs to no node. Not while spinning; one of each."""
-        self._idle("on_thread_start")
-        if len(args) == 1:
-            self._any_init = _hook_for_every(
-                "on_thread_start", "thread-start", self._any_init, *args
-            )
-            return
-        if len(args) != 2:
-            raise TypeError("flux: on_thread_start() takes (init) or (unit, init)")
-        unit, init = args
-        if id(unit) in self._init:
-            raise InvalidArgument("flux: this group or node already has a thread-start hook")
-        self._init[id(unit)] = (unit, init)
+        with self._lock:
+            self._idle("on_thread_start")
+            if len(args) == 1:
+                self._any_init = _hook_for_every(
+                    "on_thread_start", "thread-start", self._any_init, *args
+                )
+                return
+            if len(args) != 2:
+                raise TypeError("flux: on_thread_start() takes (init) or (unit, init)")
+            unit, init = args
+            if id(unit) in self._init:
+                raise InvalidArgument("flux: this group or node already has a thread-start hook")
+            self._init[id(unit)] = (unit, init)
 
     def on_callback(self, *args):
         """on_callback(group, hook) is Executor.on_callback() for the thread of `group`, an rclpy
@@ -867,27 +886,29 @@ class PartitionedExecutor:
         asks make(None, group) on the thread of every such group without a hook of its own, ahead
         of the thread-start hooks: its hook, None for none. A node's thread runs only rclpy
         callbacks, which have no frame."""
-        self._idle("on_callback")
-        if len(args) == 1:
-            self._any_hook = _hook_for_every("on_callback", "callback", self._any_hook, *args)
-            return
-        if len(args) != 2:
-            raise TypeError("flux: on_callback() takes (make) or (group, hook)")
-        group, hook = args
-        if group is None or hook is None:
-            raise InvalidArgument("flux: on_callback() needs both")
-        if not isinstance(group, CallbackGroup):
-            raise TypeError("flux: on_callback() takes an rclpy CallbackGroup")
-        if id(group) in self._hooks:
-            raise InvalidArgument("flux: the group already has a callback hook")
-        self._hooks[id(group)] = (group, hook)
+        with self._lock:
+            self._idle("on_callback")
+            if len(args) == 1:
+                self._any_hook = _hook_for_every("on_callback", "callback", self._any_hook, *args)
+                return
+            if len(args) != 2:
+                raise TypeError("flux: on_callback() takes (make) or (group, hook)")
+            group, hook = args
+            if group is None or hook is None:
+                raise InvalidArgument("flux: on_callback() needs both")
+            if not isinstance(group, CallbackGroup):
+                raise TypeError("flux: on_callback() takes an rclpy CallbackGroup")
+            if id(group) in self._hooks:
+                raise InvalidArgument("flux: the group already has a callback hook")
+            self._hooks[id(group)] = (group, hook)
 
     def add_sync_group(self, *inputs):
         """The inputs of one synchronizer: all flux and in one group, refused otherwise."""
-        self._idle("add_sync_group")
-        if len(inputs) < 2:
-            raise InvalidArgument("flux: a synchronizer has at least two inputs")
-        self._sync.append(inputs)
+        with self._lock:
+            self._idle("add_sync_group")
+            if len(inputs) < 2:
+                raise InvalidArgument("flux: a synchronizer has at least two inputs")
+            self._sync.append(inputs)
 
     def spin(self):
         """The first error on any thread stops every thread and is raised here."""
@@ -932,7 +953,7 @@ class PartitionedExecutor:
             while not self._stop and self._failure is None and self._contexts_ok():
                 self._wake.wait(_TICK_NS / 1e9)
                 self._wake.clear()
-                self._check_flux_only(self._nodes_now())
+                self._check_nodes(self._nodes_now())
         except BaseException as e:  # noqa: B036 raised below, after the threads stop
             self._fail(e)
         finally:
@@ -1009,7 +1030,7 @@ class PartitionedExecutor:
             )
         if any(key not in self._groups for key in self._hooks):
             raise InvalidArgument("flux: a callback hook names a group no thread serves")
-        self._check_flux_only(nodes)
+        self._check_nodes(nodes)
         for inputs in self._sync:
             if not all(isinstance(i, Subscription) or hasattr(i, "subscription") for i in inputs):
                 raise InvalidArgument(
@@ -1021,12 +1042,19 @@ class PartitionedExecutor:
                     "flux: a synchronizer's inputs are in different callback groups; put them in one"
                 )
 
-    def _check_flux_only(self, nodes):
+    # Refused as in C++, but for rclpy's create_rate() timers, which only set an event.
+    def _check_nodes(self, nodes):
         kinds = ("subscriptions", "timers", "clients", "services", "guards", "waitables")
         for node in nodes:
             for kind in kinds:
                 for entity in getattr(node, kind):
-                    if id(entity.callback_group) in self._groups:
+                    group = entity.callback_group
+                    if isinstance(group, ReentrantCallbackGroup) and group is not node._rate_group:
+                        raise InvalidArgument(
+                            "flux: a Reentrant group cannot run on one thread; make it "
+                            f"MutuallyExclusive (node {node.get_fully_qualified_name()})"
+                        )
+                    if id(group) in self._groups:
                         raise InvalidArgument(
                             f"flux: a group with flux subscriptions also holds a ROS {kind[:-1]} "
                             f"of {node.get_name()}; rclpy would run it on another thread"

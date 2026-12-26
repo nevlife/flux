@@ -159,8 +159,8 @@ auto flux::create_subscription(node, topic, const QoS & qos, Callback callback,
 | 멤버 | 뜻 |
 | --- | --- |
 | `add(sub, priority = 0)` | 콜백이 있는 구독을 넣는다. 콜백이 없으면 `flux::Error`(`Status::InvalidArgument`). 구독은 executor보다 오래 살아야 하고, 다른 executor에 넣지 않는다 |
-| `add_node(node)` | rclcpp와 같다. 노드에 나중에 생긴 엔티티와, 콜백 그룹에 넣은 flux 구독([컴포넌트 컨테이너](#컴포넌트-컨테이너))도 찾는다 |
-| `spin()`, `spin_until_future_complete()` | `cancel()`, context 종료(Ctrl-C), 콜백 예외 중 하나가 일어날 때까지 실행한다 |
+| `add_node(node)` | rclcpp와 같다. spin 중에도 호출 가능하다. 노드에 나중에 생긴 엔티티와, 콜백 그룹에 넣은 flux 구독([컴포넌트 컨테이너](#컴포넌트-컨테이너))도 찾는다 |
+| `spin()`, `spin_until_future_complete()` | `cancel()`, context 종료(Ctrl-C), 콜백 예외 중 하나가 일어날 때까지 실행한다. `spin_until_future_complete()`의 timeout은 준비된 일을 한 번 처리한 뒤에 보므로, rclcpp처럼 timeout 0도 준비된 콜백을 실행한다. 이미 완료된 future면 spin하지 않고 `SUCCESS`를 반환하고, 그 전에 호출한 `cancel()`은 다음 spin까지 남는다 |
 | `cancel()` | 어느 스레드에서든 spin을 끝낸다. spin 전에 호출하면 다음 spin이 바로 끝난다 |
 | `spin_once()`, `spin_some()`, `spin_all()` | `flux::Error`(`Status::Unsupported`)를 던진다. rclcpp wait set 기준으로 처리량을 정해 flux 구독을 건너뛰기 때문이다. `rclcpp::Executor &`로 받는 코드에 넘길 때도 같으므로, 그 코드가 이 셋을 부르지 않는지 확인한다 |
 
@@ -374,7 +374,7 @@ ex.spin();
 | `spin()` | 어느 스레드에서든 첫 오류가 발생하면 모든 스레드를 멈추고 그 오류를 다시 던진다 |
 | `cancel()` | 어느 스레드에서든, signal handler에서도 호출 가능하다 |
 
-- Reentrant 그룹은 거절한다. 한 스레드로는 콜백을 동시에 실행 불가능하기 때문이다.
+- Reentrant 그룹은 거절한다(`flux::Error`, `Status::InvalidArgument`). `spin()`이 시작할 때, spin 중의 `add_node()`, spin 중에 그런 그룹이 생긴 때다. 마지막 경우는 `spin()`이 그 오류로 끝난다. 한 스레드로는 콜백을 동시에 실행 불가능하기 때문이다.
 - executor에 자동으로 추가되지 않는 그룹(`automatically_add_to_executor_with_node = false`)은 구독을 배정받은 경우에만 스레드를 받는다.
 - 다른 executor가 실행 중인 그룹은 rclcpp의 `add_node`처럼 건드리지 않는다. 다만 그 그룹에 `add()`로 구독을 배정했으면 `spin()`이 거절한다.
 - 훅의 예외는 콜백의 예외와 같이 모든 스레드를 멈추고 `spin()`에서 다시 던진다.

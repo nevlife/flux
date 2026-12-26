@@ -961,6 +961,89 @@ def test_a_future_done_after_its_spin_ended_does_not_end_the_next_spin(node):
     t.join()
 
 
+@pytest.mark.parametrize("with_node", [False, True])
+def test_a_zero_timeout_future_spin_runs_the_ready_work_first(node, with_node):
+    """As flux::Executor and rclpy: the timeout is looked at after one pass."""
+    pub = flux.Publisher(node, topic(f"zero{with_node:d}"), **SMALL)
+    got = []
+    ex = flux.Executor()
+    ex.add(flux.Subscription(node, pub.topic_name, callback=lambda v: got.append(bytes(v))))
+    ticks = []
+    other = Node("flux_exec_zero")
+    timer = other.create_timer(0.001, lambda: ticks.append(1))
+    if with_node:
+        ex.add_node(other)
+        assert eventually_true(lambda: timer.time_until_next_call() <= 0), (
+            "the timer never came due"
+        )
+    pub.publish(b"x")
+    ex.spin_until_future_complete(Future(), timeout_sec=0)
+    other.destroy_node()
+    assert got == [b"x"], "the ready frame did not run"
+    assert bool(ticks) == with_node, "the ready ROS timer did not run"
+
+
+@pytest.mark.parametrize("with_node", [False, True])
+def test_a_cancel_held_across_a_future_spin_that_returns_at_once_ends_the_next_spin(
+    node, with_node
+):
+    ex = flux.Executor()
+    ex.add(flux.Subscription(node, topic(f"held_done{with_node:d}"), callback=print))
+    other = Node("flux_exec_held_done")
+    if with_node:
+        ex.add_node(other)
+    ex.cancel()
+    done = Future()
+    done.set_result(1)
+    ex.spin_until_future_complete(done)
+    t = threading.Thread(target=ex.spin)
+    t.start()
+    t.join(5)
+    dropped = t.is_alive()
+    if dropped:
+        ex.cancel()
+        t.join()
+    other.destroy_node()
+    assert not dropped, "the cancel() was dropped: the next spin() ran on for 5 s"
+
+
+@pytest.mark.parametrize("with_node", [False, True])
+def test_a_node_added_while_spinning_is_served(node, with_node):
+    """As flux::Executor's add_node(), also on a spin that served flux alone until then."""
+    pub = flux.Publisher(node, topic(f"added{with_node:d}"), **SMALL)
+    got = []
+    ex = flux.Executor()
+    # bytes(): a kept Frame holds its slot, and max_borrow of them stop the delivery.
+    ex.add(flux.Subscription(node, pub.topic_name, callback=lambda v: got.append(bytes(v))))
+    first = Node("flux_exec_first")
+    first_ticks = []
+    if with_node:
+        first.create_timer(0.005, lambda: first_ticks.append(1))
+        ex.add_node(first)
+    added = Node("flux_exec_added")
+    ticks = []
+    added.create_timer(0.005, lambda: ticks.append(1))
+    t = threading.Thread(target=ex.spin)
+    t.start()
+    try:
+        assert eventually_true(lambda: pub.publish(b"a") and got), "the spin never served a frame"
+        ex.add_node(added)
+        assert eventually_true(lambda: ticks), "the node added while spinning was not served"
+        seen = len(got)
+        assert eventually_true(lambda: pub.publish(b"b") and len(got) > seen), (
+            "flux frames stopped once the node was added"
+        )
+        assert t.is_alive()
+    finally:
+        ex.cancel()
+        t.join()
+        ex.remove_node(added)
+        ex.remove_node(first)
+        added.destroy_node()
+        first.destroy_node()
+    assert bool(first_ticks) == with_node
+
+
 def test_remove_node_stops_its_ros_callbacks_while_spinning_and_keeps_the_flux_ones(node):
     other = Node("flux_exec_removed")
     ticks = []

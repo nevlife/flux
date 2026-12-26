@@ -16,6 +16,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -575,6 +576,30 @@ TEST_F(Partitioned, ANodeAddedWhileSpinningHasItsThreadsOnReturn)
   EXPECT_THROW(ex.add_node(refused), flux::Error);
   EXPECT_EQ(threads(), before + 2);
   EXPECT_EQ(spin.stop(), "");
+}
+
+TEST_F(Partitioned, AReentrantGroupMadeWhileSpinningFailsTheSpin)
+{
+  flux::PartitionedExecutor ex;
+  std::atomic<bool> serving{false};
+  ex.on_thread_start([&](const auto &, const auto &) { serving = true; });
+  ex.add_node(node_);
+  auto spin = std::async(std::launch::async, [&] { ex.spin(); });
+  ASSERT_TRUE(eventually([&] { return serving.load(); })) << "the node's group was not served";
+  auto r = node_->create_callback_group(rclcpp::CallbackGroupType::Reentrant);
+  const bool ended = spin.wait_for(3s) == std::future_status::ready;
+  if (!ended) {
+    ex.cancel();
+  }
+  std::string error;
+  try {
+    spin.get();
+  } catch (const flux::Error & e) {
+    error = e.what();
+  }
+  EXPECT_TRUE(ended) << "spin() ran on with a Reentrant group";
+  EXPECT_NE(error.find("Reentrant"), std::string::npos) << error;
+  EXPECT_NE(error.find("/flux_part_test"), std::string::npos) << error;
 }
 
 TEST_F(Partitioned, RemoveNodeEndsItsThreadsBeforeItReturns)

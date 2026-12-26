@@ -137,10 +137,10 @@ flux.create_subscription(node, topic, qos, callback, *, fingerprint=flux.NO_SCHE
 | --- | --- |
 | `Executor(rclpy_executor=None)` | 노드를 실행할 rclpy executor를 지정한다. 생략하면 첫 `add_node()`가 `SingleThreadedExecutor`를 생성한다 |
 | `add(source, priority=0)` | 콜백이 있는 `Subscription`, `flux.message_filters.Subscriber`, [`Join`](#join)을 추가한다. 콜백이 없는 구독이면 `flux.InvalidArgument` |
-| `add_node(node)` | rclpy 노드를 추가한다 |
+| `add_node(node)` | rclpy 노드를 추가한다. C++처럼 spin 중에도 호출 가능하다. flux 구독만 실행하던 spin은 그때부터 rclpy executor로 실행된다 |
 | `remove_node(node)` | rclpy의 `remove_node`와 같다. spin 중에도 호출 가능하고, 추가하지 않은 노드는 그대로 둔다. `add()`로 넣은 flux 구독은 C++처럼 계속 실행된다 |
 | `spin()` | `cancel()`, 콜백 예외, rclpy context 종료 중 하나가 일어날 때까지 실행한다 |
-| `spin_until_future_complete(future, timeout_sec=None)` | rclpy와 같은 이름과 인자다. `spin()`이 끝나는 경우와, rclpy `Future`가 완료되거나 취소된 때, `timeout_sec`초가 지난 때 끝난다. `None`이나 음수는 제한이 없다. 이미 완료된 `future`면 바로 반환한다 |
+| `spin_until_future_complete(future, timeout_sec=None)` | rclpy와 같은 이름과 인자다. `spin()`이 끝나는 경우와, rclpy `Future`가 완료되거나 취소된 때, `timeout_sec`초가 지난 때 끝난다. `None`이나 음수는 제한이 없다. 시간 제한은 준비된 일을 한 번 처리한 뒤에 보므로, `timeout_sec=0`도 준비된 콜백을 실행한다. 이미 완료되거나 취소된 `future`면 spin하지 않고 바로 반환하고, 그 전에 호출한 `cancel()`은 다음 spin까지 남는다. 셋 다 C++와 같다 |
 | `cancel()` | 어느 스레드, 콜백, signal handler에서든 spin을 끝낸다. spin 전에 호출하면 다음 `spin()`이 바로 끝난다. C++와 rclcpp의 `cancel()`과 같은 이름이다 |
 | `on_callback(hook)` | flux 콜백마다 콜백 대신 `hook(frames, latest, run)`을 부른다([아래](#콜백-감싸기)) |
 
@@ -310,7 +310,7 @@ ex.spin()
 | 멤버 | 뜻 |
 | --- | --- |
 | `add(source, group, priority=0)` | 구독, `flux.message_filters.Subscriber`, [`Join`](#join)을 그룹에 추가한다. Reentrant 그룹은 `flux.InvalidArgument`다 |
-| `add_node(node)` | 노드의 ROS 엔티티를 그 노드의 스레드에서 실행한다. spin 중에 호출하면 그 노드의 스레드가 시작된 뒤 반환한다. 노드의 ROS 엔티티가 flux 구독을 넣은 그룹에 있으면 스레드를 시작하지 않고 `flux.InvalidArgument`를 낸다 |
+| `add_node(node)` | 노드의 ROS 엔티티를 그 노드의 스레드에서 실행한다. spin 중에 호출하면 그 노드의 스레드가 시작된 뒤 반환한다. 노드의 ROS 엔티티가 flux 구독을 넣은 그룹이나 Reentrant 그룹에 있으면 스레드를 시작하지 않고 `flux.InvalidArgument`를 낸다 |
 | `remove_node(node)` | 노드의 스레드를 멈추고 join한 뒤 반환하고, 그 노드의 `on_thread_start(unit, init)` 등록을 지운다. 추가하지 않은 노드는 rclpy의 `remove_node`처럼 그대로 둔다. 그 노드의 스레드 안에서 호출하면 `flux.UsageError`다. 그룹 스레드는 계속 실행된다. rclpy 콜백 그룹은 노드에 속하지 않으므로 그룹 스레드가 어느 노드의 것인지 정해지지 않기 때문이다 |
 | `on_thread_start(unit, init)` | 그룹이나 노드의 스레드가 실행되기 전에 `init()`을 그 스레드에서 호출한다 |
 | `on_thread_start(init)` | 모든 스레드가 실행되기 전에 `init(node, group)`을 그 스레드에서 호출한다. 그룹 스레드는 `(None, group)`, 노드 스레드는 `(node, None)`을 받는다. `on_thread_start(unit, init)`의 훅보다 먼저 실행된다. 하나만 설정 가능하다 |
@@ -321,8 +321,10 @@ ex.spin()
 | `cancel()` | 어느 스레드에서든 spin을 끝낸다 |
 
 - flux 구독을 넣은 그룹에 ROS 엔티티(구독, 타이머, 서비스 등)가 있으면 `spin()`이 거절한다. rclpy executor에는 엔티티를 그룹 단위로 넣는 것이 불가능해서, 그 엔티티가 노드의 스레드에서 실행되어 그룹의 상호 배제가 깨지기 때문이다.
+- 노드의 ROS 엔티티가 Reentrant 그룹에 있으면 C++처럼 거절한다(`flux.InvalidArgument`). `spin()`이 시작할 때, spin 중의 `add_node()`, spin 중에 그런 엔티티가 생긴 때다. 마지막 경우는 `spin()`이 그 오류로 끝난다. 노드 스레드 하나가 그 콜백을 차례로 실행하게 되고, 같은 그룹의 다른 콜백을 기다리는 콜백은 교착하기 때문이다. `create_rate()`가 만드는 타이머는 예외다. rclpy가 노드의 Reentrant 그룹에 넣지만 event를 세울 뿐이고, C++에는 같은 타이머가 없다.
 - flux 입력과 ROS 입력이 섞인 synchronizer는 `flux.Executor`로 실행한다.
 - Python에는 overload가 없으므로 C++의 두 `on_thread_start`와 두 `on_callback`은 인자 수로 구별한다. 인자 하나는 모든 스레드나 모든 그룹의 훅이다. 그 훅이 호출 가능한 값이 아니면 `TypeError`, `None`이거나 두 번째이면 `flux.InvalidArgument`다. 네 형태 모두 spin 중에는 `flux.UsageError`다.
+- `add()`, `on_thread_start()`, `on_callback()`, `add_sync_group()`이 `spin()`의 시작과 겹치면, C++처럼 `flux.UsageError`로 거절되거나 그 spin에 반영된다.
 - 훅의 예외는 콜백의 예외와 같이 모든 스레드를 멈추고 `spin()`에서 다시 낸다.
 - 모든 스레드가 GIL 하나를 나눠 쓰므로 Python 콜백은 동시에 실행되지 않는다. 노드 스레드는 rclpy 콜백을 하나 실행할 때마다, GIL을 기다리는 그룹 스레드가 있으면 그 스레드에 GIL을 넘긴다. 그래서 쉬지 않고 콜백을 실행하는 노드 옆에서도 그룹 스레드가 프레임을 받고 반납한다.
 

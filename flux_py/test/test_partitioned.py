@@ -326,6 +326,125 @@ def test_a_node_added_while_spinning_has_its_thread_or_is_refused_with_none(node
     late.destroy_node()
 
 
+def test_a_node_with_a_ros_entity_in_a_reentrant_group_is_refused_as_in_cpp(node):
+    """One thread would run its callbacks one by one, and a callback that waits for another of its
+    group would deadlock. Refused at spin(), at add_node() while spinning, and once one turns up."""
+    at_spin = Node("flux_part_reentrant_at_spin")
+    at_spin.create_timer(0.005, print, callback_group=ReentrantCallbackGroup())
+    ex = flux.PartitionedExecutor()
+    ex.add_node(at_spin)
+    s = Spinning(ex)
+    try:
+        assert eventually(lambda: not s.thread.is_alive()), "spin() ran a Reentrant group"
+    finally:
+        error = s.stop()
+    assert isinstance(error, flux.InvalidArgument), error
+    assert "Reentrant" in str(error) and "/flux_part_reentrant_at_spin" in str(error)
+
+    started = []
+    ex = flux.PartitionedExecutor()
+    ex.on_thread_start(lambda n, g: started.append(n))
+    # rclpy puts a Rate's timer in a Reentrant group of the node's; C++ has no such timer.
+    rate = node.create_rate(100)
+    ex.add_node(node)
+    added = Node("flux_part_reentrant_added")
+    added.create_subscription(
+        String, topic("reentrant"), print, 10, callback_group=ReentrantCallbackGroup()
+    )
+    s = Spinning(ex)
+    try:
+        assert eventually(lambda: started == [node]), "an ordinary node was not served"
+        with pytest.raises(flux.InvalidArgument, match="Reentrant"):
+            ex.add_node(added)
+        node.create_timer(0.005, print, callback_group=ReentrantCallbackGroup())
+        assert eventually(lambda: not s.thread.is_alive()), "a Reentrant group made later was run"
+    finally:
+        error = s.stop()
+    assert isinstance(error, flux.InvalidArgument) and "Reentrant" in str(error), error
+    assert started == [node]
+    rate.destroy()
+    added.destroy_node()
+    at_spin.destroy_node()
+
+
+class Contended:
+    """A lock that tells when a thread waits for it while another holds it."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._holder = None
+        self.waited = threading.Event()
+
+    def __enter__(self):
+        me = threading.get_ident()
+        if self._holder not in (None, me):
+            self.waited.set()
+        self._lock.acquire()
+        self._holder = me
+        return self
+
+    def __exit__(self, *exc):
+        self._holder = None
+        self._lock.release()
+
+
+@pytest.mark.parametrize("call", ["add", "on_thread_start", "on_callback", "add_sync_group"])
+def test_a_registration_racing_the_start_of_spin_is_refused_or_seen_by_it(node, call):
+    """As C++, which checks and registers under the lock spin() takes. The spin starts from inside
+    the call's check, and the call goes on once that spin has read the registrations or waits for
+    the call's lock."""
+    pa = flux.Publisher(node, topic(f"race_a_{call}"), **SMALL)
+    pb = flux.Publisher(node, topic(f"race_b_{call}"), **SMALL)
+    first, second = MutuallyExclusiveCallbackGroup(), MutuallyExclusiveCallbackGroup()
+    sa = flux.Subscription(node, pa.topic_name, callback=print)
+    got, seen = [], []
+    sb = flux.Subscription(node, pb.topic_name, callback=got.append)
+    ex = flux.PartitionedExecutor()
+    ex.add(sa, first)
+    if call == "add_sync_group":
+        ex.add(sb, second)
+    lock = ex._lock = Contended()
+    check, spins = ex._idle, []
+
+    def idle(what):
+        check(what)
+        if what == "spin":
+            return
+        spins.append(Spinning(ex))
+        assert eventually(lambda: ex._node_threads is not None or lock.waited.is_set()), (
+            "spin() neither started nor waited for the call"
+        )
+
+    ex._idle = idle
+    try:
+        try:
+            if call == "add":
+                ex.add(sb, second)
+            elif call == "on_thread_start":
+                ex.on_thread_start(lambda n, g: seen.append(g))
+            elif call == "on_callback":
+                ex.on_callback(lambda n, g: seen.append(g))
+            else:
+                ex.add_sync_group(sa, sb)
+        except flux.UsageError:
+            return
+        s = spins[0]
+        if call == "add":
+            assert eventually(lambda: pb.publish(b"x") and got), (
+                "the source was neither refused nor run"
+            )
+        elif call == "on_thread_start" or call == "on_callback":
+            assert eventually(lambda: seen == [first]), "the hook was neither refused nor run"
+        else:
+            assert eventually(lambda: not s.thread.is_alive()), (
+                "the synchronizer was neither refused nor checked"
+            )
+            assert isinstance(s.error, flux.InvalidArgument), s.error
+    finally:
+        errors = [s.stop() for s in spins]
+    assert call == "add_sync_group" or errors == [None]
+
+
 def test_remove_node_joins_the_nodes_thread_and_leaves_the_groups(node):
     pa = flux.Publisher(node, topic("remove"), **SMALL)
     got = []

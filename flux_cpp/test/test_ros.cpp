@@ -1641,6 +1641,44 @@ TEST_F(Ros, AZeroTimeoutFutureSpinRunsTheReadyWork)
     ex_->spin_until_future_complete(got.get_future(), 0s), rclcpp::FutureReturnCode::SUCCESS);
 }
 
+TEST_F(Ros, AZeroTimeoutFutureSpinRunsAReadyRosTimer)
+{
+  std::atomic<int> ticks{0};
+  auto timer = node_->create_wall_timer(1ms, [&] { ++ticks; });
+  ex_->add_node(node_);
+  ASSERT_TRUE(eventually([&] { return timer->time_until_trigger() <= 0ns; }))
+    << "the timer never came due";
+  std::promise<void> never;
+  EXPECT_EQ(
+    ex_->spin_until_future_complete(never.get_future(), 0s), rclcpp::FutureReturnCode::TIMEOUT);
+  EXPECT_GE(ticks.load(), 1) << "the ready timer did not run";
+}
+
+// The future is done before the spin starts: the spin, and the reset of the cancel, never run.
+TEST_F(Ros, ACancelHeldAcrossAFutureSpinThatReturnsAtOnceEndsTheNextSpin)
+{
+  for (const bool with_node : {false, true}) {
+    flux::Executor ex;
+    if (with_node) {
+      ex.add_node(node_);
+    }
+    ex.cancel();
+    std::promise<void> done;
+    done.set_value();
+    EXPECT_EQ(ex.spin_until_future_complete(done.get_future()), rclcpp::FutureReturnCode::SUCCESS);
+    auto spin = std::async(std::launch::async, [&] { ex.spin(); });
+    const bool ended = spin.wait_for(5s) == std::future_status::ready;
+    if (!ended) {
+      ex.cancel();
+    }
+    spin.get();
+    EXPECT_TRUE(ended) << "with_node " << with_node << ": the cancel() was dropped";
+    if (with_node) {
+      ex.remove_node(node_);
+    }
+  }
+}
+
 TEST_F(Ros, ARosTimeTimerFollowsTheRosClock)
 {
   const rclcpp::Clock::SharedPtr clock = node_->get_clock();
