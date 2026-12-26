@@ -422,27 +422,26 @@ def test_a_daemon_thread_in_serve_outlives_interpreter_exit():
 def test_frames_reach_a_spin_whose_ros_side_is_busy(node, ros_executor):
     name = topic(f"busyros_{ros_executor.__name__}")
     clock = os.path.join(os.path.dirname(__file__), "clock_pub.py")
+    count = 100
     p = subprocess.Popen(
-        [sys.executable, clock, name, "100", "0.01"],
+        [sys.executable, clock, name, str(count), "0.01"],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
     )
     assert p.stdout.readline() == "ready\n"
     got = []
-    sub = flux.Subscription(
-        node, name, callback=lambda v: got.append(1), qos=flux.QoS(depth=8, max_borrow=4)
-    )
-    ros_node = Node(f"busy_side_{ros_executor.__name__}")
-
-    def busy():
-        end = time.perf_counter() + 0.001
-        while time.perf_counter() < end:
-            pass
-
-    # Always ready, so the spin thread holds the GIL nearly all the time.
-    ros_node.create_timer(0.0001, busy)
     ex = flux.Executor(ros_executor())
+
+    # The spin thread ends the spin itself. This thread cannot be counted on to: under the busy
+    # timer it may wait tens of seconds for the GIL, as with a plain rclpy executor.
+    def on_frame(v):
+        got.append(1)
+        if len(got) == count:
+            ex.cancel()
+
+    sub = flux.Subscription(node, name, callback=on_frame, qos=flux.QoS(depth=8, max_borrow=4))
+    ros_node = Node(f"busy_side_{ros_executor.__name__}")
     ex.add(sub)
     ex.add_node(ros_node)
     t = threading.Thread(target=ex.spin)
@@ -452,10 +451,19 @@ def test_frames_reach_a_spin_whose_ros_side_is_busy(node, ros_executor):
         time.sleep(0.01)
     p.stdin.write("go\n")
     p.stdin.flush()
-    p.wait(timeout=20)
-    time.sleep(0.1)
-    ex.cancel()
+    late = time.monotonic() + 10  # the frames take 1 s
+
+    def busy():
+        if time.monotonic() > late:
+            ex.cancel()
+        end = time.perf_counter() + 0.001
+        while time.perf_counter() < end:
+            pass
+
+    # Always ready, so the spin thread holds the GIL nearly all the time.
+    ros_node.create_timer(0.0001, busy)
     t.join()
+    p.wait(timeout=20)
     ros_node.destroy_node()
     assert len(got) >= 95
 
