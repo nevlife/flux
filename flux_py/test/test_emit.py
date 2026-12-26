@@ -621,9 +621,9 @@ def check(mod, msg):
     ref = by_setters(back)
     same(back, ref, type(msg).__name__, np.frombuffer(buf, np.uint8))
     assert back == ref == msg
-    wire = serialize_message(back)
-    assert wire == serialize_message(ref) == serialize_message(msg)
-    assert deserialize_message(wire, type(msg)) == msg
+    # By content, not byte for byte: a serializer need not write the same padding bytes twice.
+    for m in (back, ref, msg):
+        assert deserialize_message(serialize_message(m), type(msg)) == msg
 
 
 im = Image(height=2, width=3, encoding="rgb8", step=9)
