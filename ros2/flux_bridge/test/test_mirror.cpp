@@ -16,8 +16,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -101,15 +104,52 @@ TEST_F(Mirror, AnUntypedPublisherIsRefused)
   }
 }
 
-auto threads() -> std::size_t
+auto read_line(const std::string & path) -> std::string
 {
-  std::size_t n = 0;
+  std::ifstream f(path);
+  std::string line;
+  std::getline(f, line);
+  return line;
+}
+
+// {tid: name} of this process's threads. The RMW starts threads of its own at any time.
+auto tasks() -> std::map<std::string, std::string>
+{
+  std::map<std::string, std::string> found;
   DIR * d = opendir("/proc/self/task");
   while (const dirent * e = readdir(d)) {
-    n += e->d_name[0] != '.';
+    if (e->d_name[0] != '.') {
+      found[e->d_name] = read_line(std::string("/proc/self/task/") + e->d_name + "/comm");
+    }
   }
   closedir(d);
-  return n;
+  return found;
+}
+
+auto listing(const std::map<std::string, std::string> & tasks) -> std::string
+{
+  std::string out;
+  for (const auto & [tid, name] : tasks) {
+    out += ' ' + tid + ':' + name;
+  }
+  return out;
+}
+
+// A joined thread stays listed until it has finished exiting, a moment after the join returns:
+// gone, or past the start of its exit (PF_EXITING in its stat flags).
+auto gone_or_exiting(const std::string & tid) -> bool
+{
+  const std::string stat = read_line("/proc/self/task/" + tid + "/stat");
+  if (stat.empty()) {
+    return true;
+  }
+  std::istringstream fields(stat.substr(stat.rfind(')') + 2));
+  std::string field;
+  for (int i = 0; i < 7; ++i) {
+    fields >> field;
+  }
+  constexpr unsigned long kExiting = 0x4;
+  return (std::stoul(field) & kExiting) != 0;
 }
 
 template <class P>
@@ -127,13 +167,28 @@ auto eventually(P done, std::chrono::milliseconds limit = 2000ms) -> bool
 
 TEST_F(Mirror, DroppingThePublisherStopsItsThread)
 {
-  const std::size_t before = threads();
+  const auto before = tasks();
+  const std::string unnamed = read_line("/proc/thread-self/comm");
+  std::string mirror;
   {
     flux::Publisher pub(*node_, topic("drop"), slots(), Imu::kFingerprint);
     pub.mirror_to_ros();
-    EXPECT_EQ(threads(), before + 1);
+    // The mirror's thread has the name of the one that started it; flux's and the RMW's have
+    // their own.
+    const auto with = tasks();
+    std::vector<std::string> made;
+    for (const auto & [tid, name] : with) {
+      if (before.count(tid) == 0 && name == unnamed) {
+        made.push_back(tid);
+      }
+    }
+    ASSERT_EQ(made.size(), 1u) << "before:" << listing(before)
+                               << "\nwith the mirror:" << listing(with);
+    mirror = made[0];
   }
-  EXPECT_EQ(threads(), before);
+  EXPECT_TRUE(gone_or_exiting(mirror)) << mirror << " runs on:" << listing(tasks());
+  EXPECT_TRUE(eventually([&] { return tasks().count(mirror) == 0; }))
+    << mirror << " is still there:" << listing(tasks());
 }
 
 // The only subscriber place stays free while no ROS 2 subscriber wants the mirror. The place is

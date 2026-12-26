@@ -10,7 +10,7 @@ import weakref
 import numpy as np
 import pytest
 import rclpy
-from rclpy.executors import SingleThreadedExecutor
+from rclpy.executors import SingleThreadedExecutor, TimeoutException
 from rclpy.experimental import EventsExecutor
 from rclpy.impl.implementation_singleton import rclpy_implementation as _rclpy
 from rclpy.node import Node
@@ -215,8 +215,14 @@ def test_flux_and_ros_callbacks_share_the_spin_thread(node, ros_executor):
 def test_frames_that_keep_coming_do_not_starve_ros(node, ros_executor):
     name = ros_executor.__name__
     pub = flux.Publisher(node, topic(f"busy_{name}"), **SMALL)
+    frames = []
+
+    def slow(v):
+        frames.append(1)
+        time.sleep(0.005)
+
     # Always behind: 5 ms per frame against a frame every 2 ms.
-    sub = flux.Subscription(node, pub.topic_name, callback=lambda v: time.sleep(0.005))
+    sub = flux.Subscription(node, pub.topic_name, callback=slow)
     ros_node = Node(f"busy_ros_{name}")
     ticks = []
     ros_node.create_timer(0.01, lambda: ticks.append(1))
@@ -225,15 +231,17 @@ def test_frames_that_keep_coming_do_not_starve_ros(node, ros_executor):
     ex.add_node(ros_node)
     t = threading.Thread(target=ex.spin)
     t.start()
-    end = time.monotonic() + 1.0
-    while time.monotonic() < end:
+    end = time.monotonic() + 10.0
+    while len(frames) < 100 and time.monotonic() < end:
         pub.publish(b"f")
         time.sleep(0.002)
     ex.cancel()
     t.join()
     ros_node.destroy_node()
-    # 100 timer periods; each waits out at most one frame callback.
-    assert len(ticks) >= 50
+    # Counted in frame callbacks, not time: a 10 ms timer waits out at most one 5 ms callback, so
+    # it runs once per two or three of them.
+    assert len(frames) >= 100, f"{len(frames)} frames in 10 s"
+    assert len(ticks) >= len(frames) / 4, (len(ticks), len(frames))
 
 
 def test_a_dispatch_cut_short_finishes_before_the_next_frame(node):
@@ -900,9 +908,73 @@ def test_a_join_by_key_refuses_what_it_cannot_pair_by(node):
         ex.spin()
 
 
+class _NotesAsks:
+    """An executor core that notes each ask(), which a tick does not make."""
+
+    def __init__(self, core):
+        self._core = core
+        self.asked = threading.Event()
+
+    def ask(self):
+        self.asked.set()
+        self._core.ask()
+
+    def __getattr__(self, name):
+        return getattr(self._core, name)
+
+
+class AsksOnly(flux.Executor):
+    """Looks at its end in a flux-only spin only once something asked it to: a spin nothing asks
+    runs on where flux.Executor ends it a tick late, so the test needs no clock."""
+
+    def __init__(self, rclpy_executor=None):
+        super().__init__(rclpy_executor)
+        self._flux = _NotesAsks(self._flux)
+
+    def _alone(self, future, end):
+        return not self._flux.asked.is_set() or super()._alone(future, end)
+
+
+class NotesWaits(SingleThreadedExecutor):
+    """Notes the timeout of each rclpy wait, and when each one that ran out ended."""
+
+    def __init__(self, context):
+        super().__init__(context=context)
+        self.timeouts = []
+        self.ran_out = []
+
+    def wait_for_ready_callbacks(self, *args, **kwargs):
+        self.timeouts.append(args[0])
+        try:
+            return super().wait_for_ready_callbacks(*args, **kwargs)
+        except TimeoutException:
+            self.ran_out.append(time.monotonic())
+            raise
+
+
+def future_spin(node, with_node):
+    ex = AsksOnly(NotesWaits(node.context) if with_node else None)
+    if with_node:
+        ex.add_node(node)
+    return ex
+
+
+def spin_future(ex, future, timeout_sec, limit=10.0):
+    """spin_until_future_complete() on a thread, cancelled if it has not ended after `limit` s."""
+    t = threading.Thread(
+        target=ex.spin_until_future_complete, args=(future, timeout_sec), daemon=True
+    )
+    t.start()
+    t.join(limit)
+    if t.is_alive():
+        ex.cancel()
+        t.join(limit)
+        pytest.fail(f"spin_until_future_complete had not ended after {limit} s")
+
+
 @pytest.mark.parametrize("with_node", [False, True])
 def test_spin_until_future_complete_ends_once_a_callback_completes_it(node, with_node):
-    """At once, not at the next tick, which is when the loop asks on its own."""
+    """At once, not at the next tick or rclpy wait, which is when the loop asks on its own."""
     pub = flux.Publisher(node, topic(f"future{with_node:d}"), **SMALL)
     future = Future()
     done_at = []
@@ -911,14 +983,14 @@ def test_spin_until_future_complete_ends_once_a_callback_completes_it(node, with
         done_at.append(time.monotonic())
         future.set_result(bytes(frame))
 
-    ex = flux.Executor()
+    ex = future_spin(node, with_node)
     ex.add(flux.Subscription(node, pub.topic_name, callback=complete))
-    if with_node:
-        ex.add_node(node)
     threading.Timer(0.13, pub.publish, args=(b"x",)).start()
-    ex.spin_until_future_complete(future, timeout_sec=5)
+    # No timeout: nothing but the callback's completion asks a flux-only spin to look.
+    spin_future(ex, future, None)
     assert future.result() == b"x"
-    assert time.monotonic() - done_at[0] < 0.03
+    if with_node:
+        assert [t for t in ex._ros.ran_out if t > done_at[0]] == [], "an rclpy wait ran out"
 
 
 def test_spin_until_future_complete_ends_once_a_ros_callback_completes_it(node):
@@ -934,13 +1006,13 @@ def test_spin_until_future_complete_ends_once_a_ros_callback_completes_it(node):
 
 @pytest.mark.parametrize("with_node", [False, True])
 def test_spin_until_future_complete_ends_at_its_timeout_in_seconds(node, with_node):
-    ex = flux.Executor()
+    ex = future_spin(node, with_node)
     ex.add(flux.Subscription(node, topic(f"never{with_node:d}"), callback=print))
-    if with_node:
-        ex.add_node(node)
     start = time.monotonic()
-    ex.spin_until_future_complete(Future(), timeout_sec=0.05)
-    assert 0.05 <= time.monotonic() - start < 0.09
+    spin_future(ex, Future(), 0.05)
+    assert time.monotonic() - start >= 0.05
+    if with_node:
+        assert max(ex._ros.timeouts) <= 0.05, ex._ros.timeouts
 
 
 def test_spin_until_future_complete_returns_at_once_for_a_done_or_cancelled_future(node):
@@ -1095,12 +1167,28 @@ def wakeups(tid):
     return -1
 
 
-def idle_wakeups(threads):
-    """How often each of {name: native id} woke over 2 s, once a spin started just now settled."""
+def idle_wakeups(threads, windows=4, seconds=0.5):
+    """[(seconds, {name: wake-ups})] of each of {name: native id} over a few windows, once a spin
+    started just now settled. A thread's waits for the GIL and, on PREEMPT_RT, for a contended
+    kernel spinlock count too, and load adds those to a window now and then: a bound is asked of
+    the best window, per second it took."""
     time.sleep(0.3)
-    before = {name: wakeups(tid) for name, tid in threads.items()}
-    time.sleep(2.0)
-    return {name: wakeups(tid) - before[name] for name, tid in threads.items()}
+    got = []
+    for _ in range(windows):
+        t0 = time.monotonic()
+        before = {name: wakeups(tid) for name, tid in threads.items()}
+        time.sleep(seconds)
+        counts = {name: wakeups(tid) - before[name] for name, tid in threads.items()}
+        got.append((time.monotonic() - t0, counts))
+    return got
+
+
+def fewest(windows, name, most):
+    """Whether one window has at most most(its seconds) wake-ups of `name`."""
+    return any(counts[name] <= most(s) for s, counts in windows)
+
+
+TICK_S = flux._TICK_NS / 1e9
 
 
 class Spinning:
@@ -1158,34 +1246,41 @@ def test_an_idle_spin_with_a_node_sleeps_until_there_is_work():
     got = []
     idle.create_subscription(String, topic("idle"), lambda m: got.append(1), 10)
     pub = idle.create_publisher(String, topic("idle"), 10)
-    ex = flux.Executor()
+    ros = NotesWaits(ctx)
+    ex = flux.Executor(ros)
     ex.add_node(idle)
     s = Spinning(ex)
+
+    def fresh_wait():
+        # The rclpy wait now begun runs out flux._ROS_LOOK_S later, unless something wakes it.
+        began = len(ros.timeouts)
+        assert eventually_true(lambda: len(ros.timeouts) > began), "no rclpy wait began"
+        return time.monotonic()
+
     try:
-        counts = idle_wakeups({"spin": s.tid, **kernel_ids("flux-bridge", "flux-post")})
-        print(f"idle flux.Executor with an rclpy node, wake-ups in 2 s: {counts}")
+        windows = idle_wakeups({"spin": s.tid, **kernel_ids("flux-bridge", "flux-post")})
+        print(f"idle flux.Executor with an rclpy node, (seconds, wake-ups): {windows}")
         # The spin thread's rclpy wait still ends once a second (flux._ROS_LOOK_S).
-        assert counts["spin"] <= 6 and counts["flux-bridge"] <= 2 and counts["flux-post"] <= 2, (
-            counts
-        )
+        assert fewest(windows, "spin", lambda s: s / flux._ROS_LOOK_S + 2), windows
+        assert fewest(windows, "flux-bridge", lambda s: 1), windows
+        assert fewest(windows, "flux-post", lambda s: 1), windows
         pub.publish(String())
         assert eventually_true(lambda: got == [1])
         # Made while idle: the node wakes its rclpy executor.
         ran = []
-        t0 = time.monotonic()
+        t0 = fresh_wait()
         timer = idle.create_timer(0.002, lambda: ran.append(time.monotonic()))
         assert eventually_true(lambda: ran)
         print(f"timer made while idle: first run after {(ran[0] - t0) * 1000:.1f} ms")
-        assert ran[0] - t0 < 0.03
+        assert [t for t in ros.ran_out if t0 < t < ran[0]] == [], "the timer waited for a look"
         idle.destroy_timer(timer)
     finally:
-        t0 = time.monotonic()
+        t0 = fresh_wait()
         s.stop()
-        stopped = time.monotonic() - t0
         ex.remove_node(idle)
         idle.destroy_node()
         rclpy.shutdown(context=ctx)
-    assert stopped < 0.05
+    assert [t for t in ros.ran_out if t > t0] == [], "stop() waited for a look"
 
 
 def test_an_idle_flux_only_spin_still_ticks_for_signals_and_its_context(node):
@@ -1194,8 +1289,8 @@ def test_an_idle_flux_only_spin_still_ticks_for_signals_and_its_context(node):
     ex.add(flux.Subscription(node, topic("idle_flux_only"), callback=print))
     s = Spinning(ex)
     try:
-        counts = idle_wakeups({"spin": s.tid})
+        windows = idle_wakeups({"spin": s.tid})
     finally:
         s.stop()
-    print(f"idle flux-only flux.Executor, wake-ups in 2 s: {counts}")
-    assert counts["spin"] <= 25
+    print(f"idle flux-only flux.Executor, (seconds, wake-ups): {windows}")
+    assert fewest(windows, "spin", lambda s: s / TICK_S + 3), windows

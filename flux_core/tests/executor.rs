@@ -1476,7 +1476,8 @@ fn the_wait_takes_the_path_the_environment_chose() {
 /// Runs at a time, with or without a channel, as a join whose wait for an input is bounded does.
 struct Timed {
     ch: Option<Channel>,
-    due: Option<Instant>,
+    /// Shared, so a test sets it once the source is in the executor.
+    due: Arc<Mutex<Option<Instant>>>,
     runs: Arc<Mutex<Vec<Instant>>>,
     /// Times still past after a call that delivered nothing.
     stuck: bool,
@@ -1487,7 +1488,7 @@ impl Timed {
     fn new(ch: Option<Channel>, after: Duration) -> Timed {
         Timed {
             ch,
-            due: Some(Instant::now() + after),
+            due: Arc::new(Mutex::new(Some(Instant::now() + after))),
             runs: Arc::default(),
             stuck: false,
             calls: Arc::default(),
@@ -1502,10 +1503,11 @@ impl Source for Timed {
     fn deliver_one(&mut self) -> Result<bool> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         let now = Instant::now();
-        if self.stuck || self.due.is_none_or(|t| now < t) {
+        let mut due = lock(&self.due);
+        if self.stuck || due.is_none_or(|t| now < t) {
             return Ok(false);
         }
-        self.due = None;
+        *due = None;
         lock(&self.runs).push(now);
         Ok(true)
     }
@@ -1513,7 +1515,7 @@ impl Source for Timed {
         self.ch.as_ref()
     }
     fn due(&self) -> Option<u64> {
-        let left = self.due?.saturating_duration_since(Instant::now());
+        let left = (*lock(&self.due))?.saturating_duration_since(Instant::now());
         Some(monotonic_ns() + u64::try_from(left.as_nanos()).unwrap())
     }
 }
@@ -1530,15 +1532,17 @@ fn monotonic_ns() -> u64 {
 
 #[test]
 fn a_due_time_ends_the_wait_and_runs_the_source_with_no_frame() {
-    let after = Duration::from_millis(30);
     for ch in [None, Some(Channel::new(16, 4).unwrap())] {
         let attached = ch.is_some();
-        let src = Timed::new(ch, after);
-        let (due, runs) = (src.due.unwrap(), Arc::clone(&src.runs));
+        // Far off while the early checks run, however late this thread runs them.
+        let src = Timed::new(ch, Duration::from_secs(3600));
+        let (at, runs) = (Arc::clone(&src.due), Arc::clone(&src.runs));
         let mut ex = executor();
         ex.add(src, 0).unwrap();
         assert_eq!(ex.dispatch().unwrap(), 0, "ran early");
         assert!(!ex.ready());
+        let due = Instant::now() + Duration::from_millis(30);
+        *lock(&at) = Some(due);
         assert_eq!(spin_once(&mut ex, 5_000_000_000), 1, "attached: {attached}");
         let late = lock(&runs)[0].saturating_duration_since(due);
         assert!(late < Duration::from_secs(1), "{late:?} after the time");

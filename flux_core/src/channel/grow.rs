@@ -215,26 +215,33 @@ fn a_subscriber_deeper_than_a_slot_publishers_limit_gets_what_its_slots_hold() {
     assert_eq!(u64::from(sent), got.len() as u64 + s.lost());
 }
 
-/// `flux-filler`'s context switches in this process.
-fn filler_switches() -> u64 {
-    let mut n = 0;
-    for task in std::fs::read_dir("/proc/self/task").unwrap() {
-        let dir = task.unwrap().path();
-        if std::fs::read_to_string(dir.join("comm"))
-            .unwrap_or_default()
-            .trim()
-            != "flux-filler"
-        {
-            continue;
-        }
-        let status = std::fs::read_to_string(dir.join("status")).unwrap_or_default();
-        n += status
-            .lines()
-            .filter(|l| l.contains("ctxt_switches:"))
-            .filter_map(|l| l.split(':').nth(1)?.trim().parse::<u64>().ok())
-            .sum::<u64>();
-    }
-    n
+/// `flux-filler`'s task directory, once the thread sleeps: a count read before it started, or
+/// while it ran, would take in its start.
+fn sleeping_filler() -> std::path::PathBuf {
+    let mut found = None;
+    let asleep = soon(|| {
+        found = std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .map(|task| task.unwrap().path())
+            .find(|dir| {
+                let field =
+                    |file: &str| std::fs::read_to_string(dir.join(file)).unwrap_or_default();
+                field("comm").trim() == "flux-filler" && field("status").contains("State:\tS")
+            });
+        found.is_some()
+    });
+    assert!(asleep, "no flux-filler thread asleep");
+    found.unwrap()
+}
+
+/// The thread's voluntary context switches: one per wait it returned from. A preemption is not one.
+fn voluntary_switches(task: &std::path::Path) -> u64 {
+    std::fs::read_to_string(task.join("status"))
+        .unwrap()
+        .lines()
+        .find_map(|l| l.strip_prefix("voluntary_ctxt_switches:"))
+        .and_then(|n| n.trim().parse().ok())
+        .unwrap()
 }
 
 /// A slot publisher with every slot it may have and a subscriber whose depth reaches its oldest
@@ -256,13 +263,14 @@ fn child_publishes_with_all_its_slots() {
         assert_eq!(p.publish(&[i]), Published::Ok);
         assert!(s.take().is_some());
     }
-    let before = filler_switches();
+    let filler = sleeping_filler();
+    let before = voluntary_switches(&filler);
     for i in 0..40u8 {
         assert_eq!(p.publish(&[i]), Published::Ok);
         assert!(s.take().is_some());
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    let woke = filler_switches() - before;
+    let woke = voluntary_switches(&filler) - before;
     assert!(woke < 4, "40 publishes woke the filler {woke} times");
     assert_eq!(p.slots_ready(), 4);
 }

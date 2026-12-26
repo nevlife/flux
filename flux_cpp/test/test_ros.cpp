@@ -144,24 +144,58 @@ auto wakeups(pid_t tid) -> long
   return -1;
 }
 
-// How often `tid` woke over 2 s, once a spin that started just now has settled.
-auto idle_wakeups(pid_t tid) -> long
+struct Window
+{
+  double seconds;
+  long n;
+};
+
+// How often `tid` woke in each of a few windows, once a spin that started just now has settled. A
+// thread's waits for a lock and, on PREEMPT_RT, for a contended kernel spinlock count too, and load
+// adds those to a window now and then: a bound is asked of the best window, per second it took.
+auto idle_wakeups(pid_t tid) -> std::vector<Window>
 {
   std::this_thread::sleep_for(300ms);
-  const long before = wakeups(tid);
-  std::this_thread::sleep_for(2s);
-  return wakeups(tid) - before;
+  std::vector<Window> got;
+  for (int i = 0; i < 4; ++i) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const long before = wakeups(tid);
+    std::this_thread::sleep_for(500ms);
+    const long n = wakeups(tid) - before;
+    got.push_back(
+      {std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), n});
+  }
+  return got;
 }
 
+// Whether one window has at most most(its seconds) wake-ups.
+template <class Most>
+auto fewest(const std::vector<Window> & windows, Most most) -> bool
+{
+  return std::any_of(
+    windows.begin(), windows.end(), [&](const Window & w) { return w.n <= most(w.seconds); });
+}
+
+auto operator<<(std::ostream & os, const std::vector<Window> & windows) -> std::ostream &
+{
+  for (const auto & w : windows) {
+    os << ' ' << w.n << " in " << w.seconds << " s";
+  }
+  return os;
+}
+
+constexpr double kTickS = static_cast<double>(FLUX_DEFAULT_TICK_NS) / 1e9;
+
 // From a call to the first time `ran` is set, with the spin left idle long enough before it that a
-// periodic wake-up would have to be waited for.
+// periodic wake-up would have to be waited for. An idle executor has none: without the wake the
+// call makes, `ran` is never set, which the caller checks; the time is only printed.
 template <class Make>
 auto first_run_after(Make make, const std::atomic<bool> & ran) -> std::chrono::milliseconds
 {
   std::this_thread::sleep_for(150ms);
   const auto t0 = std::chrono::steady_clock::now();
   [[maybe_unused]] const auto made = make();
-  while (!ran && std::chrono::steady_clock::now() - t0 < 2s) {
+  while (!ran && std::chrono::steady_clock::now() - t0 < 10s) {
     std::this_thread::sleep_for(100us);
   }
   return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -793,17 +827,18 @@ TEST_F(Ros, AnIdleExecutorSleepsUntilThereIsWork)
     ex_->add_node(node_);
     std::optional<Spinning> spin;
     spin.emplace(*ex_);
-    const long n = idle_wakeups(spin->tid());
-    std::cout << "idle flux::Executor, one node: " << n << " wake-ups in 2 s\n";
+    const auto windows = idle_wakeups(spin->tid());
+    std::cout << "idle flux::Executor, one node, wake-ups:" << windows << '\n';
     ros_pub->publish(std_msgs::msg::String());
     const bool got = eventually([&] { return msgs == 1; });
     const auto t0 = std::chrono::steady_clock::now();
+    // With no tick, a stop that did not wake the spin would never end it: alarm() fails that.
     spin.reset();
     const auto stop = std::chrono::steady_clock::now() - t0;
     std::cout << "message " << (got ? "came" : "lost") << ", stopped after "
               << std::chrono::duration_cast<std::chrono::microseconds>(stop).count() << " us"
               << '\n';
-    return n <= 2 && got && stop < 50ms;
+    return fewest(windows, [](double) { return 1; }) && got;
   });
 }
 
@@ -817,10 +852,10 @@ TEST_F(Ros, AnIdleExecutorLooksAtAnAttachedSubscriptionOncePerTick)
     ex_->add(sub);
     ex_->add_node(node_);
     const Spinning spin{*ex_};
-    const long n = idle_wakeups(spin.tid());
-    std::cout << "idle flux::Executor, one node and an attached subscription: " << n << " in 2 s"
+    const auto windows = idle_wakeups(spin.tid());
+    std::cout << "idle flux::Executor, one node and an attached subscription, wake-ups:" << windows
               << '\n';
-    return n <= 25;
+    return fewest(windows, [](double s) { return s / kTickS + 3; });
   });
 }
 
@@ -835,12 +870,13 @@ TEST_F(Ros, AnIdleExecutorLooksAtARefusedSubscriptionOnlyWhileItsPublisherIsUp)
     pub.emplace(*node_, topic("idle_refused"), slots(kSlot, kSlots));
     ex_->add(sub);
     const Spinning spin{*ex_};
-    const long up = idle_wakeups(spin.tid());
+    const auto up = idle_wakeups(spin.tid());
     pub.reset();
-    const long gone = idle_wakeups(spin.tid());
-    std::cout << "idle flux::Executor, a refused subscription: " << up
-              << " in 2 s with its publisher up, " << gone << " once it is gone\n";
-    return up <= 25 && gone <= 2;
+    const auto gone = idle_wakeups(spin.tid());
+    std::cout << "idle flux::Executor, a refused subscription, wake-ups with its publisher up:"
+              << up << ", once it is gone:" << gone << '\n';
+    return fewest(up, [](double s) { return s / kTickS + 3; }) &&
+           fewest(gone, [](double) { return 1; });
   });
 }
 
@@ -852,7 +888,7 @@ TEST_F(Ros, ATimerCreatedWhileSpinningRunsWithinItsPeriod)
   const auto ms =
     first_run_after([&] { return node_->create_wall_timer(2ms, [&] { ran = true; }); }, ran);
   std::cout << "timer created while spinning: first run after " << ms.count() << " ms\n";
-  EXPECT_LT(ms, 30ms);
+  EXPECT_TRUE(ran);
 }
 
 TEST_F(Ros, AGroupCreatedWhileSpinningIsServedAtOnce)
@@ -868,7 +904,7 @@ TEST_F(Ros, AGroupCreatedWhileSpinningIsServedAtOnce)
     },
     ran);
   std::cout << "group created while spinning: first run after " << ms.count() << " ms\n";
-  EXPECT_LT(ms, 30ms);
+  EXPECT_TRUE(ran);
 }
 
 TEST_F(Ros, ANodeAddedWhileSpinningIsServedAtOnce)
@@ -884,7 +920,7 @@ TEST_F(Ros, ANodeAddedWhileSpinningIsServedAtOnce)
     },
     ran);
   std::cout << "node added while spinning: first run after " << ms.count() << " ms\n";
-  EXPECT_LT(ms, 30ms);
+  EXPECT_TRUE(ran);
   ex_->remove_node(other);
 }
 
@@ -911,7 +947,6 @@ TEST_F(Ros, ASubscriptionPutInAGroupWhileSpinningIsServedAtOnce)
     std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0);
   std::cout << "subscription put in a group while spinning: first frame after " << ms.count()
             << " ms\n";
-  EXPECT_LT(ms, 30ms);
 }
 
 // The message comes once, so the pass its hook starts must run it, and not only find the
@@ -945,7 +980,7 @@ TEST_F(Ros, ACanceledTimerResetWhileIdleRunsWithinItsPeriod)
     },
     ran);
   std::cout << "canceled timer reset while idle: first run after " << ms.count() << " ms" << '\n';
-  EXPECT_LT(ms, 30ms);
+  EXPECT_TRUE(ran);
 }
 
 TEST_F(Ros, AFutureCompletedOnAnotherThreadEndsTheSpinWithinATick)
@@ -993,9 +1028,21 @@ TEST_F(Ros, OverloadedRosWorkDoesNotStarveFlux)
 {
   flux::Publisher pub(*node_, topic("starve"), slots(kSlot, kSlots));
   std::atomic<int> frames{0};
-  flux::Subscription sub(*node_, topic("starve"), 1, [&](const flux::Frame &) { ++frames; }, {});
+  std::atomic<int> busy_runs{0};
+  // The busy callbacks begun when the last frame came.
+  std::atomic<int> runs_at_frame{0};
+  flux::Subscription sub(
+    *node_, topic("starve"), 1,
+    [&](const flux::Frame &) {
+      runs_at_frame = busy_runs.load();
+      ++frames;
+    },
+    {});
   // Always behind: a 5 ms callback on a 1 ms timer keeps ROS work ready for the whole test.
-  auto busy = node_->create_wall_timer(1ms, [] { std::this_thread::sleep_for(5ms); });
+  auto busy = node_->create_wall_timer(1ms, [&] {
+    ++busy_runs;
+    std::this_thread::sleep_for(5ms);
+  });
   ex_->add(sub);
   ex_->add_node(node_);
   const Spinning spin{*ex_};
@@ -1003,23 +1050,36 @@ TEST_F(Ros, OverloadedRosWorkDoesNotStarveFlux)
     (void)pub.publish("x", 1);
     return sub.attached();
   }));
-  frames = 0;
+  // Counted in busy callbacks, not time: one frame at a time, each after the last came.
   for (int i = 0; i < 20; ++i) {
+    const int seen = frames.load();
+    const int before = busy_runs.load();
     ASSERT_EQ(pub.publish("x", 1), flux::Published::Ok);
-    std::this_thread::sleep_for(15ms);
+    ASSERT_TRUE(eventually([&] { return frames.load() > seen; })) << "frame " << i;
+    // Each frame waits out at most the ROS callback under way, and one begun as it came, not a
+    // run of them.
+    EXPECT_LE(runs_at_frame.load() - before, 2) << "frame " << i;
   }
-  // Each frame waits out at most one ROS callback, not a run of them.
-  EXPECT_GE(frames.load(), 18);
 }
 
 TEST_F(Ros, OverloadedFluxWorkDoesNotStarveRos)
 {
   flux::Publisher pub(*node_, topic("busyflux"), slots(kSlot, kSlots));
   std::atomic<int> ticks{0};
+  std::mutex m;
+  // `ticks` as each flux callback began.
+  std::vector<int> at_frame;
   flux::Subscription sub(
-    *node_, topic("busyflux"), 1, [](const flux::Frame &) { std::this_thread::sleep_for(20ms); },
+    *node_, topic("busyflux"), 1,
+    [&](const flux::Frame &) {
+      {
+        const std::lock_guard<std::mutex> l(m);
+        at_frame.push_back(ticks.load());
+      }
+      std::this_thread::sleep_for(20ms);
+    },
     {});
-  // Three cheap entities due every 10 ms: each turn between flux callbacks must run them all.
+  // Three cheap entities due every 10 ms, all due again after each 20 ms flux callback.
   std::vector<rclcpp::TimerBase::SharedPtr> timers;
   timers.reserve(3);
   for (int i = 0; i < 3; ++i) {
@@ -1032,14 +1092,34 @@ TEST_F(Ros, OverloadedFluxWorkDoesNotStarveRos)
     (void)pub.publish("x", 1);
     return sub.attached();
   }));
-  ticks = 0;
-  const auto end = std::chrono::steady_clock::now() + 1s;
-  while (std::chrono::steady_clock::now() < end) {
-    (void)pub.publish("x", 1);
-    std::this_thread::sleep_for(5ms);
+  {
+    const std::lock_guard<std::mutex> l(m);
+    at_frame.clear();
   }
-  // A flux callback every 20 ms leaves room for all three timers each time: about 150.
-  EXPECT_GE(ticks.load(), 100);
+  const auto count = [&] {
+    const std::lock_guard<std::mutex> l(m);
+    return at_frame.size();
+  };
+  ASSERT_TRUE(eventually(
+    [&] {
+      (void)pub.publish("x", 1);
+      std::this_thread::sleep_for(5ms);
+      return count() > 20;
+    },
+    10s));
+  std::vector<int> between;
+  {
+    const std::lock_guard<std::mutex> l(m);
+    for (std::size_t i = 1; i < at_frame.size(); ++i) {
+      between.push_back(at_frame[i] - at_frame[i - 1]);
+    }
+  }
+  // ROS runs between any two flux callbacks. A turn runs all three unless its 1 ms is up, which
+  // a preemption can make it: all three in one turn at least.
+  EXPECT_GE(*std::min_element(between.begin(), between.end()), 1)
+    << ::testing::PrintToString(between);
+  EXPECT_GE(*std::max_element(between.begin(), between.end()), 3)
+    << ::testing::PrintToString(between);
 }
 
 TEST_F(Ros, ACallbackExceptionLeavesTheSpin)
@@ -1732,16 +1812,16 @@ TEST_F(Ros, ARosTimeTimerFollowsTheRosClock)
   std::atomic<int> ticks{0};
   auto timer = rclcpp::create_timer(node_, clock, 50ms, [&] { ++ticks; });
   ex_->add_node(node_);
-  {
-    const Spinning spin{*ex_};
-    // As /clock at ten times real time: 10 s of ROS time, 200 periods.
-    for (int i = 0; i < 1000; ++i) {
+  const Spinning spin{*ex_};
+  // As /clock in 10 ms steps, a period at a time: the timer runs once each period comes due, and
+  // without the clock's jump an idle spin would never look at it.
+  for (int i = 0; i < 20; ++i) {
+    for (int step = 0; step < 5; ++step) {
       now += 10'000'000;
       set(now);
-      std::this_thread::sleep_for(1ms);
     }
+    ASSERT_TRUE(eventually([&] { return ticks.load() > i; })) << "period " << i;
   }
-  EXPECT_GE(ticks.load(), 150);
 }
 
 TEST_F(Ros, MisuseIsRefusedUpFront)

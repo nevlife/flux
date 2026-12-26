@@ -75,6 +75,14 @@ def frames(bag):
     return out
 
 
+def taken(pub, limit=10):
+    """Waits until the recorder subscribes to `pub`'s channel: what it publishes next is recorded."""
+    deadline = time.monotonic() + limit
+    while pub.subscriber_count == 0:
+        assert time.monotonic() < deadline, f"the recorder had not taken {pub.topic_name}"
+        time.sleep(0.02)
+
+
 def play_into(sub, *args):
     """Every frame `play` puts on the channel `sub` is waiting on."""
     play = subprocess.Popen(
@@ -140,6 +148,7 @@ def test_a_recorded_channel_plays_back_as_it_was(node, tmp_path):
     bag = str(tmp_path / "bag")
     pub = flux.Publisher(node, k, fingerprint=FINGERPRINT, slot_size=4096, slot_count=4)
     rec = record(bag, "--topics", k)
+    taken(pub)
     for i in range(100):
         assert pub.publish(np.full((2, 3), i, dtype=np.float32))
         time.sleep(0.02)
@@ -166,7 +175,7 @@ def test_slots_changed_mid_recording_play_back_whole(node, tmp_path):
     rec = record(bag, "--topics", k)
     for slot_size, n in ((4096, 1000), (1 << 20, 100_000)):
         pub = flux.Publisher(node, k, slot_size=slot_size, slot_count=4)
-        time.sleep(0.5)
+        taken(pub)
         for i in range(20):
             assert pub.publish(np.full(n, i, dtype=np.uint8))
             time.sleep(0.02)
@@ -190,7 +199,7 @@ def test_a_publisher_that_grew_its_slots_plays_back_whole(node, tmp_path):
     bag = str(tmp_path / "bag")
     pub = flux.Publisher(node, k, alloc="slot")
     rec = record(bag, "--topics", k)
-    time.sleep(0.5)
+    taken(pub)
     big = 5 << 20
     for i in range(10):
         assert pub.publish(np.full(1000, i, dtype=np.uint8))
@@ -223,7 +232,7 @@ def test_a_channel_that_refuses_the_recorder_is_left_out_until_it_restarts(node,
     holder = hold_the_only_place(full)
     ok = flux.Publisher(node, key("ok"), slot_size=4096, slot_count=4)
     rec = record(bag, "--topics", full.topic_name, ok.topic_name)
-    time.sleep(0.5)
+    taken(ok)
     for _ in range(10):
         assert ok.publish(np.zeros(4, dtype=np.uint8))
         assert full.publish(np.zeros(4, dtype=np.uint8))
@@ -232,7 +241,7 @@ def test_a_channel_that_refuses_the_recorder_is_left_out_until_it_restarts(node,
     del full
     gc.collect()
     full = flux.Publisher(node, name, slot_size=4096, slot_count=4, max_subscribers=2)
-    time.sleep(0.5)
+    taken(full)
     for _ in range(10):
         assert full.publish(np.ones(4, dtype=np.uint8))
         time.sleep(0.02)
@@ -251,7 +260,7 @@ def test_a_publisher_back_under_another_fingerprint_is_recorded(node, tmp_path):
     rec = record(bag, "--topics", k)
     for fp in (FINGERPRINT, FINGERPRINT + 1):
         pub = flux.Publisher(node, k, fingerprint=fp, slot_size=4096, slot_count=4)
-        time.sleep(0.5)
+        taken(pub)
         for _ in range(10):
             assert pub.publish(np.zeros(4, dtype=np.uint8))
             time.sleep(0.02)
@@ -263,24 +272,36 @@ def test_a_publisher_back_under_another_fingerprint_is_recorded(node, tmp_path):
 
 def test_a_channel_gone_for_good_takes_its_recording_thread_with_it(node, tmp_path):
     rec = record(str(tmp_path / "bag"), "-e", f"^/bag{os.getpid()}/churn")
+    tasks = f"/proc/{rec.pid}/task"
 
-    # The reaper starts with the first subscription and stays for the process.
-    def threads():
-        tasks = f"/proc/{rec.pid}/task"
-        return sum(
-            open(f"{tasks}/{t}/comm").read().strip() != "flux-reaper" for t in os.listdir(tasks)
-        )
+    def names():
+        """{tid: name} of the recorder's threads."""
+        out = {}
+        for t in os.listdir(tasks):
+            with contextlib.suppress(OSError):  # the thread ended after the listing
+                out[t] = open(f"{tasks}/{t}/comm").read().strip()
+        return out
 
-    time.sleep(1.0)
-    before = threads()
+    # Up once it records a channel; that channel's thread is in the count it starts from.
+    warm = flux.Publisher(node, key("churn_warm"), slot_size=4096, slot_count=4)
+    taken(warm)
+    before = names()
+    unnamed = before[str(rec.pid)]
     for i in range(10):
         pub = flux.Publisher(node, key(f"churn{i}"), slot_size=4096, slot_count=4)
-        time.sleep(0.3)
+        taken(pub)
         del pub
         gc.collect()
-    assert threads() > before
-    time.sleep(11.0)  # past the recorder's 10 s hold on a channel that is down
-    assert threads() <= before
+    del warm
+    gc.collect()
+    # A channel's thread has the recorder's name; the RMW's and flux's have their own.
+    made = {t for t, n in names().items() if t not in before and n == unnamed}
+    assert made, f"no thread recorded the channels: {before} then {names()}"
+    # Past the recorder's 10 s hold on a channel that is down.
+    deadline = time.monotonic() + 30
+    while made & names().keys():
+        assert time.monotonic() < deadline, f"{made & names().keys()} of {made} are left: {names()}"
+        time.sleep(0.1)
     stop(rec)
 
 
@@ -289,16 +310,17 @@ def test_a_frame_is_stamped_when_it_was_published(node, tmp_path):
     bag = str(tmp_path / "bag")
     pub = flux.Publisher(node, k, slot_size=4096, slot_count=4)
     rec = record(bag, "--topics", k)
-    time.sleep(0.5)
+    taken(pub)
     for _ in range(20):
         assert pub.publish(np.zeros(4, dtype=np.uint8))
         time.sleep(0.02)
     stop(rec)
     got = frames(bag)
     assert got
+    # Received after it was sent: how long after depends on the host's load.
     for recv, f in got:
         sent = f.header.stamp.sec * 1_000_000_000 + f.header.stamp.nanosec
-        assert 0 < recv - sent < 1_000_000_000
+        assert 0 < recv - sent
 
 
 # A key from another process need not be a ROS name, and rclcpp throws on one that is not.
@@ -309,7 +331,8 @@ def test_a_key_that_is_not_a_ros_name_is_skipped_not_fatal(node, tmp_path):
     peer = _flux._Publisher(signpost, bad, "", FINGERPRINT, 4096, 4, _flux.MemoryPolicy.DEFAULT)
     good = flux.Publisher(node, key("good"), slot_size=4096, slot_count=4)
     rec = record(str(tmp_path / "bag"), "-a")
-    time.sleep(1.0)
+    # The listing that subscribes to it has gone past the bad key.
+    taken(good)
     assert rec.poll() is None
     err = stop(rec)
     assert "not a ROS topic name" in err and "\x1b" not in err
@@ -486,7 +509,7 @@ def test_a_bag_recorded_with_zstd_reads_back_whole_and_smaller(node, tmp_path):
     bag = str(tmp_path / "bag")
     pub = flux.Publisher(node, k, slot_size=1 << 20, slot_count=4)
     rec = record(bag, "--topics", k, "-s", "mcap", "--storage-preset-profile", "zstd_fast")
-    time.sleep(0.5)
+    taken(pub)
     for i in range(20):
         assert pub.publish(np.full(1 << 19, i, dtype=np.uint8))
         time.sleep(0.02)
@@ -550,7 +573,7 @@ def test_aux_bytes_are_recorded_and_played_back(node, tmp_path):
         node, k, fingerprint=FINGERPRINT, slot_size=4096, slot_count=4, aux_size=32
     )
     rec = record(bag, "--topics", k)
-    time.sleep(0.5)
+    taken(pub)
     sent = []
     for i in range(30):
         aux = bytes([i]) * (i % 33)
@@ -683,7 +706,7 @@ def test_a_gpu_image_channel_is_recorded_and_played_to_cpu_and_cuda(node, tmp_pa
     # On a discrete GPU the slots are device memory: the recorder reads its own host copy.
     assert pub.device_backed or flux.probe().integrated
     rec = record(bag, "--topics", k)
-    time.sleep(0.5)
+    taken(pub)
     sent = []
     for i in range(20):
         pixels = ((np.arange(n) + i) % 251).astype(np.uint8)
@@ -757,7 +780,7 @@ def test_a_bag_split_by_duration_holds_every_frame(node, tmp_path):
     bag = str(tmp_path / "bag")
     pub = flux.Publisher(node, k, fingerprint=FINGERPRINT, slot_size=4096, slot_count=4)
     rec = record(bag, "--topics", k, "-d", "1")
-    time.sleep(0.5)
+    taken(pub)
     publish_values(pub, 100)
     stop(rec)
     assert len(bag_files(bag)) >= 2

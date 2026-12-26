@@ -24,6 +24,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -52,6 +53,24 @@ auto eventually(P done, std::chrono::milliseconds limit = 5000ms) -> bool
 auto alive(pid_t tid) -> bool
 {
   return std::filesystem::exists("/proc/self/task/" + std::to_string(tid));
+}
+
+// A joined thread stays listed until it has finished exiting, a moment after the join returns:
+// gone, or past the start of its exit (PF_EXITING in its stat flags).
+auto gone_or_exiting(pid_t tid) -> bool
+{
+  std::ifstream f("/proc/self/task/" + std::to_string(tid) + "/stat");
+  std::string stat;
+  if (!std::getline(f, stat)) {
+    return true;
+  }
+  std::istringstream fields(stat.substr(stat.rfind(')') + 2));
+  std::string field;
+  for (int i = 0; i < 7; ++i) {
+    fields >> field;
+  }
+  constexpr unsigned long kExiting = 0x4;
+  return (std::stoul(field) & kExiting) != 0;
 }
 
 // Finds the test components in the build tree rather than through the ament index, and records
@@ -246,7 +265,8 @@ TEST_F(Container, UnloadEndsTheThreadsOfItsNodeBeforeItReturns)
 
   ASSERT_TRUE(call<UnloadNode>(unload_, request)->success);
   for (const pid_t tid : tids) {
-    EXPECT_FALSE(alive(tid)) << tid;
+    EXPECT_TRUE(gone_or_exiting(tid)) << tid << " runs on";
+    EXPECT_TRUE(eventually([&] { return !alive(tid); })) << tid << " is still there";
   }
   const std::size_t after = events("unloaded", "a").size();
   std::this_thread::sleep_for(100ms);

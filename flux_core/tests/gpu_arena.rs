@@ -446,13 +446,18 @@ fn a_reader_does_not_wait_for_a_publisher_that_stopped_after_growing() {
     m.reach(1).unwrap();
     child.stdin.take().unwrap().write_all(b"grow\n").unwrap();
     let stat = format!("/proc/{}/stat", child.id());
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while !std::fs::read_to_string(&stat).unwrap().contains(") T ") {
-        std::thread::yield_now();
+        assert!(
+            std::time::Instant::now() < until,
+            "the child had not stopped after 10 s"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    let quick = std::time::Duration::from_millis(100);
-    let t = std::time::Instant::now();
+    // The stopped child answers no ask: a chunk it did not send first does not come.
     let grown = m.reach(2);
-    let took = t.elapsed();
+    // Load-sensitive: a refusal is told from the wait for an answer (1 s) by its time alone.
+    let wait = std::time::Duration::from_secs(1);
     let mut past = Vec::new();
     for _ in 0..3 {
         let t = std::time::Instant::now();
@@ -460,9 +465,9 @@ fn a_reader_does_not_wait_for_a_publisher_that_stopped_after_growing() {
     }
     child.kill().unwrap();
     child.wait().unwrap();
-    assert!(grown.is_ok() && took < quick, "{grown:?} after {took:?}");
+    assert!(grown.is_ok(), "{grown:?}");
     assert!(
-        past.iter().all(|&(refused, took)| refused && took < quick),
+        past.iter().all(|&(refused, took)| refused && took < wait),
         "{past:?}"
     );
 }

@@ -163,23 +163,25 @@ fn blocking_take_wakes_on_publish() {
     let topic = Topic::new("block");
     let mut publ = publisher(&topic, 2);
     let mut sub = subscriber(&topic);
+    let name = topic.0.clone();
     let handle = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(10));
-        let sent = Instant::now();
+        // Once the subscriber waits: a frame published before would be taken with no wait.
+        let until = Instant::now() + Duration::from_secs(10);
+        while read_channel_stats(&name).waiters == 0 {
+            assert!(Instant::now() < until, "the subscriber never waited");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         assert_eq!(publ.publish(b"late"), Published::Ok);
-        (publ, sent)
+        publ
     });
-    let view = sub
-        .take_blocking(2_000_000_000)
-        .expect("woken by the publish");
-    let got = Instant::now();
+    // take_blocking looks again every 100 ms, so a frame comes without the wake as well: the wait
+    // it parks in is asked whether the publish ended it.
+    let seq = sub.wake_seq();
+    assert!(sub.take().is_none());
+    assert!(sub.wait(seq, 10_000_000_000), "polled, not woken");
+    let _publ = handle.join().unwrap();
+    let view = sub.take_blocking(0).expect("the frame that woke the wait");
     assert_eq!(view.data(), b"late");
-    let (_publ, sent) = handle.join().unwrap();
-    let latency = got.duration_since(sent);
-    assert!(
-        latency < Duration::from_millis(40),
-        "{latency:?}: polled, not woken"
-    );
 }
 
 #[test]
@@ -661,27 +663,55 @@ fn a_new_process_sweeps_an_unused_signpost() {
     assert!(!exists(&t.0));
 }
 
+/// A read lock on `name`'s publisher byte, as a live publisher holds: a sweep keeps the object
+/// while it is held. None once the name is gone or no longer names the file locked.
+fn hold_as_publisher(name: &str) -> Option<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+    let path = format!("/dev/shm{name}");
+    let f = std::fs::File::open(&path).ok()?;
+    // SAFETY: flock is plain integers; all-zero is a valid value.
+    let mut fl: libc::flock = unsafe { std::mem::zeroed() };
+    fl.l_type = libc::c_short::try_from(libc::F_RDLCK).unwrap();
+    fl.l_whence = libc::c_short::try_from(libc::SEEK_SET).unwrap();
+    fl.l_len = 1;
+    // SAFETY: fl is a valid flock that outlives the call.
+    let r = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_OFD_SETLK, &raw const fl) };
+    let bound = std::fs::metadata(&path).is_ok_and(|m| m.ino() == f.metadata().unwrap().ino());
+    (r == 0 && bound).then_some(f)
+}
+
 /// A publisher that crashed after this process swept leaves its segment. The next publisher of
 /// the channel removes it without sweeping again.
 #[test]
 fn a_publisher_removes_the_segment_its_crashed_predecessor_left() {
     let _g = alone();
-    let t = Topic::new("predecessor");
     drop(publisher(&Topic::new("swept"), 2));
-    // SAFETY: the child creates a publisher and leaves without running any destructor.
-    let pid = unsafe { libc::fork() };
-    if pid == 0 {
-        child_exit(|| {
-            std::mem::forget(publisher(&t, 2));
-            0
-        });
+    // The first publisher or subscription of another process sweeps all of this user's dead
+    // objects: a watch keeps the signpost, a lock the segment, taken again after a sweep won.
+    for _ in 0..20 {
+        let t = Topic::new("predecessor");
+        let _watch = flux_core::PublisherWatch::open(&t.0).unwrap();
+        // SAFETY: the child creates a publisher and leaves without running any destructor.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            child_exit(|| {
+                std::mem::forget(publisher(&t, 2));
+                0
+            });
+        }
+        assert_eq!(wait_child(pid), 0);
+        let epoch = read_channel_stats(&t.0).epoch;
+        let left = format!("{}.e{epoch}", t.0);
+        let Some(held) = hold_as_publisher(&left) else {
+            continue;
+        };
+        drop(held);
+        let _p = publisher(&t, 2);
+        assert!(!exists(&left), "still there");
+        return;
     }
-    assert_eq!(wait_child(pid), 0);
-    let epoch = read_channel_stats(&t.0).epoch;
-    let left = format!("{}.e{epoch}", t.0);
-    assert!(exists(&left), "the crashed publisher left nothing");
-    let _p = publisher(&t, 2);
-    assert!(!exists(&left), "still there");
+    panic!("20 crashed publishers left no segment this test could hold: never left, or swept");
 }
 
 /// Anyone can create the names a publisher would take next. Ones it cannot open, as another

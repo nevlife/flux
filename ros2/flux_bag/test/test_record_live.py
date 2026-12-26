@@ -117,6 +117,14 @@ def publish(pub, first, count, period=0.02):
         time.sleep(period)
 
 
+def taken(pub, limit=10):
+    """Waits until the recorder subscribes to `pub`'s channel: what it publishes next is recorded."""
+    deadline = time.monotonic() + limit
+    while pub.subscriber_count == 0:
+        assert time.monotonic() < deadline, f"the recorder had not taken {pub.topic_name}"
+        time.sleep(0.02)
+
+
 def call(node, srv_type, name):
     client = node.create_client(srv_type, name)
     assert client.wait_for_service(timeout_sec=10)
@@ -133,7 +141,7 @@ def test_frames_published_while_paused_are_not_recorded(node, tmp_path):
     # --node-name: the services are this test's alone.
     name = f"rec{os.getpid()}"
     rec = record(bag, "--topics", k, "--node-name", name)
-    time.sleep(1.0)
+    taken(pub)
     publish(pub, 0, 20)
     call(node, Pause, f"/{name}/pause")
     publish(pub, 20, 20)
@@ -151,14 +159,22 @@ def test_frames_published_while_paused_are_not_recorded(node, tmp_path):
 def test_a_channel_made_after_the_recorder_started_is_recorded_from_its_start(node, tmp_path):
     k = key("late")
     bag = str(tmp_path / "bag")
-    rec = record(bag, "--topics", k)
-    time.sleep(1.0)
+    # A channel up at the start shows the recorder looking.
+    ready = flux.Publisher(node, key("late_ready"), slot_size=4096, slot_count=4)
+    rec = record(bag, "--topics", k, ready.topic_name)
+    taken(ready)
     pub = flux.Publisher(node, k, slot_size=4096, slot_count=4)
-    publish(pub, 0, 50)
+    # Published until the recorder subscribes, then on: none from then on is missed.
+    sent = 0
+    while pub.subscriber_count == 0:
+        assert sent < 200, "the recorder had not taken the late channel after 200 frames, 10 s"
+        publish(pub, sent, 1, period=0.05)
+        sent += 1
+    publish(pub, sent, 40)
     stop(rec)
-    got = values(bag)
-    assert got and got[0] <= 10, got
-    assert got == list(range(got[0], 50)), got
+    got = [bytes(f.data)[0] for _, f in frames(bag) if f.flux_topic == k]
+    assert got and got[0] <= sent, (sent, got)
+    assert got == list(range(got[0], sent + 40)), got
 
 
 # Let go after the recorder's 10 s hold, the signpost goes with its last user; the publisher
@@ -169,7 +185,7 @@ def test_a_publisher_back_after_its_channel_was_let_go_is_recorded_at_once(node,
     rec = record(bag, "--topics", k)
     pub = flux.Publisher(node, k, slot_size=4096, slot_count=4)
     signpost = "/dev/shm" + pub.signpost_name
-    time.sleep(1.0)
+    taken(pub)
     publish(pub, 0, 20)
     del pub
     gc.collect()
@@ -177,12 +193,14 @@ def test_a_publisher_back_after_its_channel_was_let_go_is_recorded_at_once(node,
     while os.path.exists(signpost) and time.monotonic() < end:
         time.sleep(0.1)
     assert not os.path.exists(signpost)
-    pub = flux.Publisher(node, k, slot_size=4096, slot_count=4)
+    # Slots for every frame: the recorder may fall behind, and the test is about its start.
+    pub = flux.Publisher(node, k, slot_size=4096, slot_count=64)
+    taken(pub)
     publish(pub, 100, 50)
     err = stop(rec)
     assert err.count(f"recording flux channel {k}") == 2, err
     again = [v for v in values(bag) if v >= 100]
-    assert again and again[0] <= 110, again
+    assert again == list(range(100, 150)), again
 
 
 FRAME = 1920 * 1080 * 3
@@ -198,19 +216,30 @@ def burst(pub, count, gap=0.005):
         time.sleep(gap)
 
 
+# 75 MB: less than one of the two buffers of rosbag2's cache (100 MiB each by default), which
+# drops a message pushed into a full one. A longer burst needs a writer faster than the burst.
+BURST = 12
+
+
 def test_a_burst_of_large_frames_waits_in_memory_for_the_bag(node, tmp_path):
     k = key("burst")
     bag = str(tmp_path / "bag")
-    # The ZED wrapper's slot count.
-    pub = flux.Publisher(node, k, slot_size=FRAME + 4096, slot_count=8)
-    # rosbag2's cache (100 MiB by default) holds the burst while the disk catches up.
-    rec = record(bag, "--topics", k)
-    time.sleep(1.0)
-    burst(pub, 100)
-    time.sleep(0.5)
+    config = tmp_path / "slow.yaml"
+    config.write_text(SLOW_WRITER)
+    # A slot for each frame, so the recorder's thread need not keep up either.
+    pub = flux.Publisher(node, k, slot_size=FRAME + 4096, slot_count=BURST)
+    # The cache holds the burst while a writer slower than it catches up.
+    rec = record(bag, "--topics", k, "-s", "mcap", "--storage-config-file", config)
+    taken(pub)
+    burst(pub, BURST)
+    # The recorder's thread waits for the next frame once it has handed on the burst.
+    deadline = time.monotonic() + 30
+    while flux.read_channel_stats(pub.signpost_name).waiters == 0:
+        assert time.monotonic() < deadline, "the recorder had not taken the burst in 30 s"
+        time.sleep(0.02)
     err = stop(rec)
-    assert values(bag) == list(range(100)), err
-    assert f"{k}: 100 frames handed to rosbag2, 0 lost" in err, err
+    assert values(bag) == list(range(BURST)), err
+    assert f"{k}: {BURST} frames handed to rosbag2, 0 lost" in err, err
 
 
 # mcap chunks compressed at zstd's slowest level: a writer of about 150 MB/s here.
@@ -323,7 +352,7 @@ def test_frames_with_fields_in_the_arena_are_recorded_and_play_back_as_they_were
     bag = str(tmp_path / "bag")
     pub = flux.Publisher(node, k, fingerprint=Image.FINGERPRINT__, slot_size=4096, slot_count=4)
     rec = record(bag, "--topics", k)
-    time.sleep(1.0)
+    taken(pub)
     sizes = (16, 8192, 16, 8192, 16)
     for i, n in enumerate(sizes):
         b = Image.build__(pub)
@@ -383,7 +412,7 @@ def test_frames_with_fields_in_the_gpu_arena_are_recorded_and_play_back_as_they_
         node, k, fingerprint=Image.FINGERPRINT__, device="cuda", slot_size=4096, slot_count=4
     )
     rec = record(bag, "--topics", k)
-    time.sleep(1.0)
+    taken(pub)
     for v in (5, 6, 7):
         publish_device_image(pub, v, 8192)
         time.sleep(0.05)
@@ -415,9 +444,9 @@ def test_no_discovery_records_the_channels_up_at_the_start_only(node, tmp_path):
     bag = str(tmp_path / "bag")
     pub = flux.Publisher(node, early, slot_size=4096, slot_count=4)
     rec = record(bag, "--topics", early, late, "--no-discovery")
-    time.sleep(1.0)
+    # Past the one listing: the late channel comes after it.
+    taken(pub)
     pub_late = flux.Publisher(node, late, slot_size=4096, slot_count=4)
-    time.sleep(0.5)
     publish(pub, 0, 10)
     publish(pub_late, 0, 10)
     stop(rec)
@@ -430,7 +459,7 @@ def test_sim_time_records_no_frame_before_the_first_clock(node, tmp_path):
     bag = str(tmp_path / "bag")
     pub = flux.Publisher(node, k, slot_size=4096, slot_count=4)
     rec = record(bag, "--topics", k, "--use-sim-time")
-    time.sleep(1.0)
+    taken(pub)
     publish(pub, 0, 10)
     stop(rec)
     assert not os.path.exists(bag) or frames(bag) == []
@@ -446,7 +475,7 @@ def test_topic_types_select_flux_channels_by_their_ros_type(node, tmp_path):
     # Channels are found host-wide, so the Images of other processes are left out by name.
     own = f"^(?!/live{os.getpid()}/)"
     rec = record(bag, "--topic-types", "sensor_msgs/msg/Image", "--exclude-regex", own)
-    time.sleep(1.0)
+    taken(pub_image)
     publish(pub_other, 0, 5)
     for i in range(5):
         b = Image.build__(pub_image)
@@ -468,7 +497,7 @@ def test_snapshot_mode_writes_the_frames_when_asked(node, tmp_path):
     rec = record(
         bag, "--topics", k, "--snapshot-mode", "--max-cache-size", 1 << 20, "--node-name", name
     )
-    time.sleep(1.0)
+    taken(pub)
     publish(pub, 0, 10)
     time.sleep(0.3)
     call(node, Snapshot, f"/{name}/snapshot")
