@@ -109,6 +109,7 @@
 * Python `flux_wrapper` 구독에 `KEEP_ALL` QoS를 주면 flux 경로에서 depth 10으로 받았다. 이제 C++처럼 `flux.InvalidArgument`로 거절한다. ROS 경로는 그대로 받는다
 * 한 스레드가 프로세스의 첫 구독, 첫 고정 슬롯 발행자, 첫 arena를 만드는 중에 다른 스레드가 `fork()`하면, 자식이 처음 채널을 열 때 끝나지 않는 대기에 들어갔다. 이제 그 자식은 기다리지 않고, 부모가 만들던 reaper, filler, arena 없이 동작한다. arena를 만든 프로세스는 그 시점부터 `flux-filler` 스레드를 가진다
 * Python `flux_wrapper` 구독이 flux 경로에서 TRANSIENT_LOCAL을 적용하지 않았다. 발행 뒤에 만든 구독은 이미 발행된 프레임을 받지 못했다. 이제 C++처럼 연결 시점에 링에 남아 있는 프레임을 depth개까지 먼저 받는다
+* C++ `flux::Executor`가 spin 시작 전에 clock 변경으로 due가 된 ROS time timer를, 다음 clock 변경이나 다른 ROS 사건이 올 시까지 실행하지 않았다. 이제 spin이 그 timer를 받는 시점에 실행한다. Lyrical에서 발생했고, Jazzy에서는 노드의 `/parameter_events` 메시지가 executor를 깨워서 드러나지 않았다
 
 ### 리팩터링
 
