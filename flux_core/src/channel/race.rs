@@ -5,11 +5,14 @@
 
 #![allow(clippy::disallowed_types, reason = "a test")]
 
+use std::cell::Cell;
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 
-use super::{Channel, ChannelShared, Published};
+use super::shared::{AFTER_CLAIM_CAS, CLAIM_HELD, RESCAN};
+use super::{Channel, ChannelShared, MAX_RECHECKS, Published};
 use crate::executor::Control;
 use crate::qos::{MemoryPolicy, QoS};
 use crate::reader::ReaderLease;
@@ -253,4 +256,110 @@ fn a_commit_reads_its_stamp_before_the_slot_is_claimed_again() {
     assert_eq!(commits, [stamp(2)], "a stamp read after the commit");
     assert_eq!(next.commit_len(SLOT), Published::Ok);
     drop(held);
+}
+
+/// A borrow that lands between a claim's CAS and its re-check comes from a reader that may have let
+/// go of an older slot just before, one the claim already passed over as held: the claim takes
+/// that slot, not a newer frame's.
+#[test]
+fn a_claim_that_loses_its_slot_to_a_borrow_takes_the_oldest_free_one() {
+    let publisher_side = heap();
+    let sh = subscriber(&publisher_side.seg, 1);
+    sh.seg.raise_readers(1);
+    let mut publisher = channel(&publisher_side);
+    let mut sub = channel(&sh);
+    assert_eq!(publisher.publish(&[1; SLOT]), Published::Ok);
+    let held = sub.take().unwrap();
+    for id in 2..=3 {
+        assert_eq!(publisher.publish(&[id; SLOT]), Published::Ok);
+    }
+    // A fresh heap claims its slots in order: frame 1 is in slot 0, frame 2 in slot 1.
+    let borrower = Arc::clone(&sh);
+    AFTER_CLAIM_CAS.set(Some(Box::new(move || {
+        drop(held);
+        borrower.reader(1).fetch_add(1, Ordering::SeqCst);
+    })));
+    assert_eq!(publisher.publish(&[4; SLOT]), Published::Ok);
+    // The borrow under the claim ends.
+    sh.reader(1).fetch_sub(1, Ordering::SeqCst);
+    let frames: Vec<u8> = std::iter::from_fn(|| sub.take().map(|v| v.data()[0])).collect();
+    assert_eq!(frames, [2, 3, 4], "a newer frame was overwritten");
+    assert_eq!(sub.lost(), 0);
+}
+
+/// A reader that lets go of an older slot and borrows the next one between the claim's reads of
+/// the two: the claim finds both held, and takes the older one, not a newer frame's.
+#[test]
+fn a_slot_let_go_after_a_claim_went_by_it_is_taken_before_a_newer_frame() {
+    let publisher_side = heap();
+    let sh = subscriber(&publisher_side.seg, 1);
+    sh.seg.raise_readers(1);
+    let mut publisher = channel(&publisher_side);
+    let mut sub = channel(&sh);
+    assert_eq!(publisher.publish(&[1; SLOT]), Published::Ok);
+    let held = sub.take().unwrap();
+    for id in 2..=3 {
+        assert_eq!(publisher.publish(&[id; SLOT]), Published::Ok);
+    }
+    // A fresh heap claims its slots in order: frame 1 is in slot 0, frame 2 in slot 1.
+    let borrower = Arc::clone(&sh);
+    CLAIM_HELD.set(Some(Box::new(move || {
+        drop(held);
+        borrower.reader(1).fetch_add(1, Ordering::SeqCst);
+    })));
+    assert_eq!(publisher.publish(&[4; SLOT]), Published::Ok);
+    sh.reader(1).fetch_sub(1, Ordering::SeqCst);
+    let frames: Vec<u8> = std::iter::from_fn(|| sub.take().map(|v| v.data()[0])).collect();
+    assert_eq!(frames, [2, 3, 4], "a newer frame was overwritten");
+    assert_eq!(sub.lost(), 0);
+}
+
+/// A subscriber that lets go of the oldest slot each time the claim finds it held, and takes it
+/// again each time the claim starts over: the claim starts over `MAX_RECHECKS` times, then takes
+/// the next slot.
+#[test]
+fn a_claim_whose_oldest_slot_keeps_being_let_go_and_taken_again_ends() {
+    fn let_go(sh: Arc<ChannelShared>) {
+        CLAIM_HELD.set(Some(Box::new(move || {
+            sh.reader(0).fetch_sub(1, Ordering::SeqCst);
+            let_go(sh);
+        })));
+    }
+    fn take_again(sh: Arc<ChannelShared>, starts: Rc<Cell<u32>>) {
+        RESCAN.set(Some(Box::new(move || {
+            starts.set(starts.get() + 1);
+            assert!(starts.get() <= 1000, "a claim started over 1000 times");
+            sh.reader(0).fetch_add(1, Ordering::SeqCst);
+            take_again(sh, starts);
+        })));
+    }
+    let publisher_side = heap();
+    let sh = subscriber(&publisher_side.seg, 1);
+    sh.seg.raise_readers(1);
+    let mut publisher = channel(&publisher_side);
+    for id in 1..=3 {
+        assert_eq!(publisher.publish(&[id; SLOT]), Published::Ok);
+    }
+    // Frame 1, in slot 0.
+    sh.reader(0).fetch_add(1, Ordering::SeqCst);
+    let starts = Rc::new(Cell::new(0));
+    let_go(Arc::clone(&sh));
+    take_again(Arc::clone(&sh), Rc::clone(&starts));
+    assert_eq!(publisher.publish(&[4; SLOT]), Published::Ok);
+    CLAIM_HELD.set(None);
+    RESCAN.set(None);
+    assert_eq!(starts.get(), MAX_RECHECKS);
+    assert_eq!(sh.reader(0).load(Ordering::SeqCst), 0);
+    let ticket = |s| {
+        publisher_side
+            .seg
+            .slot(s)
+            .commit_ticket
+            .load(Ordering::SeqCst)
+    };
+    assert_eq!(
+        [ticket(0), ticket(1), ticket(2)],
+        [1, 4, 3],
+        "frame 2's slot goes"
+    );
 }
