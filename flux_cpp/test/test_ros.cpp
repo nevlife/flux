@@ -1828,6 +1828,37 @@ TEST_F(Ros, ARosTimeTimerFollowsTheRosClock)
   }
 }
 
+// The timer comes due before the spin starts and the clock is not stepped again: only the look
+// the executor takes at the timer as it hooks it can run it. The timer's group alone is added, so
+// no other entity of the node (parameter services, on rclcpp 28 the parameter event subscription)
+// wakes the spin.
+TEST_F(Ros, ARosTimeTimerTheClockMadeDueBeforeTheSpinRuns)
+{
+  const auto node = std::make_shared<rclcpp::Node>(
+    "flux_due_timer", rclcpp::NodeOptions().start_parameter_event_publisher(false));
+  const rclcpp::Clock::SharedPtr clock = node->get_clock();
+  rcl_clock_t * rcl = clock->get_clock_handle();
+  ASSERT_EQ(rcl_enable_ros_time_override(rcl), RCL_RET_OK);
+  rcl_time_point_value_t now = 1'000'000'000;
+  const auto set = [&](rcl_time_point_value_t t) {
+    const std::lock_guard<std::mutex> lk(clock->get_clock_mutex());
+    ASSERT_EQ(rcl_set_ros_time_override(rcl, t), RCL_RET_OK);
+  };
+  set(now);
+  const auto group =
+    node->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive, false);
+  std::atomic<int> ticks{0};
+  auto timer = rclcpp::create_timer(node, clock, 50ms, [&] { ++ticks; }, group);
+  ex_->add_callback_group(group, node->get_node_base_interface());
+  for (int i = 0; i < 5; ++i) {
+    now += 10'000'000;
+    set(now);
+  }
+  ASSERT_TRUE(timer->is_ready());
+  const Spinning spin{*ex_};
+  EXPECT_TRUE(eventually([&] { return ticks.load() > 0; })) << "the due timer did not run";
+}
+
 TEST_F(Ros, MisuseIsRefusedUpFront)
 {
   flux::Publisher pub(*node_, topic("misuse"), slots(kSlot, kSlots));
