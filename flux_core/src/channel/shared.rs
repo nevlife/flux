@@ -1068,6 +1068,14 @@ impl ChannelShared {
         self.seg.reader(slot, self.index())
     }
 
+    /// Whether `s` is claimed or a reader holds it, read as `try_claim` first reads it.
+    pub(super) fn held(&self, s: u32) -> bool {
+        let readers = self.seg.readers(s);
+        self.seg.slot(s).commit_ticket.load(Ordering::Relaxed) == TICKET_CLAIMED
+            // order: readers
+            || !readers_free(readers, self.seg.readers_in_use(Ordering::Acquire), Ordering::Acquire)
+    }
+
     /// Claims `s` if no reader holds it, and leaves it as it was otherwise.
     pub(super) fn try_claim(&self, s: u32) -> bool {
         try_claim(self.seg.slot(s), self.seg.readers(s), |o| {
@@ -1378,6 +1386,8 @@ fn try_claim(sl: &SlotHeader, readers: &[AtomicU32], in_use: impl Fn(Ordering) -
     // order: readers
     if old == TICKET_CLAIMED || !readers_free(readers, in_use(Ordering::Acquire), Ordering::Acquire)
     {
+        #[cfg(test)]
+        hook(&CLAIM_HELD);
         return false;
     }
     if sl
@@ -1388,6 +1398,8 @@ fn try_claim(sl: &SlotHeader, readers: &[AtomicU32], in_use: impl Fn(Ordering) -
     {
         return false;
     }
+    #[cfg(test)]
+    hook(&AFTER_CLAIM_CAS);
     // order: readers
     if !readers_free(readers, in_use(Ordering::SeqCst), Ordering::SeqCst) {
         // Borrowed under us before a byte was written: the frame is still whole.
@@ -1402,6 +1414,24 @@ thread_local! {
     /// Runs once on this thread between a commit's ticket and its `latest`, to order two commits.
     pub(super) static BEFORE_LATEST: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
+    /// Runs once on this thread when a claim first finds a slot held, to let go of one under it.
+    pub(super) static CLAIM_HELD: Hook = const { std::cell::Cell::new(None) };
+    /// Runs once on this thread between a claim's CAS and its re-check, to borrow under it.
+    pub(super) static AFTER_CLAIM_CAS: Hook = const { std::cell::Cell::new(None) };
+    /// Runs once on this thread when a claim starts its scan over.
+    pub(super) static RESCAN: Hook = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) type Hook = std::cell::Cell<Option<Box<dyn FnOnce()>>>;
+
+/// Runs and clears `hook`. A publisher dropped while thread-locals go claims its slots, after the
+/// hook itself may be gone.
+#[cfg(test)]
+pub(super) fn hook(hook: &'static std::thread::LocalKey<Hook>) {
+    if let Some(f) = hook.try_with(Hook::take).ok().flatten() {
+        f();
+    }
 }
 
 /// Where an `add_waiter` counted: a lease can arrive before the matching remove.

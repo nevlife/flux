@@ -51,6 +51,10 @@ pub(crate) use shared::{ChannelShared, Owned, Waiter};
 pub use view::{Frame, GpuBlock, GpuHeap};
 
 const MAX_RETRIES: u32 = 64;
+// A claim re-reads the slots ahead of a free one at most this often, and starts over at most as
+// often: with n slots, at most (MAX_RECHECKS + 1) * 2n slot reads and MAX_RECHECKS * (n - 1)
+// re-reads. Past it, a claim takes the free slot it is at, as one scan does.
+const MAX_RECHECKS: u32 = 4;
 // Bounds one park inside take_blocking: the next take is what notices a publisher restart.
 const MAX_PARK_NS: i64 = 100_000_000;
 
@@ -847,8 +851,7 @@ impl Channel {
             return Some(slot);
         }
         for result in [trace::CLAIM_OK, trace::CLAIM_RECLAIMED] {
-            let found = self.order.queue.iter().position(|&s| self.sh.try_claim(s));
-            if let Some(slot) = found.and_then(|i| self.order.queue.remove(i)) {
+            if let Some(slot) = self.claim_first_free() {
                 self.sh.free_owned(slot);
                 event!(flux_trace_claim(self.trace_handle(), slot, result, loan));
                 return Some(slot);
@@ -860,6 +863,35 @@ impl Channel {
         }
         if !asked && let Some(slot) = self.add_slot(loan) {
             return Some(slot);
+        }
+        None
+    }
+
+    /// The first slot in claim order no reader holds, claimed. Before it takes a free slot past the
+    /// front, it reads the slots ahead again: a reader may have let go of one since the scan went
+    /// by it, and then the scan starts over. One let go after that re-read is left to the next
+    /// claim.
+    fn claim_first_free(&mut self) -> Option<u32> {
+        let mut rechecks = 0;
+        let mut i = 0;
+        while let Some(&s) = self.order.queue.get(i) {
+            if i > 0 && rechecks < MAX_RECHECKS {
+                if self.sh.held(s) {
+                    i += 1;
+                    continue;
+                }
+                rechecks += 1;
+                if self.order.queue.range(..i).any(|&p| !self.sh.held(p)) {
+                    #[cfg(test)]
+                    shared::hook(&shared::RESCAN);
+                    i = 0;
+                    continue;
+                }
+            }
+            if self.sh.try_claim(s) {
+                return self.order.queue.remove(i);
+            }
+            i += 1;
         }
         None
     }
