@@ -1,5 +1,6 @@
 // flux::Publisher::mirror_to_ros against an rclcpp subscriber in the same process.
 
+#include "flux/detail/ros_relay_rclcpp.hpp"
 #include "flux/publisher.hpp"
 
 #include <rclcpp/rclcpp.hpp>
@@ -16,10 +17,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -393,6 +396,23 @@ TEST_F(MirrorQos, AFramePublishedBeforeAnySubscriberReachesLaterTransientLocalOn
   spinning([] { return false; }, 300ms);
   EXPECT_EQ(first.zs(), std::vector<double>{42.0});
   EXPECT_EQ(second.zs(), std::vector<double>{42.0});
+}
+
+// The frames a mirror given `qos` keeps waiting for a conversion, which mirror_to_ros(qos) takes.
+auto mirror_depth(const rclcpp::QoS & qos) -> std::size_t
+{
+  flux::detail::RelayLife life(flux::detail::fixed_policy(qos));
+  life.look(std::nullopt);
+  return life.qos().depth;
+}
+
+// rclcpp's KeepAll has a depth of 0 and rclpy's KEEP_ALL one of 10; a keep-all mirror keeps 10,
+// ROS 2's default depth, whatever the depth. As Python's test_a_keep_all_mirror_keeps_ten_frames.
+TEST(MirrorDepth, AKeepAllMirrorKeepsTenFrames)
+{
+  EXPECT_EQ(mirror_depth(rclcpp::QoS(rclcpp::KeepAll())), 10U);
+  EXPECT_EQ(mirror_depth(rclcpp::QoS(3).keep_all()), 10U);
+  EXPECT_EQ(mirror_depth(rclcpp::QoS(3)), 3U);
 }
 
 // A QoS given to mirror_to_ros is the one offered, whatever the subscribers ask. A reliable

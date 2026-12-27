@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 import rclpy
 from ament_index_python.packages import get_package_prefix
-from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Image as RosImage
 from sensor_msgs.msg import Imu
 from sensor_msgs_flux import image, imu, imu_ros
@@ -484,6 +484,38 @@ def test_dropping_a_mirrored_publisher_stops_its_thread(node):
     del pub
     gc.collect()
     assert eventually(lambda: all(t.name != name for t in threading.enumerate()), limit=2.0)
+
+
+def test_a_keep_all_mirror_keeps_ten_frames(node, monkeypatch):
+    """As C++'s MirrorDepth.AKeepAllMirrorKeepsTenFrames: the frames a mirror keeps waiting for a
+    conversion are 10, ROS 2's default depth, for KEEP_ALL whatever its depth."""
+    made = []
+    real = flux._Mirror
+
+    def kept(*args):
+        made.append(real(*args))
+        return made[-1]
+
+    monkeypatch.setattr(flux, "_Mirror", kept)
+    pubs = [
+        flux.Publisher(
+            node,
+            topic(f"mirror_depth{i}"),
+            fingerprint=imu.FINGERPRINT__,
+            mirror_to_ros=True,
+            mirror_qos=qos,
+            **SMALL,
+        )
+        for i, qos in enumerate(
+            [
+                QoSProfile(history=HistoryPolicy.KEEP_ALL),
+                QoSProfile(history=HistoryPolicy.KEEP_ALL, depth=3),
+                QoSProfile(depth=3),
+            ]
+        )
+    ]
+    assert [m.relay.depth for m in made] == [10, 10, 3]
+    del pubs
 
 
 def test_an_untyped_publisher_has_no_mirror(node):

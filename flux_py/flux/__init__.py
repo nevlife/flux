@@ -125,6 +125,7 @@ _TURN_NS = _flux.DEFAULT_TURN_NS
 # Spins still running, as at exit they may be on daemon threads.
 _live = weakref.WeakSet()
 _MIRROR_POLL_S = 0.1
+_KEEP_ALL_DEPTH = 10  # a KEEP_ALL mirror_qos's, ROS 2's default: C++'s detail::kKeepAllDepth
 
 
 def _cuda(device):
@@ -250,17 +251,18 @@ def _qos(qos):
 
 
 def _start_mirror(publisher, node, qos):
-    from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+    from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 
     if isinstance(qos, int):
         qos = QoSProfile(depth=qos)
     if qos is None:
         policy = {}
     else:
+        keep_all = qos.history == HistoryPolicy.KEEP_ALL
         policy = {
             "reliable": qos.reliability == ReliabilityPolicy.RELIABLE,
             "transient_local": qos.durability == DurabilityPolicy.TRANSIENT_LOCAL,
-            "depth": max(1, qos.depth),
+            "depth": _KEEP_ALL_DEPTH if keep_all else max(1, qos.depth),
         }
     relay = _flux._RosMirror(publisher, publisher.signpost_name, publisher._fingerprint, **policy)
     mirror = _Mirror(node, relay, publisher.topic_name, qos)
@@ -386,7 +388,7 @@ class Publisher(_flux._Publisher):
         every frame as its ROS 2 message on the same topic while a ROS 2 subscriber wants it, by
         flux_bridge's rules: at depth 1, reliable when a subscription of the topic asks for
         reliable or transient_local, transient_local when one asks for that. mirror_qos (an rclpy
-        QoSProfile or a depth) gives the QoS instead.
+        QoSProfile or a depth) gives the QoS instead, a KEEP_ALL one at depth 10.
         aux_size gives each slot that many bytes of host memory beside its payload: a loan writes
         them through
         loan.aux and loan.aux_len, and flux.aux(frame) reads them. commit_after_callback holds

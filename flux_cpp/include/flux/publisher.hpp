@@ -64,7 +64,7 @@ public:
 
   // Also publishes each frame as its ROS 2 message on this topic while a ROS 2 subscriber wants
   // it: with `qos`, or else with what the topic's subscribers ask for, as flux_bridge's relay.
-  // `qos->depth()` frames wait for a conversion that falls behind. A second call does nothing.
+  // `qos->depth()` frames (KeepAll: 10) wait for a slow conversion. A second call does nothing.
   void mirror_to_ros(const std::optional<rclcpp::QoS> & qos = std::nullopt);
 
   // Backpressure while every slot is borrowed: the frame is dropped.

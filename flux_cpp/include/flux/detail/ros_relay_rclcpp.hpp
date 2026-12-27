@@ -6,6 +6,7 @@
 #include <rclcpp/node_interfaces/node_graph_interface.hpp>
 #include <rclcpp/qos.hpp>
 
+#include <cstddef>
 #include <optional>
 #include <vector>
 
@@ -29,13 +30,17 @@ inline auto ros_qos(const RelayQos & q) -> rclcpp::QoS
   return r;
 }
 
+// The depth a keep-all QoS is relayed at, ROS 2's default: flux has no keep-all, and rclcpp's
+// KeepAll has a depth of 0 where rclpy's has 10. Python's mirror uses the same number.
+inline constexpr std::size_t kKeepAllDepth = 10;
+
 // A QoS given by the caller: nothing follows the subscribers.
 inline auto fixed_policy(const rclcpp::QoS & q) -> RelayPolicy
 {
   RelayPolicy p;
   p.reliable = q.reliability() == rclcpp::ReliabilityPolicy::Reliable;
   p.transient_local = q.durability() == rclcpp::DurabilityPolicy::TransientLocal;
-  p.depth = q.depth();
+  p.depth = q.history() == rclcpp::HistoryPolicy::KeepAll ? kKeepAllDepth : q.depth();
   return p;
 }
 

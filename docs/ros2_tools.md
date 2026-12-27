@@ -87,7 +87,7 @@ mirror를 활성화하면 발행자가 같은 이름의 ROS 2 토픽도 발행�
 | ROS 2 구독자가 없는 경우 | flux 구독을 해제하고 100 ms마다 ROS 그래프에서 그 토픽의 구독자와 각 구독자가 요청한 QoS를 읽는다. 구독자 번호(`max_subscribers`)를 차지하지 않는다. ROS 2 발행자는 그동안에도 남아 있으므로 bridge는 이 토픽을 중계하지 않는다 |
 | ROS 2 구독자가 있는 경우 | flux 구독자 하나로 연결되므로 구독자 번호 하나를 사용한다. 발행자의 `subscriber_count`에도 1로 들어간다 |
 | DDS QoS | 기본은 bridge의 기본값(`auto`, depth 1)과 같은 규칙이다. 그 토픽의 ROS 2 구독자가 요청한 reliability와 durability로 발행하고, 더 강한 요청이 나타나면 ROS 2 발행자를 다시 만든다([DDS QoS](#dds-qos)). C++ `mirror_to_ros(qos)`, Python `mirror_qos`로 QoS를 주면 그 QoS 그대로 발행한다 |
-| flux QoS | depth는 DDS QoS의 depth와 같다(기본 1). DDS QoS가 transient_local이면 replay도 depth와 같다. `max_borrow` 1 |
+| flux QoS | depth는 DDS QoS의 depth와 같다(기본 1, `KEEP_ALL`이면 QoS의 depth와 상관없이 10). DDS QoS가 transient_local이면 replay도 depth와 같다. `max_borrow` 1 |
 | 생성 비용 | 활성화할 때 설치된 `.msg`를 모두 읽는다 |
 | 거절하는 것 | 타입이 없는 발행자(`kNoSchema`, `NO_SCHEMA`), fingerprint가 설치된 `.msg`에 없는 발행자, 설치된 타입의 GPU 메모리 채널이 아닌 GPU 메모리 발행자. C++은 `flux::Error`, Python은 `flux.Error`(`INVALID_ARGUMENT`)다 |
 | Python | 스레드는 `threading.Thread`이고 rclpy 발행자에 `bytes`로 발행한다. 발행자 객체가 사라지면 스레드도 종료된다 |
@@ -165,7 +165,7 @@ flux_wrapper::Subscription<my_msgs::msg::Foo> sub(
 
 - `publish(std::unique_ptr<Msg>)`와 `publish(const Msg &)`는 이미 만든 ROS 메시지를 보낸다. flux 경로에서는 슬롯과 arena로 한 번 복사한다. 메시지를 계속 사용하는 쪽은 `const Msg &`를 사용한다. ROS 경로에서 복사본을 만들지 않는다.
 - `publish()`는 `flux_wrapper::PublishResult`를 반환한다. 메시지가 나갔으면 참이고(`if (!pub.publish(m))`), 아니면 `status()`가 이유(`Published::Backpressure`는 빈 슬롯 없음, `TooLarge`는 필드가 슬롯이나 aux에 들어가지 않음, `DeviceError`는 CUDA 복사 실패 등)다. 결과를 버리면 컴파일러가 경고한다. Python은 `PublishResult`(참과 거짓, `status`는 `"backpressure"` 같은 문자열)다.
-- mirror는 발행자에 준 QoS로 ROS 2 토픽을 발행한다. ROS 경로와 같으므로, 기본 QoS(reliable)로 만든 일반 ROS 노드도 받는다. QoS의 depth만큼 mirror가 변환이 밀린 프레임을 기다린다.
+- mirror는 발행자에 준 QoS로 ROS 2 토픽을 발행한다. ROS 경로와 같으므로, 기본 QoS(reliable)로 만든 일반 ROS 노드도 받는다. QoS의 depth만큼(`KEEP_ALL`이면 10) mirror가 변환이 밀린 프레임을 기다린다.
 - `get_subscription_count()`는 ROS 경로에서 rclcpp 값을, flux 경로에서 `subscriber_count()`를 반환한다.
 - `PublisherOptions::alloc`(Python `alloc="arena"|"slot"`)은 flux 경로의 `Cpu` 발행자에만 적용된다. 기본 `Arena`는 `data`를 발행 프로세스의 arena에 저장한다. `Slot`은 `data`까지 모두 슬롯 안에 두고, 슬롯(기본 4 MiB)에 들어가지 않는 메시지는 보내지 않는다. Jetson 같은 통합 GPU에서 `Device::Cuda` 구독은 두 발행자의 `data`를 모두 복사 없이 GPU에서 읽는다. `Arena` 발행자의 `data`는 구독 프로세스가 arena를 GPU에 등록해서 읽는다([gpu.md](gpu.md)).
 - `flux_wrapper::create_publisher<Msg>(node, topic, qos, options)`와 `flux_wrapper::create_subscription<Msg>(node, topic, qos, callback, options)`는 `rclcpp`처럼 `shared_ptr`를 반환한다. 생성자도 그대로 쓸 수 있다.
