@@ -974,6 +974,10 @@ mod tests {
     /// next chunk on the connection it has.
     #[test]
     fn a_new_peer_lets_go_of_only_the_peers_that_hung_up() {
+        // A child forked meanwhile would hold a copy of the connection that leaves, open.
+        let _forks = crate::sys::TEST_FORKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let endpoint = endpoint("peers");
         let share = Share::new(CHUNK);
         share.push(null());
