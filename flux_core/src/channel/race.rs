@@ -363,3 +363,38 @@ fn a_claim_whose_oldest_slot_keeps_being_let_go_and_taken_again_ends() {
         "frame 2's slot goes"
     );
 }
+
+/// A commit reads the clock, another commit overtakes it with a later reading and moves the sweep
+/// gate, and the first then compares its earlier time with the gate: the gate stays.
+#[test]
+fn a_commit_overtaken_at_the_sweep_gate_leaves_the_gate_where_it_was_put() {
+    // The gate opens a second after the last sweep, so the clock must read past that.
+    if cfg!(miri) {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    let sh = heap();
+    let mut publisher = Channel::with_shared(Arc::clone(&sh), MemoryPolicy::default());
+    let mut other = Channel::with_shared(Arc::clone(&sh), MemoryPolicy::default());
+    let waiter = sh.add_waiter();
+    let mut loan = publisher.loan().unwrap();
+    loan.data_mut().fill(1);
+    let moved = Rc::new(Cell::new(0));
+    let (to, gate) = (Rc::clone(&moved), Arc::clone(&sh));
+    super::shared::BEFORE_LATEST.set(Some(Box::new(move || {
+        // The clock is in ns: the second commit's time is later only once one has passed.
+        let t = crate::sys::monotonic_ns();
+        while crate::sys::monotonic_ns() == t {
+            std::hint::spin_loop();
+        }
+        assert_eq!(other.publish(&[2; SLOT]), Published::Ok);
+        to.set(gate.last_sweep_ns.load(Ordering::Relaxed));
+    })));
+    assert_eq!(loan.commit_len(SLOT), Published::Ok);
+    assert_ne!(
+        moved.get(),
+        0,
+        "the overtaking commit did not move the gate"
+    );
+    assert_eq!(sh.last_sweep_ns.load(Ordering::Relaxed), moved.get());
+    sh.remove_waiter(waiter);
+}

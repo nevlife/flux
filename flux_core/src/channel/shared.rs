@@ -1153,7 +1153,8 @@ impl ChannelShared {
             sys::futex_wake(&ctrl.wakeup);
             // A subscriber killed while parked never takes its count back, and then every
             // publish pays the wake syscall.
-            if now - self.last_sweep_ns.load(Ordering::Relaxed) >= SWEEP_NS {
+            // Saturating: a commit that overtook this one may have stored a later time.
+            if now.saturating_sub(self.last_sweep_ns.load(Ordering::Relaxed)) >= SWEEP_NS {
                 self.last_sweep_ns.store(now, Ordering::Relaxed);
                 self.reclaim_dead();
             }
