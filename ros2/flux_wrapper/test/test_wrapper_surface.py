@@ -119,8 +119,8 @@ ALLOWED = {
     ),
     ("params", "message_filters::Stamped.__init__"): f"{FORCED}: a C++ aggregate",
     ("params", "message_filters::Subscriber.__init__"): (
-        f"{FORCED}: msg_type is C++'s template argument; callback_group and device are"
-        " SubscriptionOptions' fields"
+        f"{FORCED}: msg_type is C++'s template argument; callback_group, device, max_borrow,"
+        " transport and jpeg_backend are SubscriptionOptions' fields"
     ),
     ("member", "View.field"): (
         f"{IDIOM}: view.fields, a list; the x__size() shape is for generated code only"

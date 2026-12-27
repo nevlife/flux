@@ -1796,6 +1796,46 @@ def test_a_gpu_decoding_subscription_gives_the_image(node):
         pub.set_compressed("off")
 
 
+def test_a_message_filters_input_takes_the_subscription_options(node):
+    """As C++'s AMessageFiltersInputTakesTheSubscriptionOptions: a message_filters input takes
+    max_borrow, transport and jpeg_backend as flux_wrapper.Subscription does, max_borrow raised
+    to queue_size + 1."""
+    from flux_wrapper.message_filters import Subscriber
+
+    with pytest.raises(ValueError):
+        Subscriber(node, PointCloud2, "py_mf_cloud", 2, 4, transport="compressed")
+    decoded = Subscriber(
+        node, Image, "py_mf_decoded", 2, 4, transport="compressed", jpeg_backend="cpu"
+    )
+    assert not decoded.subscription.decodes_on_gpu
+    got, done = [], threading.Event()
+
+    def on_image(m):
+        if not done.is_set():
+            got.append(m.view.encoding)
+            done.set()
+
+    decoded.registerCallback(on_image)
+    pub = flux_wrapper.Publisher(
+        node, Image, "py_mf_decoded", 4, compressed="always", jpeg_backend="cpu"
+    )
+    m = gradient_image("rgb8")
+    run_until(node, decoded, done, lambda: pub.publish(m))
+    assert got == ["rgb8"]
+    assert decoded.forwarded >= 1
+    pub.set_compressed("off")
+    if EXPECT_FLUX:
+        import flux
+
+        slots = flux_wrapper.Publisher(node, Image, "py_mf_slots", 4, slot_count=5)
+        assert slots.uses_flux
+        with pytest.raises(flux.InvalidArgument):
+            Subscriber(node, Image, "py_mf_slots", 2, 4, max_borrow=5)
+        with pytest.raises(flux.InvalidArgument):
+            Subscriber(node, Image, "py_mf_slots", 5, 4, max_borrow=1)
+        assert Subscriber(node, Image, "py_mf_slots", 2, 4, max_borrow=4).subscription.uses_flux
+
+
 def test_a_compressor_works_on_a_node_nobody_spins(node):
     """A publishing loop that never spins its node still gets <topic>/compressed: the compressor
     takes the images on a thread, and on the ROS path a node, of its own."""

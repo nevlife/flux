@@ -170,6 +170,7 @@
 * C++와 같은 Python API(생성 코드와 `flux.wire`): 생성된 `View`의 속성 `size__`, `budget__`, `Builder`의 속성 `ok__`, 메시지 이름의 클래스(C++ struct와 같은 이름 공간)가 갖는 원소 클래스와 `TENSOR_AT__`, `flux.wire.DeviceSpan.size`, `flux.wire.Tensor.strides`(원소 단위, C-contiguous면 빈 tuple). C++ 생성 원소 `Builder`의 `kStride`, `kAlign`
 * C++와 같은 Python API(`flux_wrapper`): `Executor.remove_node()`, `Executor.spin_until_future_complete(future, timeout_sec=None)`, `Executor.on_callback(hook)`. Python과 같은 C++ API: `flux_wrapper::Publisher::compressor()`
 * 콜백이 끝난 뒤 발행: C++ `PublisherOptions::commit_after_callback`, Python `Publisher(commit_after_callback=...)`, C `flux_channel_set_commit_after_callback`. C++ `flux::CallbackScope`, Python `flux.callback_scope`. Join: C++ `flux::Join`, `flux::Executor::add(Join &)`, `flux::PartitionedExecutor::add(Join &, group)`, Python `flux.Join`. 번호로 짝짓기: C++ `flux::JoinOptions`, `flux::stamp_of`, Python `flux.stamp_of`. C `flux_join_*`(바인딩용). C `flux_source.due`
+* C++와 같은 Python API(`flux_wrapper`): `message_filters.Subscriber`의 이름 인자 `max_borrow`, `transport`, `jpeg_backend`
 
 ### 호환이 깨지는 변경
 

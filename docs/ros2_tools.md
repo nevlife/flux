@@ -223,7 +223,7 @@ sync.registerCallback(std::bind(on_pair, std::placeholders::_1, std::placeholder
 - 인자는 `(node, topic, queue_size, qos, options = {})`이고, flux의 `flux::message_filters::Subscriber`와 같은 순서다. `queue_size`는 synchronizer나 `Cache`의 큐 크기다. 큐에 든 메시지가 View를 보유하고 필터는 버리기 전에 새 것을 넣으므로, `max_borrow`를 큐 크기 + 1로 올린다. flux 경로에서는 슬롯이 그보다 많지 않은 발행자를 거절한다.
 - stamp가 음수인 메시지는 ROS 시각이 아니어서 필터가 예외를 던진다. 그래서 넘기지 않고 `unreadable()`로 센다. 넘긴 수는 `forwarded()`다.
 - 일반 ROS 구독(`message_filters::Subscriber<Imu>` 등)과 같은 synchronizer에 함께 넣을 수 있다.
-- Python은 `flux_wrapper.message_filters.Subscriber(node, msg_type, topic, queue_size, qos)`다. synchronizer가 받는 메시지는 `header`와 `view`를 가진 `Stamped`이고, 구독은 `flux_wrapper.Executor`에 `add()`한다.
+- Python은 `flux_wrapper.message_filters.Subscriber(node, msg_type, topic, queue_size, qos)`다. 이름 인자 `callback_group`, `device`, `max_borrow`, `transport`, `jpeg_backend`는 `flux_wrapper.Subscription`의 것과 같고, `max_borrow`를 올리는 규칙은 C++와 같다. synchronizer가 받는 메시지는 `header`와 `view`를 가진 `Stamped`이고, 구독은 `flux_wrapper.Executor`에 `add()`한다.
 
 ### GPU(C++)
 

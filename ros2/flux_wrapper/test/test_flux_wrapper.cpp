@@ -3369,3 +3369,49 @@ TEST_F(WrapperTest, AGpuDecodingSubscriptionGivesTheImage)
     EXPECT_EQ(sub.rejected(), 0U);
   }
 }
+
+// A message_filters input takes the SubscriptionOptions as a Subscription does, max_borrow raised
+// to queue_size + 1. As Python's test_a_message_filters_input_takes_the_subscription_options.
+TEST_F(WrapperTest, AMessageFiltersInputTakesTheSubscriptionOptions)
+{
+  using flux_wrapper::message_filters::Stamped;
+  using flux_wrapper::message_filters::Subscriber;
+  flux_wrapper::SubscriptionOptions so;
+  so.transport = flux_wrapper::Transport::Compressed;
+  EXPECT_THROW(
+    Subscriber<PointCloud2>(node(), "mf_cloud", 2, rclcpp::QoS(4), so), std::invalid_argument);
+  so.jpeg_backend = flux_wrapper::JpegBackend::Cpu;
+  Subscriber<Image> decoded(node(), "mf_decoded", 2, rclcpp::QoS(4), so);
+  EXPECT_FALSE(decoded.subscription().decodes_on_gpu());
+  std::optional<std::string> encoding;
+  std::atomic<bool> done{false};
+  decoded.registerCallback([&](const std::shared_ptr<const Stamped<Image>> & m) {
+    if (!done) {
+      encoding = std::string(m->view->encoding());
+      done = true;
+    }
+  });
+  flux_wrapper::PublisherOptions options;
+  options.compressed = flux_wrapper::Compressed::Always;
+  options.jpeg_backend = flux_wrapper::JpegBackend::Cpu;
+  flux_wrapper::Publisher<Image> pub(node(), "mf_decoded", rclcpp::QoS(4), options);
+  const Image m = gradient_image("rgb8", 0);
+  run_until(done, [&] { EXPECT_TRUE(pub.publish(m)); });
+  EXPECT_EQ(encoding, "rgb8");
+  EXPECT_GE(decoded.forwarded(), 1U);
+#ifdef USE_FLUX_ENABLED
+  if (expect_flux()) {
+    flux_wrapper::PublisherOptions five;
+    five.slot_count = 5;
+    flux_wrapper::Publisher<Image> slots(node(), "mf_slots", rclcpp::QoS(4), five);
+    flux_wrapper::SubscriptionOptions mo;
+    mo.max_borrow = 5;
+    EXPECT_THROW(Subscriber<Image>(node(), "mf_slots", 2, rclcpp::QoS(4), mo), flux::Error);
+    mo.max_borrow = 1;
+    EXPECT_THROW(Subscriber<Image>(node(), "mf_slots", 5, rclcpp::QoS(4), mo), flux::Error);
+    mo.max_borrow = 4;
+    const Subscriber<Image> fits(node(), "mf_slots", 2, rclcpp::QoS(4), mo);
+    EXPECT_TRUE(fits.subscription().uses_flux());
+  }
+#endif
+}
