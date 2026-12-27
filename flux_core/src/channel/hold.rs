@@ -71,7 +71,10 @@ pub fn close(completed: bool) {
     // publish, and that publish is not held now.
     let mut held = HELD.take();
     for h in &held {
-        if completed {
+        if h.sh.inherited() {
+            // A forked child's copy of the scope: the frame is its parent's to publish or drop.
+            h.sh.held.fetch_sub(1, Ordering::Relaxed);
+        } else if completed {
             h.sh.finish_commit(h.slot, &h.meta);
             h.sh.held.fetch_sub(1, Ordering::Relaxed);
         } else {

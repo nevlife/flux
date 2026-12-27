@@ -140,6 +140,11 @@ impl Channel {
         if g.want.load(Ordering::Relaxed) == 0 {
             return;
         }
+        // The publish or loan that follows is refused in a forked child; the resize stays its
+        // parent's.
+        if self.sh.inherited() {
+            return;
+        }
         // A held commit lands on this segment once its callback ends; subscribers that moved on
         // by then would never see it.
         if self.sh.held.load(Ordering::Relaxed) > 0 {
@@ -397,5 +402,35 @@ mod tests {
             "the old segment's subscribers were not woken"
         );
         assert_eq!(waiter.join().unwrap(), Some(5 * MIB));
+    }
+
+    /// A publish in a forked child is refused. It is refused before it takes over a resize the
+    /// parent has waiting, which would send the parent's subscribers to a segment the parent is
+    /// not on yet.
+    #[test]
+    fn a_forked_childs_publish_leaves_a_resize_its_parent_has_not_taken() {
+        let n = name("fork_move");
+        let mut p = publisher(&n, 0, Growth::PowerOfTwo);
+        assert_eq!(p.publish(&vec![1u8; 5 * MIB]), Published::TooLarge);
+        assert!(soon(|| p.sh.grow.get().unwrap().made.lock().is_some()));
+        let epoch = crate::manifest::read_channel_stats(&n).epoch;
+        let seq = p.wake_seq();
+        // SAFETY: the child publishes once and ends with _exit.
+        let pid = unsafe { crate::sys::test_fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            // SAFETY: plain syscall; a child stuck on a lock its parent held dies of SIGALRM.
+            unsafe { libc::alarm(60) };
+            let refused = p.publish(&[1]) == Published::NotPublisher;
+            // SAFETY: ends the child without the parent's destructors.
+            unsafe { libc::_exit(i32::from(!refused)) };
+        }
+        let mut status = 0;
+        // SAFETY: reaps our own child.
+        assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, 0) }, pid);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+        assert_eq!(crate::manifest::read_channel_stats(&n).epoch, epoch);
+        assert_eq!(p.wake_seq(), seq, "the child woke the parent's subscribers");
+        assert!(publish_soon(&mut p, &vec![1u8; 5 * MIB]));
     }
 }

@@ -315,3 +315,31 @@ fn a_held_frame_reaches_a_later_stage_of_the_same_executor_in_the_pass() {
     assert_eq!(ex.dispatch().unwrap(), 2);
     assert_eq!(got.load(Ordering::Relaxed), 1);
 }
+
+/// A callback that forks: the child's copy of the scope holds the same commits, in a process that
+/// is not the publisher. The child takes no lock and exits at once, so the test need not run alone.
+#[test]
+fn a_forked_child_ending_the_scope_leaves_the_held_commit_to_its_parent() {
+    let name = topic("fork_held");
+    let mut p = publisher(&name, true);
+    let mut seen = subscriber(&name, 4);
+    assert!(hold::open());
+    assert_eq!(p.publish(b"a"), Published::Ok);
+    // SAFETY: the child ends its copy of the scope and exits without unwinding.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0);
+    if pid == 0 {
+        // SAFETY: plain syscall; a child that hangs dies of SIGALRM.
+        unsafe { libc::alarm(60) };
+        hold::close(true);
+        // SAFETY: ends the child without the parent's destructors.
+        unsafe { libc::_exit(0) };
+    }
+    let mut status = 0;
+    // SAFETY: reaps our own child.
+    assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, 0) }, pid);
+    assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+    assert!(!seen.ready(), "the child published its parent's frame");
+    hold::close(true);
+    assert_eq!(taken(&mut seen), b"a");
+}
