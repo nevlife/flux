@@ -888,6 +888,23 @@ mod tests {
         a.free(b);
     }
 
+    /// Frames of one arena share its import; a frame of another arena gets that arena's.
+    #[test]
+    fn a_frame_gets_the_import_of_the_arena_it_names() {
+        let Ok((core, _)) = vmm::vmm() else { return };
+        if vmm::device_handle(core, 0).is_none() {
+            return;
+        }
+        let a = GpuArena::create(0, 64 << 20, Some(Place::Device)).unwrap();
+        let b = GpuArena::create(0, 64 << 20, Some(Place::Device)).unwrap();
+        let (fa, fb) = (a.frame(), b.frame());
+        let ma = import_for(&fa).unwrap();
+        let mb = import_for(&fb).unwrap();
+        assert_eq!((ma.id(), mb.id()), (fa.id, fb.id));
+        assert!(Arc::ptr_eq(&ma, &import_for(&fa).unwrap()));
+        assert!(Arc::ptr_eq(&mb, &import_for(&fb).unwrap()));
+    }
+
     fn frame(place: Place) -> GpuFrame {
         GpuFrame {
             id: 0x0123_4567_89ab_cdef,

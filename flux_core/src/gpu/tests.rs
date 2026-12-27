@@ -11,7 +11,9 @@ use super::driver::{
     ATTR_READ_ONLY_HOST_REGISTER_SUPPORTED, CuResult, DevicePtr, Driver, MEM_ACCESS_READ,
     MEM_ACCESS_READ_WRITE, MEM_LOCATION_TYPE_DEVICE, MemLocation, SUCCESS,
 };
-use super::{DeviceAlloc, DeviceImport, HostRegistration, Route, Stream, probe};
+use super::{
+    DeviceAlloc, DeviceImport, HostBuffer, HostRegistration, Platform, Route, Stream, probe,
+};
 use crate::sys;
 
 type MemsetAsync = unsafe extern "C" fn(DevicePtr, u8, usize, *mut c_void) -> CuResult;
@@ -152,6 +154,39 @@ fn poke(at: DevicePtr, stream: &Stream) {
     assert_eq!(rc, SUCCESS);
 }
 
+/// Every test here returns early, and passes, where no CUDA device is found. A run that is meant
+/// to have one says so with `FLUX_EXPECT_GPU=1`, and this fails where the device is not found.
+#[test]
+fn the_gpu_a_run_expects_is_found() {
+    if std::env::var_os("FLUX_EXPECT_GPU").is_none_or(|v| v != "1") {
+        return;
+    }
+    let p = probe(0);
+    assert_ne!(p.route, Route::None, "FLUX_EXPECT_GPU=1: {}", p.reason);
+}
+
+/// Needs no device: the attributes are made up.
+#[test]
+fn the_route_follows_the_devices_attributes() {
+    let route = |integrated, host_register, pageable_access, vmm, posix_fd_handle| {
+        super::select(&Platform {
+            integrated,
+            pageable_access,
+            host_register,
+            vmm,
+            posix_fd_handle,
+            ..Platform::default()
+        })
+    };
+    assert_eq!(route(true, true, true, true, true), Route::ShmRegistered);
+    assert_eq!(route(true, false, true, true, true), Route::ShmDirect);
+    // A discrete GPU registers host memory and reads pageable memory too, across PCIe.
+    assert_eq!(route(false, true, false, true, true), Route::DeviceHandle);
+    assert_eq!(route(false, false, true, true, true), Route::DeviceHandle);
+    assert_eq!(route(false, true, true, true, false), Route::None);
+    assert_eq!(route(false, true, true, false, true), Route::None);
+}
+
 #[test]
 fn the_legacy_default_stream_is_refused() {
     // SAFETY: null is refused before it is used.
@@ -218,6 +253,39 @@ fn a_registered_host_mapping_is_written_by_the_device() {
     }
     // SAFETY: mapped above with n bytes; the registration is gone.
     unsafe { sys::munmap(base, n) };
+}
+
+/// A host copy registers a piece when a slot first reaches past the pieces before it, and the
+/// piece is the bytes after them.
+#[test]
+fn a_host_copy_registers_each_piece_where_it_is() {
+    use std::sync::atomic::Ordering;
+    const PIECE: usize = super::HOST_PIECE;
+    let Some((memset, _)) = gpu() else { return };
+    if !probe(0).host_register {
+        return;
+    }
+    let buf = HostBuffer::new(4 * PIECE, 1, 0).unwrap();
+    assert_eq!(buf.registered.load(Ordering::Acquire), PIECE);
+    buf.back(PIECE).unwrap();
+    assert_eq!(buf.regs.lock().len(), 1, "a piece already registered");
+    buf.back(PIECE + 1).unwrap();
+    let second = {
+        let regs = buf.regs.lock();
+        assert_eq!(regs.len(), 2);
+        assert_eq!((regs[1].base, regs[1].bytes), (buf.base + PIECE, PIECE));
+        regs[1].device_base()
+    };
+    assert_eq!(buf.registered.load(Ordering::Acquire), 2 * PIECE);
+    let stream = Stream::create().unwrap();
+    fill(memset, second, 0x5a, PIECE, &stream);
+    assert!(stream.wait());
+    // SAFETY: 4 * PIECE mapped bytes, the second piece written by the device and waited for.
+    let host = unsafe { std::slice::from_raw_parts(buf.base(), 4 * PIECE) };
+    assert!(host[..PIECE].iter().all(|&b| b == 0));
+    assert!(host[PIECE..2 * PIECE].iter().all(|&b| b == 0x5a));
+    buf.back(4 * PIECE).unwrap();
+    assert_eq!(buf.registered.load(Ordering::Acquire), 4 * PIECE);
 }
 
 #[test]
@@ -1024,6 +1092,35 @@ mod channel {
         for b in &bindings {
             let _ = std::fs::remove_file(b);
         }
+    }
+
+    /// A bind name is renamed microseconds after its bind, so one left for longer than
+    /// `STALE_BIND` is nobody's.
+    #[test]
+    fn a_sweep_removes_a_bind_name_left_over() {
+        use std::os::unix::net::UnixListener;
+        let pid = std::process::id();
+        let left = crate::gpu::bind_name(&format!("/dev/shm/flux.gpu.{pid}.4"), pid.cast_signed());
+        drop(UnixListener::bind(&left).unwrap());
+        let path = std::ffi::CString::new(left.as_str()).unwrap();
+        // SAFETY: timespec is plain data; all zeros is a valid value.
+        let mut then: libc::timespec = unsafe { std::mem::zeroed() };
+        // SAFETY: then is a valid out-pointer.
+        unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &raw mut then) };
+        then.tv_sec -= 11;
+        let times = [then, then];
+        // SAFETY: a valid C string and two timespecs; the name itself, not what it may link to.
+        let rc = unsafe {
+            libc::utimensat(
+                libc::AT_FDCWD,
+                path.as_ptr(),
+                times.as_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        assert_eq!(rc, 0);
+        crate::gpu::remove_dead_endpoint(left.trim_start_matches("/dev/shm/"));
+        assert!(std::fs::symlink_metadata(&left).is_err(), "{left}");
     }
 
     #[test]
