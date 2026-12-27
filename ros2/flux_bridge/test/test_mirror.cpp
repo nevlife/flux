@@ -402,7 +402,7 @@ TEST_F(MirrorQos, AFramePublishedBeforeAnySubscriberReachesLaterTransientLocalOn
 auto mirror_depth(const rclcpp::QoS & qos) -> std::size_t
 {
   flux::detail::RelayLife life(flux::detail::fixed_policy(qos));
-  life.look(std::nullopt);
+  life.look(flux::detail::RosRequest{});
   return life.qos().depth;
 }
 
