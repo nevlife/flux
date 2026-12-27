@@ -970,6 +970,54 @@ mod tests {
         assert_eq!(have, 601);
     }
 
+    /// A peer that hung up goes when the next one comes. One still connected stays, and gets the
+    /// next chunk on the connection it has.
+    #[test]
+    fn a_new_peer_lets_go_of_only_the_peers_that_hung_up() {
+        let endpoint = endpoint("peers");
+        let share = Share::new(CHUNK);
+        share.push(null());
+        let _server = FdServer::start(&endpoint, Arc::clone(&share)).unwrap();
+        let mut stays = Mailbox::new(&endpoint, CHUNK);
+        assert_eq!(stays.collect(0, 1).unwrap().len(), 1);
+        let kept = stays.conn.as_ref().map(AsRawFd::as_raw_fd);
+        let mut leaves = Mailbox::new(&endpoint, CHUNK);
+        assert_eq!(leaves.collect(0, 1).unwrap().len(), 1);
+        drop(leaves);
+        let mut comes = Mailbox::new(&endpoint, CHUNK);
+        assert_eq!(comes.collect(0, 1).unwrap().len(), 1);
+        assert_eq!(share.state.lock().peers.len(), 2);
+        share.push(null());
+        assert_eq!(stays.collect(1, 2).unwrap().len(), 1);
+        assert_eq!(stays.conn.as_ref().map(AsRawFd::as_raw_fd), kept);
+    }
+
+    /// A listener whose backlog is full, as a stopped publisher's is, turns a connection away
+    /// with `EAGAIN`: not ready, as an endpoint nobody serves.
+    #[test]
+    fn an_endpoint_with_a_full_backlog_is_not_ready() {
+        let path = endpoint("backlog");
+        let listen = socket(0).unwrap();
+        let (addr, len) = super::path_addr(&path).unwrap();
+        unlink(&path);
+        // SAFETY: addr and len describe a sockaddr_un.
+        let rc = unsafe { libc::bind(listen.as_raw_fd(), (&raw const addr).cast(), len) };
+        assert_eq!(rc, 0);
+        // SAFETY: a bound socket.
+        assert_eq!(unsafe { libc::listen(listen.as_raw_fd(), 0) }, 0);
+        let mut waiting = Vec::new();
+        let full = (0..8).any(|_| {
+            let s = socket(libc::SOCK_NONBLOCK).unwrap();
+            let r = super::connect(s.as_raw_fd(), &path).unwrap();
+            waiting.push(s);
+            matches!(r, Err(e) if e.raw_os_error() == Some(libc::EAGAIN))
+        });
+        assert!(full, "the backlog took eight connections");
+        let got = super::connected(&path);
+        unlink(&path);
+        assert!(matches!(got, Err(Error::NotReady(_))), "{got:?}");
+    }
+
     #[test]
     fn a_chunk_size_of_another_build_is_refused() {
         let endpoint = endpoint("size");

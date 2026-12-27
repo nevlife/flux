@@ -351,6 +351,53 @@ fn an_exported_allocation_is_imported_through_its_endpoint() {
     );
 }
 
+/// A subscriber that has the first chunks maps the ones the publisher adds after, each where the
+/// publisher's is.
+#[test]
+fn chunks_added_after_an_import_are_mapped_where_the_publishers_are() {
+    let Some((memset, copy)) = gpu() else { return };
+    let p = probe(0);
+    if !(p.vmm && p.posix_fd_handle) {
+        return;
+    }
+    let (core, vmm) = super::vmm::vmm().unwrap();
+    let device = super::vmm::device_handle(core, 0).unwrap();
+    let chunk = super::vmm::slot_chunk(vmm, device, 1).unwrap();
+    let endpoint = format!("t{}.vmmgrow", std::process::id());
+    let alloc = DeviceAlloc::create(&endpoint, 4 * chunk, chunk, chunk, 0).unwrap();
+    let import = DeviceImport::open(&endpoint, 4 * chunk, chunk, chunk, 0).unwrap();
+    alloc.back(3 * chunk).unwrap();
+    let stream = Stream::create().unwrap();
+    for i in 0..3u8 {
+        let at = alloc.base() + u64::from(i) * chunk as u64;
+        fill(memset, at, 0x40 + i, 4096, &stream);
+    }
+    assert!(stream.wait());
+    import.reach(3 * chunk).unwrap();
+    for i in 0..3u8 {
+        let at = import.base() + u64::from(i) * chunk as u64;
+        assert_eq!(read_back(copy, at, 4096), vec![0x40 + i; 4096], "chunk {i}");
+    }
+}
+
+/// A call made in a context leaves the thread's own as it found it: here none.
+#[test]
+fn a_context_made_current_for_a_call_is_not_left_current() {
+    if gpu().is_none() {
+        return;
+    }
+    std::thread::spawn(|| {
+        let core = super::core().unwrap();
+        assert!(core.current_context().is_none());
+        let ctx = core.primary_context(0).unwrap();
+        let inside = core.with_context(ctx, || (core.current_context(), core.current_device()));
+        assert_eq!(inside, (Some(ctx), Some(0)));
+        assert!(core.current_context().is_none());
+    })
+    .join()
+    .unwrap();
+}
+
 #[test]
 fn an_allocation_comes_apart_after_the_context_current_at_its_making_is_destroyed() {
     const ENV: &str = "FLUX_TEST_CTX_ALLOC";

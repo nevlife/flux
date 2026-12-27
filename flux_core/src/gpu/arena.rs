@@ -888,6 +888,50 @@ mod tests {
         a.free(b);
     }
 
+    /// An arena of device memory has no CPU address, whatever it has mapped.
+    #[test]
+    fn a_device_arena_has_no_host_base() {
+        let Ok((core, _)) = vmm::vmm() else { return };
+        if vmm::device_handle(core, 0).is_none() {
+            return;
+        }
+        let a = GpuArena::create(0, 64 << 20, Some(Place::Device)).unwrap();
+        let b = a.alloc(4096, 256).expect("a block in the first chunk");
+        let f = a.frame();
+        let m = GpuArenaImport::open_id(f.id, f.size, f.place, 0).unwrap();
+        m.reach(1).unwrap();
+        assert!(m.host_base().is_none());
+        a.free(b);
+    }
+
+    #[test]
+    fn an_alignment_that_is_no_power_of_two_is_refused() {
+        let Ok((core, _)) = vmm::vmm() else { return };
+        if vmm::device_handle(core, 0).is_none() {
+            return;
+        }
+        let a = GpuArena::create(0, 64 << 20, None).unwrap();
+        assert!(a.alloc(4096, 3).is_none());
+        assert!(a.alloc(4096, 0).is_none());
+    }
+
+    /// The process's arena is one per device: a second ask gets the same one, and an ask for
+    /// another device does not get this one.
+    #[test]
+    fn the_process_arena_is_its_devices() {
+        let Ok((core, _)) = vmm::vmm() else { return };
+        if vmm::device_handle(core, 0).is_none() {
+            return;
+        }
+        // Off with FLUX_ARENA_BYTES=0.
+        let Ok(a) = gpu_arena(0) else { return };
+        assert!(std::ptr::eq(a, gpu_arena(0).unwrap()));
+        assert_eq!(a.ordinal(), 0);
+        if let Ok(other) = gpu_arena(1) {
+            assert_eq!(other.ordinal(), 1);
+        }
+    }
+
     /// Frames of one arena share its import; a frame of another arena gets that arena's.
     #[test]
     fn a_frame_gets_the_import_of_the_arena_it_names() {
