@@ -1165,7 +1165,8 @@ impl Channel {
 
     /// A rotation check is one load from a mapping already held, so every take does it: the take
     /// right after one that delivered may be the first since a restart. The orphan probe costs
-    /// syscalls: every `PROBE_EVERY` stalled takes, at most once per `PROBE_NS`.
+    /// syscalls: every `PROBE_EVERY` stalled takes, at most once per `PROBE_NS`. A take that finds
+    /// an epoch it cannot attach to probes too, at most once per `PROBE_NS`.
     fn maybe_reattach(&mut self) {
         let Some(signpost) = self.signpost.as_ref() else {
             return;
@@ -1217,7 +1218,20 @@ impl Channel {
         );
         let (sh, epoch) = match attached {
             Ok(attached) => attached,
-            Err(Error::NotReady(_)) => return false,
+            Err(Error::NotReady(_)) => {
+                // The probe above is not reached while the signpost names an epoch that cannot be
+                // attached to: a successor that is gone already. An epoch a resize stored is its
+                // live publisher's. Every take comes here, so the probe keeps to its interval.
+                let now = sys::monotonic_ns();
+                if !self.orphaned
+                    && signpost.resized_epoch() != epoch
+                    && now.saturating_sub(self.last_probe_ns) >= PROBE_NS
+                {
+                    self.last_probe_ns = now;
+                    self.orphaned = segment_publisher_dead(self.sh.seg.name());
+                }
+                return false;
+            }
             Err(e) => {
                 self.attach_error = Some((epoch, e));
                 return false;
@@ -1341,7 +1355,8 @@ impl Channel {
     pub fn refused_epoch(&self) -> u32 {
         self.attach_error.as_ref().map_or(0, |(epoch, _)| *epoch)
     }
-    /// The publisher is dead and no rotation has come.
+    /// The publisher attached to is dead, and no publisher came after it or the one that came is
+    /// gone too.
     pub fn orphaned(&self) -> bool {
         self.orphaned
     }

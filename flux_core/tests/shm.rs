@@ -322,6 +322,24 @@ fn frames_of_a_restarted_publisher_before_the_next_take_are_delivered_or_counted
     }
 }
 
+/// A successor that came and went between two takes: the signpost names an epoch that cannot be
+/// attached to, and the publisher attached to is as dead as with no successor.
+#[test]
+fn a_successor_gone_before_the_next_take_leaves_the_subscriber_orphaned() {
+    let _g = shared();
+    let t = Topic::new("orphan_twice");
+    let p = publisher(&t, 2);
+    let mut s = subscriber(&t);
+    drop(p);
+    drop(publisher(&t, 2));
+    assert!(s.take().is_none());
+    assert!(s.orphaned());
+    let mut p = publisher(&t, 2);
+    assert_eq!(p.publish(b"x"), Published::Ok);
+    assert_eq!(s.take().unwrap().data(), b"x");
+    assert!(!s.orphaned());
+}
+
 /// `lost` covers the subscription's whole life: a re-attach adds to it.
 #[test]
 fn lost_keeps_counting_across_a_publisher_restart() {
