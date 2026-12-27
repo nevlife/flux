@@ -75,7 +75,7 @@ fn view_body(block: &Block, base: &str, out: &mut Vec<String>, prefix: &[&Placed
         let o = p.offset;
         out.push(String::new());
         match p.kind() {
-            LeafKind::Fixed if p.leaf.count == 1 => {
+            LeafKind::Fixed if !p.leaf.array => {
                 property(
                     out,
                     &n,
@@ -152,7 +152,7 @@ fn builder_body(block: &Block, base: &str, out: &mut Vec<String>, prefix: &[&Pla
         let o = p.offset;
         out.push(String::new());
         match p.kind() {
-            LeafKind::Fixed if p.leaf.count == 1 => {
+            LeafKind::Fixed if !p.leaf.array => {
                 let put = format!("self._w.put({}, {}, v)", at(base, o), dtype(p));
                 setter(out, &n, "v", &[put]);
             }

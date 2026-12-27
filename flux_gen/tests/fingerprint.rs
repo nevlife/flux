@@ -8,7 +8,7 @@ mod common;
 use std::collections::HashMap;
 use std::fmt::Write;
 
-use common::{field, message, ros_corpus, ros_msg_dirs, test_registry};
+use common::{field, message, one_element, ros_corpus, ros_msg_dirs, test_registry};
 use flux_gen::dtypes::ros_primitive;
 use flux_gen::fingerprint::{FINGERPRINT_SCHEMA_VERSION, canonical, fingerprint};
 use flux_gen::flatten::{FlatResult, Leaf, flatten_message};
@@ -195,6 +195,19 @@ fn fixed_and_dynamic_string_arrays_differ() {
     assert_eq!(canonical(&fo, "p/M"), "v5#p/M;sarray:-:1");
     assert_eq!(canonical(&fd, "p/M"), "v5#p/M;sarray:-:0");
     assert_ne!(fingerprint(&fo, "p/M"), fingerprint(&fd, "p/M"));
+}
+
+#[test]
+fn a_one_element_array_hashes_as_its_element() {
+    // The token of a fixed T[N] at N = 1 is the token of T, and the two put the same bytes on
+    // the wire: they share a fingerprint, so a peer built before a T became a T[1] still meets it.
+    let (one, bare) = (one_element("[1]"), one_element(""));
+    let (a, b) = (flat(&one, "t/One"), flat(&bare, "t/One"));
+    assert_eq!(canonical(&a.leaves, "p/M"), canonical(&b.leaves, "p/M"));
+    assert_eq!(
+        fingerprint(&a.leaves, &a.type_name()),
+        fingerprint(&b.leaves, &b.type_name())
+    );
 }
 
 /// Element type of a shape item: a primitive token or base name, or a nested message's items.

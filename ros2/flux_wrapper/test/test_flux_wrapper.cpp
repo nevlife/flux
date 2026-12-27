@@ -4,6 +4,7 @@
 #include <flux_wrapper_test_msgs/msg/bar.hpp>
 #include <flux_wrapper_test_msgs/msg/blob.hpp>
 #include <flux_wrapper_test_msgs/msg/foo.hpp>
+#include <flux_wrapper_test_msgs/msg/one.hpp>
 #include <sensor_msgs/msg/compressed_image.hpp>
 #include <sensor_msgs/msg/imu.hpp>
 
@@ -12,6 +13,7 @@
 #include <flux_wrapper_test_msgs/flux/bar_ros.hpp>
 #include <flux_wrapper_test_msgs/flux/blob_ros.hpp>
 #include <flux_wrapper_test_msgs/flux/foo_ros.hpp>
+#include <flux_wrapper_test_msgs/flux/one_ros.hpp>
 #endif
 
 #include <message_filters/sync_policies/approximate_time.hpp>
@@ -91,6 +93,7 @@ namespace
 using flux_wrapper_test_msgs::msg::Bar;
 using flux_wrapper_test_msgs::msg::Blob;
 using flux_wrapper_test_msgs::msg::Foo;
+using flux_wrapper_test_msgs::msg::One;
 using sensor_msgs::msg::Image;
 using sensor_msgs::msg::Imu;
 using sensor_msgs::msg::PointCloud2;
@@ -303,6 +306,35 @@ auto imu(std::int32_t sec) -> Imu
   m.orientation.w = 1.0;
   m.angular_velocity.z = 0.5;
   m.linear_acceleration_covariance[4] = 2.0;
+  return m;
+}
+
+// A one-element array of each kind, as Python's one_elements().
+auto one_elements() -> One
+{
+  One m;
+  m.scalar = 0.5F;
+  m.value = {1.5F};
+  m.pair = {2.5F, 3.5F};
+  m.flag = {true};
+  m.raw = {7};
+  m.letter = {'a'};
+  m.big = {-9};
+  m.label = {"one"};
+  m.part.v = {4.5};
+  m.part.k = -2;
+  m.part_one[0].v = {5.5};
+  m.part_one[0].k = 3;
+  m.parts.resize(2);
+  m.parts[0].v = {6.5};
+  m.parts[1].v = {7.5};
+  m.parts[1].k = 5;
+  m.items[0].name = "a";
+  m.items[0].code = {9};
+  m.item_seq.resize(2);
+  m.item_seq[0].name = "b";
+  m.item_seq[1].code = {11};
+  m.seq = {8.5F};
   return m;
 }
 
@@ -2011,6 +2043,50 @@ TEST_F(WrapperTest, AnyTypeFromARosMessage)
   ASSERT_TRUE(got);
   EXPECT_EQ(*got, owned);
 }
+
+// T[1] reaches the subscriber as the array of one it was sent as, on either path. The Python test
+// of the same name checks the same.
+TEST_F(WrapperTest, OneElementArraysAreCarriedAsArrays)
+{
+  std::optional<One> got;
+  std::atomic<bool> done{false};
+  flux_wrapper::Subscription<One> sub(
+    *node_, "one", rclcpp::QoS(4), [&](const flux_wrapper::View<One> & v) {
+      got = v.to_msg();
+      done = true;
+    });
+  flux_wrapper::Publisher<One> pub(*node_, "one", rclcpp::QoS(4));
+  const One want = one_elements();
+  run_until(done, [&] { EXPECT_TRUE(pub.publish(want)); });
+  ASSERT_TRUE(got);
+  EXPECT_EQ(*got, want);
+}
+
+#ifdef USE_FLUX_ENABLED
+// The generated adapter reads and writes T[1] as a span of one, and its bridge copies it to and
+// from the rosidl array. The Python test of the same name checks the same.
+TEST(GeneratedAdapter, OneElementArraysAreSpansOfOne)
+{
+  namespace fm = flux_wrapper_test_msgs::flux_msg;
+  const One want = one_elements();
+  std::vector<std::uint8_t> buf(4096);
+  fm::One::Builder b(buf.data(), buf.size());
+  fm::msg_to_frame(want, b);
+  ASSERT_TRUE(b.ok__());
+  const fm::One::View v(buf.data(), b.size__());
+  static_assert(std::is_same_v<decltype(v.scalar()), float>);
+  static_assert(std::is_same_v<decltype(v.value()), flux::wire::Span<const float>>);
+  static_assert(std::is_same_v<decltype(b.value()), flux::wire::Span<float>>);
+  ASSERT_EQ(v.value().size(), 1U);
+  EXPECT_EQ(v.value()[0], 1.5F);
+  EXPECT_EQ(v.big()[0], -9);
+  EXPECT_EQ(v.part_one__0__v()[0], 5.5);
+  EXPECT_EQ(v.parts(1).v()[0], 7.5);
+  EXPECT_EQ(v.item_seq(1).code()[0], 11);
+  EXPECT_EQ(fm::frame_to_msg(v), want);
+  EXPECT_TRUE(v.ok__());
+}
+#endif
 
 // Without a root data the loan sets and the view reads every field; a root header still has
 // set_header(), stamp() and frame_id().

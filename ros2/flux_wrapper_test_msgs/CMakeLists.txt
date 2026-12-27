@@ -12,7 +12,7 @@ find_package(rosidl_default_generators REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
 
-set(msgs msg/Bar.msg msg/Blob.msg msg/Foo.msg)
+set(msgs msg/Bar.msg msg/Blob.msg msg/Foo.msg msg/One.msg msg/OneItem.msg msg/OnePart.msg)
 rosidl_generate_interfaces(${PROJECT_NAME} ${msgs} DEPENDENCIES geometry_msgs std_msgs)
 if("$ENV{ENABLE_FLUX}" STREQUAL "1")
   find_package(flux_gen REQUIRED)

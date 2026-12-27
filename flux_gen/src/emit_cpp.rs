@@ -105,17 +105,17 @@ fn view_accessors(block: &Block, r: &Through, out: &mut Vec<String>, prefix: &[&
         match p.kind() {
             LeafKind::Fixed => {
                 let t = cpp_type(p.leaf.dtype.expect("fixed leaves have a dtype"));
-                if p.leaf.count == 1 {
-                    out.push(format!(
-                        "{IND}{t} {n}() const noexcept {{ return {recv}get<{t}>({}); }}",
-                        at(base, o)
-                    ));
-                } else {
+                if p.leaf.array {
                     out.push(format!(
                         "{IND}flux::wire::Span<const {t}> {n}() const noexcept \
                          {{ return {recv}block<{t}>({}, {}); }}",
                         at(base, o),
                         p.leaf.count
+                    ));
+                } else {
+                    out.push(format!(
+                        "{IND}{t} {n}() const noexcept {{ return {recv}get<{t}>({}); }}",
+                        at(base, o)
                     ));
                 }
             }
@@ -221,17 +221,17 @@ fn builder_accessors(block: &Block, w: &Through, out: &mut Vec<String>, prefix: 
         match p.kind() {
             LeafKind::Fixed => {
                 let t = cpp_type(p.leaf.dtype.expect("fixed leaves have a dtype"));
-                if p.leaf.count == 1 {
-                    out.push(format!(
-                        "{IND}void set__{n}({t} v) noexcept {{ {recv}put<{t}>({}, v); }}",
-                        at(base, o)
-                    ));
-                } else {
+                if p.leaf.array {
                     out.push(format!(
                         "{IND}flux::wire::Span<{t}> {n}() noexcept \
                          {{ return {recv}block<{t}>({}, {}); }}",
                         at(base, o),
                         p.leaf.count
+                    ));
+                } else {
+                    out.push(format!(
+                        "{IND}void set__{n}({t} v) noexcept {{ {recv}put<{t}>({}, v); }}",
+                        at(base, o)
                     ));
                 }
             }

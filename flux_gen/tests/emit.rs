@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::test_registry;
+use common::{one_element, test_registry};
 use flux_gen::emit_cpp::guard;
 use flux_gen::emit_ros::{emit_cpp, emit_py};
 use flux_gen::fingerprint::fingerprint;
@@ -162,6 +162,7 @@ fn a_tensor_message_is_matched_by_its_fields_alone() {
         BODY.replace("uint64 byte_offset", "uint64 offset"),
         format!("{BODY}uint32 extra\n"),
         BODY.replace("uint8 dtype_code\n", "Dtype dtype\n"),
+        BODY.replace("uint8 dtype_code", "uint8[1] dtype_code"),
     ] {
         assert_eq!(layout(&off).tensor_at(), None, "{off}");
     }
@@ -288,4 +289,72 @@ fn the_py_bridge_stores_a_fresh_numeric_array_in_its_slot() {
         "S.msg",
     );
     assert!(!py.contains("_slot") && !py.contains("_array"));
+}
+
+#[test]
+fn a_one_element_array_gets_the_accessors_of_an_array() {
+    // As a T[N]: a span in C++, an array in Python, at the root and in nested messages and
+    // elements. Its ROS field is an array of one, which the bridges copy as one.
+    let reg = one_element("[1]");
+    let layout = build_layout(&flatten_message(reg.get("t/One").unwrap(), &reg).unwrap()).unwrap();
+    let cpp = flux_gen::emit_cpp::emit(&layout, "One.msg");
+    let py = flux_gen::emit_py::emit(&layout, "One.msg");
+    let (cpp_ros, py_ros) = (emit_cpp(&layout, "One.msg"), emit_py(&layout, "One.msg"));
+    for line in [
+        "float s() const noexcept { return r_.get<float>(0); }",
+        "void set__s(float v) noexcept { w_.put<float>(0, v); }",
+        "flux::wire::Span<const float> one() const noexcept { return r_.block<float>(4, 1); }",
+        "flux::wire::Span<float> one() noexcept { return w_.block<float>(4, 1); }",
+        "flux::wire::Span<const bool> flag() const noexcept { return r_.block<bool>(16, 1); }",
+        "flux::wire::Span<std::uint8_t> raw() noexcept { return w_.block<std::uint8_t>(17, 1); }",
+        "flux::wire::Span<const double> part__v() const noexcept { return r_.block<double>(",
+        "flux::wire::Span<double> part_one__0__v() noexcept { return w_.block<double>(",
+        "flux::wire::Span<const double> v() const noexcept { return r_->block<double>(at_ + 0, 1); }",
+        "flux::wire::Span<std::uint16_t> code() noexcept { return w_->block<std::uint16_t>(at_ + 8, 1); }",
+    ] {
+        assert!(cpp.contains(line), "{line}");
+    }
+    for name in [
+        "one",
+        "flag",
+        "raw",
+        "letter",
+        "part__v",
+        "part_one__0__v",
+        "v",
+        "code",
+    ] {
+        assert!(!cpp.contains(&format!("set__{name}(")), "{name}");
+        assert!(!py.contains(&format!("_set__{name}(")), "{name}");
+    }
+    for line in [
+        "        return self._r.get(0, np.float32)\n",
+        "        return self._r.block(4, np.float32, 1)\n",
+        "        return self._w.block_view(4, np.float32, 1)\n",
+        "        return self._r.block(self._at + 0, np.float64, 1)\n",
+        "        return self._w.block_view(self._at + 8, np.uint16, 1)\n",
+    ] {
+        assert!(py.contains(line), "{line}");
+    }
+    for line in [
+        "  b.set__s(m.s);\n",
+        "  { auto s = b.one(); std::copy_n(m.one.begin(), s.size(), s.begin()); }\n",
+        "  { auto s = v.one(); std::copy(s.begin(), s.end(), m.one.begin()); }\n",
+        "  { auto s = v.flag(); std::transform(s.begin(), s.end(), m.flag.begin(), flux::wire::as_bool); }\n",
+        "  { auto s = b.part_one__0__v(); std::copy_n(m.part_one[0].v.begin(), s.size(), s.begin()); }\n",
+        "      { auto s = e0.code(); std::copy(s.begin(), s.end(), m.items[i0].code.begin()); }\n",
+    ] {
+        assert!(cpp_ros.contains(line), "{line}");
+    }
+    for line in [
+        "    b.s = m.s\n",
+        "    b.one[:] = m.one\n",
+        "    b.raw[:] = memoryview(b\"\".join(m.raw))\n",
+        "    _Ros0__one(m, v.one.copy())\n",
+        "    m.flag = v.flag.tolist()\n",
+        "    m.raw = [bytes((x,)) for x in v.raw.tobytes()]\n",
+        "    m.s = v.s\n",
+    ] {
+        assert!(py_ros.contains(line), "{line}");
+    }
 }

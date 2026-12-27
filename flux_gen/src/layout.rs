@@ -133,8 +133,7 @@ impl Layout {
             let p = placed.iter().find(
                 |p| matches!(p.leaf.path.as_slice(), [PathPart::Name(n)] if n.as_str() == name),
             )?;
-            let one = kind != LeafKind::Fixed || p.leaf.count == 1;
-            if p.kind() != kind || p.leaf.dtype != Some(dtype) || !one || p.leaf.ros_byte {
+            if p.kind() != kind || p.leaf.dtype != Some(dtype) || p.leaf.array || p.leaf.ros_byte {
                 return None;
             }
             *slot = p.offset;

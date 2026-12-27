@@ -150,8 +150,8 @@ impl<S: Sink> Walk<'_, '_, S> {
                 LeafKind::Fixed => {
                     let dt = p.leaf.dtype.expect("fixed leaves have a dtype");
                     let (n, size) = (p.leaf.count, dt.size());
-                    // A scalar is read unaligned, as the C++ Reader's get() does.
-                    let align = if n == 1 { 1 } else { size };
+                    // A scalar is read unaligned, as the C++ Reader's get() does; an array as block().
+                    let align = if p.leaf.array { size } else { 1 };
                     let bytes = self.r.region(off, n, size, align).unwrap_or_default();
                     self.primitives(dt, bytes);
                 }

@@ -10,6 +10,9 @@ import tracemalloc
 from flux_wrapper_test_msgs.msg import Bar
 from flux_wrapper_test_msgs.msg import Blob
 from flux_wrapper_test_msgs.msg import Foo
+from flux_wrapper_test_msgs.msg import One
+from flux_wrapper_test_msgs.msg import OneItem
+from flux_wrapper_test_msgs.msg import OnePart
 from geometry_msgs.msg import Point
 import numpy as np
 import pytest
@@ -19,6 +22,8 @@ from rclpy.qos import DurabilityPolicy
 from rclpy.qos import HistoryPolicy
 from rclpy.qos import QoSProfile
 from rclpy.qos import qos_profile_system_default
+from rclpy.serialization import deserialize_message
+from rclpy.serialization import serialize_message
 from rclpy.task import Future
 from sensor_msgs.msg import Image
 from sensor_msgs.msg import Imu
@@ -850,6 +855,61 @@ def test_any_type_from_a_ros_message(node):
     want = foo(1, [4, 5, 6])
     run_until(node, sub, done, lambda: pub.publish(want))
     assert got and got[0] == want
+
+
+def one_elements():
+    """A one-element array of each kind, as C++'s one_elements()."""
+    m = One(scalar=0.5, value=[1.5], pair=[2.5, 3.5], flag=[True], raw=[b"\x07"])
+    m.letter, m.big, m.label = [ord("a")], [-9], ["one"]
+    m.part = OnePart(v=[4.5], k=-2)
+    m.part_one = [OnePart(v=[5.5], k=3)]
+    m.parts = [OnePart(v=[6.5]), OnePart(v=[7.5], k=5)]
+    m.items = [OneItem(name="a", code=[9])]
+    m.item_seq = [OneItem(name="b"), OneItem(code=[11])]
+    m.seq = [8.5]
+    return m
+
+
+def test_one_element_arrays_are_carried_as_arrays(node):
+    """T[1] reaches the subscriber as the array of one it was sent as, on either path. As C++'s
+    OneElementArraysAreCarriedAsArrays."""
+    got, done = [], threading.Event()
+
+    def on_one(v):
+        got.append(v.to_msg())
+        done.set()
+
+    sub = flux_wrapper.Subscription(node, One, "one", on_one, 4)
+    pub = flux_wrapper.Publisher(node, One, "one", 4)
+    want = one_elements()
+    run_until(node, sub, done, lambda: pub.publish(want))
+    assert got and got[0] == want
+    assert got[0].value.shape == (1,) and got[0].parts[1].v.shape == (1,)
+    assert deserialize_message(serialize_message(got[0]), One) == want
+
+
+@pytest.mark.skipif(flux_wrapper._flux is None, reason="a build without flux")
+def test_one_element_arrays_are_spans_of_one():
+    """The generated adapter reads and writes T[1] as an array of one, and its bridge copies it to
+    and from the rosidl array. As C++'s OneElementArraysAreSpansOfOne."""
+    from flux_wrapper_test_msgs_flux import one, one_ros
+
+    want = one_elements()
+    buf = np.zeros(4096, np.uint8)
+    b = one.Builder(buf)
+    one_ros.msg_to_frame(want, b)
+    assert b.ok__
+    v = one.View(buf[: b.size__])
+    assert isinstance(v.scalar, float)
+    assert v.value.shape == (1,) and v.value[0] == 1.5
+    assert b.value.shape == (1,)
+    assert v.big[0] == -9
+    assert v.part_one__0__v[0] == 5.5
+    assert v.parts[1].v[0] == 7.5
+    assert v.item_seq[1].code[0] == 11
+    back = one_ros.frame_to_msg(v)
+    assert back == want
+    assert deserialize_message(serialize_message(back), One) == want
 
 
 def test_a_type_without_data_is_set_and_read_whole(node):

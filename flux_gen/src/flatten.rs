@@ -77,6 +77,9 @@ pub struct Leaf {
     pub dtype: Option<DType>,
     /// N for a fixed T[N], `DYNAMIC_COUNT` when the length is per-frame.
     pub count: usize,
+    /// A fixed primitive T[N]: T[1] is an array, a bare T (count 1 as well) a value. Not
+    /// fingerprinted, as both lay out alike.
+    pub array: bool,
     /// Flattened element layout for `RecordColumn` and Jagged.
     pub record_leaves: Vec<Leaf>,
     /// ("pose", "position", "x"), or ("poses", 0, "x") through a fixed array. Not fingerprinted.
@@ -95,6 +98,7 @@ impl Leaf {
             kind,
             dtype: None,
             count: 1,
+            array: false,
             record_leaves: Vec::new(),
             path,
             elem_type: None,
@@ -201,6 +205,7 @@ fn expand(
         let mut leaf = Leaf::new(kind, path);
         leaf.dtype = Some(dt);
         leaf.count = count;
+        leaf.array = fld.kind == ArrayKind::Fixed;
         leaf.ros_byte = fld.type_name == "byte";
         return Ok(vec![leaf]);
     }

@@ -39,7 +39,7 @@ fn array_typecode(dtype: DType) -> Option<char> {
 fn stored(p: &Placed) -> bool {
     let array = match p.kind() {
         LeafKind::Column => true,
-        LeafKind::Fixed => p.leaf.count != 1,
+        LeafKind::Fixed => p.leaf.array,
         _ => false,
     };
     array && !p.leaf.ros_byte && p.leaf.dtype.is_some_and(|d| d != DType::Bool)
@@ -104,7 +104,7 @@ fn cpp_to_frame(block: &Block, out: &mut Vec<String>, ind: &str, msg: &str, bld:
             String::new()
         };
         match p.kind() {
-            LeafKind::Fixed if p.leaf.count == 1 => {
+            LeafKind::Fixed if !p.leaf.array => {
                 out.push(format!("{ind}{bld}.set__{n}({src});"));
             }
             LeafKind::Fixed => out.push(format!(
@@ -203,7 +203,7 @@ impl ToMsg<'_> {
             let n = cpp_ident(&p.name());
             let dst = access(msg, &p.leaf.path);
             match p.kind() {
-                LeafKind::Fixed if p.leaf.count == 1 => {
+                LeafKind::Fixed if !p.leaf.array => {
                     self.out.push(format!("{ind}{dst} = {view}.{n}();"));
                 }
                 // A frame byte is a bool only through as_bool: it may hold any value.
@@ -460,10 +460,10 @@ fn py_to_frame(block: &Block, out: &mut Vec<String>, ind: &str, msg: &str, bld: 
         // rclpy holds a byte as a one-byte bytes object.
         let byte = p.leaf.ros_byte;
         match p.kind() {
-            LeafKind::Fixed if p.leaf.count == 1 && byte => {
+            LeafKind::Fixed if !p.leaf.array && byte => {
                 out.push(format!("{ind}{bld}.{n} = {src}[0]"));
             }
-            LeafKind::Fixed if p.leaf.count == 1 => out.push(format!("{ind}{bld}.{n} = {src}")),
+            LeafKind::Fixed if !p.leaf.array => out.push(format!("{ind}{bld}.{n} = {src}")),
             LeafKind::Fixed if byte => {
                 out.push(format!("{ind}{bld}.{n}[:] = memoryview(b\"\".join({src}))"));
             }
@@ -591,11 +591,11 @@ impl PyToMsg<'_> {
                     self.length_check(ind, &tmp, p.leaf.count, &p.leaf.path);
                     self.out.push(format!("{ind}{dst} = {tmp}"));
                 }
-                LeafKind::Fixed if p.leaf.count == 1 && byte => {
+                LeafKind::Fixed if !p.leaf.array && byte => {
                     self.out.push(format!("{ind}{dst} = bytes(({view}.{n},))"));
                 }
                 // A View's scalar is already a Python int or float, as rosidl's converter wants.
-                LeafKind::Fixed if p.leaf.count == 1 => {
+                LeafKind::Fixed if !p.leaf.array => {
                     self.out.push(format!("{ind}{dst} = {view}.{n}"));
                 }
                 LeafKind::Column if byte => {

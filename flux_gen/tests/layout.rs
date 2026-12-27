@@ -7,7 +7,7 @@ mod common;
 
 use std::collections::HashSet;
 
-use common::{field, message, test_registry};
+use common::{field, message, one_element, test_registry};
 use flux_gen::fingerprint::fingerprint;
 use flux_gen::flatten::{LeafKind, flatten_message};
 use flux_gen::layout::{DESC_SIZE, Layout, LayoutError, Placed, STAMP_SIZE, build_layout, walk};
@@ -295,4 +295,26 @@ fn a_name_the_adapter_defines_is_refused() {
     for name in ["Reader", "Writer", "Published", "NullWriter", "ElemArray"] {
         assert!(layout_of("t/Item[] points\n", name).is_ok(), "{name}");
     }
+}
+
+#[test]
+fn a_one_element_array_lays_out_as_its_element() {
+    // Same bytes as a bare T, at every depth: only the accessors differ.
+    let shape = |dim: &str| {
+        let reg = one_element(dim);
+        let layout = try_build(reg.get("t/One").unwrap(), &reg).unwrap();
+        let placed: Vec<_> = walk(&layout.root)
+            .iter()
+            .map(|path| {
+                let p = path[path.len() - 1];
+                (
+                    p.name(),
+                    p.offset,
+                    p.elem.as_ref().map(|e| (e.stride, e.align)),
+                )
+            })
+            .collect();
+        (layout.scalar_bytes(), placed)
+    };
+    assert_eq!(shape("[1]"), shape(""));
 }

@@ -111,6 +111,7 @@
 * Python `flux_wrapper` 구독이 flux 경로에서 TRANSIENT_LOCAL을 적용하지 않았다. 발행 뒤에 만든 구독은 이미 발행된 프레임을 받지 못했다. 이제 C++처럼 연결 시점에 링에 남아 있는 프레임을 depth개까지 먼저 받는다
 * C++ `flux::Executor`가 spin 시작 전에 clock 변경으로 due가 된 ROS time timer를, 다음 clock 변경이나 다른 ROS 사건이 올 시까지 실행하지 않았다. 이제 spin이 그 timer를 받는 시점에 실행한다. Lyrical에서 발생했고, Jazzy에서는 노드의 `/parameter_events` 메시지가 executor를 깨워서 드러나지 않았다
 * 발행자가 덮을 슬롯을 고르는 동안 구독자가 더 오래된 슬롯을 반납하고 다음 프레임을 take하면, 발행자가 그 빈 슬롯 대신 더 새 프레임의 슬롯에 쓸 가능성이 있었다. 그 프레임을 아직 받지 않은 구독자에게는 그 프레임이 전달되지 않았다. 이제 발행자는 점유된 슬롯을 지나 다른 슬롯을 고르기 전에 지나간 슬롯을 다시 확인하고, 빈 슬롯이 있으면 가장 오래된 빈 슬롯부터 다시 찾는다
+* 생성된 어댑터가 길이 1인 고정 배열 `T[1]`을 필드 `T`처럼 값 하나로 읽고 썼다. 그래서 C++ ROS 쪽 헤더(`<name>_ros.hpp`)는 rosidl의 `std::array<T, 1>`과 값 사이의 대입이라 컴파일되지 않았고, Python `msg_to_frame()`은 `ValueError`를 던졌고, Python `frame_to_msg()`는 그 필드에 길이 1 배열 대신 값 하나를 저장했다. 이제 `T[1]`은 `T[N]`처럼 C++ `Span`, Python ndarray로 읽고 쓴다([messages.md](../messages.md#접근자-규칙))
 
 ### 리팩터링
 
@@ -395,4 +396,24 @@
     b = imu.build__(pub)
     imu_ros.msg_to_frame(m, b)
     b.commit__()
+    ```
+
+28. 생성된 어댑터에서 길이 1인 고정 배열 `T[1]`의 접근자가 `T[N]`의 것과 같아졌다. C++ `View`는 `Span<const T>`를 반환하고, `Builder`는 `set__<name>(v)` 대신 `Span<T>`를 반환하는 `<name>()`을 갖는다. Python `View`와 `Builder`는 길이 1의 ndarray를 반환한다. 프레임의 배치와 fingerprint는 그대로다.
+
+    ```cpp
+    // 전
+    b.set__gain(0.5F);
+    const float g = v.gain();
+    // 후
+    b.gain()[0] = 0.5F;
+    const float g = v.gain()[0];
+    ```
+
+    ```python
+    # 전
+    b.gain = 0.5
+    g = v.gain
+    # 후
+    b.gain[0] = 0.5
+    g = v.gain[0]
     ```

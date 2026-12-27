@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::test_registry;
+use common::{one_element, test_registry};
 use flux_gen::cdr::{cdr_size, write_cdr};
 use flux_gen::flatten::flatten_message;
 use flux_gen::layout::{Layout, build_layout};
@@ -41,4 +41,25 @@ fn a_short_buffer_gets_the_size_it_needs_instead_of_a_panic() {
         let mut out = vec![0u8; cap];
         assert_eq!(write_cdr(&layout, &f, &mut out), Ok(need), "cap {cap}");
     }
+}
+
+#[test]
+fn a_one_element_array_is_written_as_its_element() {
+    // CDR gives a fixed array no length, so T[1] goes out as T does: rmw reads the frame either way.
+    let cdr = |dim: &str| {
+        let reg = one_element(dim);
+        let layout = build_layout(&flatten_message(reg.get("t/Part").unwrap(), &reg).unwrap());
+        let layout = layout.unwrap();
+        let mut f = vec![0u8; layout.scalar_bytes()];
+        f[..8].copy_from_slice(&2.5f64.to_ne_bytes());
+        f[8..12].copy_from_slice(&(-3i32).to_ne_bytes());
+        let mut out = vec![0u8; cdr_size(&layout, &f).unwrap()];
+        assert_eq!(write_cdr(&layout, &f, &mut out), Ok(out.len()));
+        out
+    };
+    let mut want = vec![0, 1, 0, 0];
+    want.extend_from_slice(&2.5f64.to_le_bytes());
+    want.extend_from_slice(&(-3i32).to_le_bytes());
+    assert_eq!(cdr("[1]"), want);
+    assert_eq!(cdr(""), want);
 }

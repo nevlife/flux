@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{field, message, ros_corpus, ros_msg_dirs, test_registry};
+use common::{field, message, one_element, ros_corpus, ros_msg_dirs, test_registry};
 use flux_gen::dtypes::DType;
 use flux_gen::flatten::{DYNAMIC_COUNT, FlatResult, Leaf, LeafKind, MAX_LEAVES, flatten_message};
 use flux_gen::model::ArrayKind;
@@ -341,4 +341,52 @@ fn a_leaf_names_the_type_its_field_is_in() {
         r.leaves[4].record_leaves[0].owner.as_deref(),
         Some("q/Inner")
     );
+}
+
+#[test]
+fn a_one_element_array_stays_an_array() {
+    // T[1] lays out as T does, but its adapters are those of a T[N]: the leaf keeps which one
+    // the .msg wrote, in nested messages and elements too.
+    let fixed = |leaves: &[Leaf]| -> Vec<(String, usize, bool)> {
+        leaves
+            .iter()
+            .filter(|l| l.kind == LeafKind::Fixed)
+            .map(|l| (l.name(), l.count, l.array))
+            .collect()
+    };
+    let r = flat(&one_element("[1]"), "t/One");
+    let want: Vec<(String, usize, bool)> = [
+        ("s", 1, false),
+        ("one", 1, true),
+        ("two", 2, true),
+        ("flag", 1, true),
+        ("raw", 1, true),
+        ("letter", 1, true),
+        ("part__v", 1, true),
+        ("part__k", 1, false),
+        ("part_one__0__v", 1, true),
+        ("part_one__0__k", 1, false),
+    ]
+    .map(|(n, c, a)| (n.to_owned(), c, a))
+    .into();
+    assert_eq!(fixed(&r.leaves), want);
+    let elem = |name: &str| {
+        let leaf = r.leaves.iter().find(|l| l.name() == name).unwrap();
+        fixed(&leaf.record_leaves)
+    };
+    assert_eq!(
+        elem("parts"),
+        [("v".to_owned(), 1, true), ("k".to_owned(), 1, false)]
+    );
+    assert_eq!(elem("items"), [("code".to_owned(), 1, true)]);
+    assert_eq!(elem("item_seq"), [("code".to_owned(), 1, true)]);
+
+    let bare = flat(&one_element(""), "t/One");
+    let arrays: Vec<String> = bare
+        .leaves
+        .iter()
+        .filter(|l| l.array)
+        .map(Leaf::name)
+        .collect();
+    assert_eq!(arrays, ["two"]);
 }
