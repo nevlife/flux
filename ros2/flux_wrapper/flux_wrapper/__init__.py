@@ -949,6 +949,7 @@ class Subscription:
                 qos=q,
                 device="cuda" if cuda else "cpu",
             )
+            self._gpu.require_publisher_slots(max_borrow + 1)
         else:
             self._ros = node.create_subscription(
                 msg_type,

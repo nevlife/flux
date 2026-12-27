@@ -838,6 +838,40 @@ TEST_F(WrapperTest, APublisherWithNoMoreSlotsThanMaxBorrowIsRefused)
 #endif
 }
 
+// A Cuda publisher's frames come on a channel of their own, whose subscription refuses a publisher
+// of max_borrow slots or fewer as well. As Python's
+// test_a_cuda_publisher_with_no_more_slots_than_max_borrow_is_refused.
+TEST_F(WrapperTest, ACudaPublisherWithNoMoreSlotsThanMaxBorrowIsRefused)
+{
+#ifdef USE_FLUX_ENABLED
+  if (!expect_flux()) {
+    GTEST_SKIP() << "slots are a flux publisher's";
+  }
+  SKIP_WITHOUT_CUDA();
+  const auto ignore = [](const flux_wrapper::View<Image> &) {};
+  flux_wrapper::PublisherOptions options;
+  options.device = flux_wrapper::Device::Cuda;
+  options.slot_count = 4;
+  flux_wrapper::Publisher<Image> pub(*node_, "few_gpu_slots", rclcpp::QoS(4), options);
+  ASSERT_TRUE(pub.uses_device());
+  flux_wrapper::SubscriptionOptions sub_options;
+  sub_options.max_borrow = 4;
+  try {
+    flux_wrapper::Subscription<Image> sub(
+      *node_, "few_gpu_slots", rclcpp::QoS(4), ignore, sub_options);
+    FAIL() << "attached to 4 GPU slots for max_borrow 4";
+  } catch (const flux::Error & e) {
+    EXPECT_EQ(e.status(), flux::Status::InvalidArgument);
+  }
+  sub_options.max_borrow = 3;
+  const flux_wrapper::Subscription<Image> sub(
+    *node_, "few_gpu_slots", rclcpp::QoS(4), ignore, sub_options);
+  EXPECT_TRUE(sub.uses_flux());
+#else
+  GTEST_SKIP() << "slots are a flux publisher's";
+#endif
+}
+
 // flux has no keep-all: its depth of 0 is refused over flux, and taken over ROS.
 TEST_F(WrapperTest, AKeepAllSubscriptionIsRefusedOverFlux)
 {

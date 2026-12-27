@@ -1553,6 +1553,22 @@ def test_a_subscription_of_depth_0_is_refused_over_flux(node):
         assert not sub.uses_flux
 
 
+@needs_cuda
+def test_a_cuda_publisher_with_no_more_slots_than_max_borrow_is_refused(node):
+    # As C++'s ACudaPublisherWithNoMoreSlotsThanMaxBorrowIsRefused: a device="cuda" publisher's
+    # frames come on a channel of their own, whose subscription refuses it as well.
+    import flux
+
+    pub = flux_wrapper.Publisher(node, Image, "py_few_gpu_slots", 4, slot_count=4, device="cuda")
+    assert pub.uses_device
+    with pytest.raises(flux.InvalidArgument):
+        flux_wrapper.Subscription(node, Image, "py_few_gpu_slots", lambda v: None, 4, max_borrow=4)
+    sub = flux_wrapper.Subscription(
+        node, Image, "py_few_gpu_slots", lambda v: None, 4, max_borrow=3
+    )
+    assert sub.uses_flux
+
+
 def test_a_keep_all_subscription_is_refused_over_flux(node):
     # As C++'s AKeepAllSubscriptionIsRefusedOverFlux: flux has no keep-all, and ROS takes it.
     # rclpy gives KEEP_ALL a depth of 10 where rclcpp gives it 0.
