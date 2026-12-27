@@ -147,6 +147,7 @@ flux.create_subscription(node, topic, qos, callback, *, fingerprint=flux.NO_SCHE
 - flux 구독만 있으면 executor는 rclpy executor 없이 실행된다. 대기 중에는 GIL을 해제하고, 콜백을 호출할 때와 100 ms마다 GIL을 획득한다.
 - 노드가 있으면 helper 스레드가 GIL 없이 프레임을 기다렸다가 rclpy executor에 task를 넣는다.
 - rclpy executor로는 `SingleThreadedExecutor`와 `EventsExecutor`가 사용 가능하다. `MultiThreadedExecutor`는 사용하지 않는다. 바쁜 구독이 있으면 다른 스레드가 넣은 task를 늦게 실행하거나 놓치기 때문이다(flux 없이도 재현된다).
+- `rclpy_executor`로 넘긴 executor는 `flux.Executor`가 shutdown하지 않는다. 프로세스를 종료하기 전에 호출자가 그 executor의 `shutdown()`을 호출한다. `EventsExecutor`를 shutdown하지 않으면 rclpy context가 해제되지 않아, Cyclone DDS에서 프로세스 종료 중에 SIGSEGV가 발생할 가능성이 있다(flux 없이도 재현된다).
 - flux 처리가 한 번에 1 ms를 넘으면 ROS 콜백에 차례를 넘긴다. 우선순위 규칙은 C++와 같다(값이 큰 구독이 먼저, 같으면 한 프레임씩 번갈아).
 - 연결할 때 거절된 구독은 로그를 한 번 남기고, 발행자가 재시작할 때까지 executor에서 제외된다. 나머지 구독은 계속 실행된다.
 - 커널이 Linux 5.16 미만이거나 seccomp가 `futex_waitv`를 막으면 `flux.Executor()`와 `flux.PartitionedExecutor()` 생성이 `flux.Error`(`Status.UNSUPPORTED`)를 던진다([concepts.md](concepts.md#메모리와-컨테이너)).
