@@ -59,7 +59,7 @@ auto on_ros_time(const rclcpp::TimerBase::SharedPtr & timer, const Poke & poke)
   any.on_clock_change = true;
   any.min_forward.nanoseconds = 1;
   any.min_backward.nanoseconds = -1;
-  return clock->create_jump_callback(
+  auto hook = clock->create_jump_callback(
     nullptr,
     [weak = rclcpp::TimerBase::WeakPtr(timer), poke](const rcl_time_jump_t & jump) {
       const auto t = weak.lock();
@@ -70,6 +70,12 @@ auto on_ros_time(const rclcpp::TimerBase::SharedPtr & timer, const Poke & poke)
       }
     },
     any);
+  // The hook is told only of later steps: a timer the clock made due before it runs now. A
+  // canceled timer reports the longest wait.
+  if (timer->time_until_trigger() <= std::chrono::nanoseconds(0)) {
+    poke(1);
+  }
+  return hook;
 }
 
 }  // namespace
@@ -274,7 +280,8 @@ auto Executor::pump_ros() -> bool
   return n == kRosBudget || entities_need_rebuild_.load();
 }
 
-// Every hook replays what arrived before it was set, so nothing waiting is missed.
+// Every hook replays what arrived before it was set (for a ROS-time timer, that it is already
+// due), so nothing waiting is missed.
 void Executor::rebridge_ros()
 {
   seen_.clear();
