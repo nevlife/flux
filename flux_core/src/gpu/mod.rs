@@ -848,21 +848,27 @@ pub(crate) fn registers_read_only(device: i32) -> bool {
 
 /// Pinned host memory of this process, for a device payload copied to the host. Mapped whole and
 /// registered a piece at a time as slots are reached (`back`), so slots a publisher never adds
-/// cost nothing.
+/// cost nothing. A piece ends where a slot does, as CUDA refuses a copy across two registrations.
 pub(crate) struct HostBuffer {
     regs: PiMutex<Vec<HostRegistration>>,
     registered: AtomicUsize,
     device: i32,
     base: usize,
     bytes: usize,
+    stride: usize,
 }
 
 /// The least a host copy registers at once.
 const HOST_PIECE: usize = 2 << 20;
 
 impl HostBuffer {
-    /// `bytes` of copy, the first `backed` of them registered now.
-    pub(crate) fn new(bytes: usize, backed: usize, device: i32) -> Result<HostBuffer> {
+    /// `bytes` of copy of slots `stride` apart, the first `backed` of them registered now.
+    pub(crate) fn new(
+        bytes: usize,
+        stride: usize,
+        backed: usize,
+        device: i32,
+    ) -> Result<HostBuffer> {
         // SAFETY: a fresh private mapping; no address is asked for.
         let p = unsafe {
             libc::mmap(
@@ -887,6 +893,7 @@ impl HostBuffer {
             device,
             base: p as usize,
             bytes,
+            stride,
         };
         b.back(backed)?;
         Ok(b)
@@ -907,7 +914,9 @@ impl HostBuffer {
         if bytes <= from {
             return Ok(());
         }
-        let to = (from + (bytes - from).max(HOST_PIECE)).min(self.bytes);
+        let to = (from + (bytes - from).max(HOST_PIECE))
+            .next_multiple_of(self.stride)
+            .min(self.bytes);
         let at = (self.base + from) as *mut u8;
         regs.push(HostRegistration::new(at, to - from, false, self.device)?);
         self.registered.store(to, Ordering::Release); // order: host_registered

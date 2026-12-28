@@ -330,7 +330,7 @@ impl ChannelShared {
             list,
             src,
             |bytes| {
-                gpu::HostBuffer::new(bytes, bytes, m.ordinal())
+                gpu::HostBuffer::new(bytes, bytes, bytes, m.ordinal())
                     .ok()
                     .map(CopyBuf::Host)
             },
@@ -752,6 +752,7 @@ impl ChannelShared {
         let from = self.import(ordinal)?;
         let buf = gpu::HostBuffer::new(
             self.seg.layout().payload_bytes(),
+            self.seg.layout().payload_stride(),
             self.ready_bytes(),
             ordinal,
         )?;
@@ -1514,7 +1515,7 @@ mod tests {
     /// rather than copying into the buffer that went.
     #[test]
     fn a_copy_buffer_that_could_not_be_made_is_made_by_the_next_frame() {
-        let host = |n| gpu::HostBuffer::new(n, n, 0).ok().map(CopyBuf::Host);
+        let host = |n| gpu::HostBuffer::new(n, n, n, 0).ok().map(CopyBuf::Host);
         let Some(first) = host(4096) else { return };
         let mut c = SlotCopy::default();
         assert!(c.reserve(4096, |_| Some(first)).is_some());
