@@ -1039,14 +1039,17 @@ impl Channel {
         None
     }
 
-    /// The oldest frame newer than the cursor. The ticket index is a hint: a commit writes its
+    /// The oldest frame in (cursor, latest]. The ticket index is a hint: a commit writes its
     /// entry before `latest` moves, over the entry of a ticket one index length older, so only
     /// the next ticket is taken on its word. When the index does not hold that one, the slots
     /// are scanned: a frame another subscriber holds is still in its slot, however old.
     fn next_frame(&self, latest: u64) -> Option<(u32, u64)> {
         let seg = &self.sh.seg;
         let next = self.cursor.saturating_add(1);
-        if next <= latest && next < TICKET_CLAIMED {
+        if next > latest {
+            return None;
+        }
+        if next < TICKET_CLAIMED {
             let s = seg.index_entry(next).load(Ordering::Relaxed);
             if s < seg.layout().slot_count
                 && seg.slot(s).commit_ticket.load(Ordering::Relaxed) == next
@@ -1054,15 +1057,17 @@ impl Channel {
                 return Some((s, next));
             }
         }
-        self.oldest_in_slots()
+        self.oldest_in_slots(latest)
     }
 
+    /// Nothing past `latest`: a ticket ahead of it is a commit in flight, and the one before it
+    /// may not be visible yet.
     #[inline(never)]
-    fn oldest_in_slots(&self) -> Option<(u32, u64)> {
+    fn oldest_in_slots(&self, latest: u64) -> Option<(u32, u64)> {
         let seg = &self.sh.seg;
         (0..seg.layout().slot_count)
             .map(|s| (s, seg.slot(s).commit_ticket.load(Ordering::Relaxed)))
-            .filter(|&(_, t)| t != TICKET_CLAIMED && t > self.cursor)
+            .filter(|&(_, t)| t != TICKET_CLAIMED && t > self.cursor && t <= latest)
             .min_by_key(|&(_, t)| t)
     }
 

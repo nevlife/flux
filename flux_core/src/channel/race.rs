@@ -441,3 +441,33 @@ fn a_take_at_the_edge_of_the_index_finds_a_frame_a_commit_in_flight_wrote_over()
     assert_eq!((first, late.lost()), (Some(1), 0));
     drop(held);
 }
+
+/// A take goes no further than the `latest` it read. A ticket already in its slot ahead of that
+/// is a commit in flight: one take can see it and miss the one before it.
+#[test]
+fn a_take_with_nothing_new_leaves_a_commit_in_flight_alone() {
+    let publisher_side = heap();
+    let sh = subscriber(&publisher_side.seg, 1);
+    sh.seg.raise_readers(1);
+    let mut publisher = channel(&publisher_side);
+    let mut sub = channel(&sh);
+    assert_eq!(publisher.publish(&[1; SLOT]), Published::Ok);
+    assert_eq!(sub.take().map(|v| v.data()[0]), Some(1));
+    let mut loan = publisher.loan().unwrap();
+    loan.data_mut().fill(2);
+    let (at_tx, at_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let committer = std::thread::spawn(move || {
+        super::shared::BEFORE_LATEST.set(Some(Box::new(move || {
+            at_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+        })));
+        assert_eq!(loan.commit_len(SLOT), Published::Ok);
+    });
+    at_rx.recv().unwrap();
+    let early = sub.take().map(|v| v.data()[0]);
+    go_tx.send(()).unwrap();
+    committer.join().unwrap();
+    assert_eq!(early, None);
+    assert_eq!(sub.take().map(|v| v.data()[0]), Some(2));
+}
