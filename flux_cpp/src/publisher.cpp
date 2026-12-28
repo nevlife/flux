@@ -153,9 +153,9 @@ Publisher::Publisher(
   fingerprint_(fingerprint),
   topic_(detail::resolve(node, topic)),
   signpost_(detail::signpost_name(topic_, fingerprint)),
+  stream_(options.stream.declared() ? options.stream : gpu::stream_for(options.device)),
   ch_(detail::Channel::create_config(
-    signpost_, config_of(options), fingerprint, options.memory,
-    options.stream.declared() ? options.stream : gpu::stream_for(options.device))),
+    signpost_, config_of(options), fingerprint, options.memory, stream_)),
   announced_(detail::announce(node, signpost_, topic_, true))
 {
   if (options.commit_after_callback) {

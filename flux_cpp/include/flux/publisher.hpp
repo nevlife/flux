@@ -110,6 +110,7 @@ public:
   }
   // The payload is device memory: publish() copies host bytes to it and a loan's data() is null.
   [[nodiscard]] auto device_backed() const noexcept -> bool { return ch_.device_backed(); }
+  [[nodiscard]] auto stream() const noexcept -> void * { return stream_.native(); }
   [[nodiscard]] auto slot_size() const noexcept -> std::uint32_t { return ch_.slot_size(); }
   [[nodiscard]] auto aux_size() const noexcept -> std::uint32_t { return ch_.aux_size(); }
   [[nodiscard]] auto topic_name() const noexcept -> const std::string & { return topic_; }
@@ -122,6 +123,7 @@ private:
   std::uint64_t fingerprint_;
   std::string topic_;
   std::string signpost_;
+  gpu::Stream stream_;
   detail::Channel ch_;
   detail::Announcement announced_;
   // Last, so its thread stops before the channel goes.

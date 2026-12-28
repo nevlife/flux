@@ -36,6 +36,7 @@ from ._flux import (
     Refused,
     Route,
     Status,
+    Stream,
     Topic,
     UsageError,
     WireError,
@@ -74,6 +75,7 @@ __all__ = [
     "Refused",
     "Route",
     "Status",
+    "Stream",
     "Subscription",
     "Topic",
     "UsageError",
@@ -132,6 +134,14 @@ def _cuda(device):
     if device in ("cpu", "cuda"):
         return device == "cuda"
     raise InvalidArgument(f"flux: device is 'cpu' or 'cuda', not {device!r}")
+
+
+def _stream(stream):
+    if stream is None or isinstance(stream, Stream):
+        return stream
+    raise TypeError(
+        "flux: stream is a flux.Stream; wrap a CUDA stream handle in flux.Stream.from_native()"
+    )
 
 
 def _slot(alloc):
@@ -346,7 +356,8 @@ class Publisher(_flux._Publisher):
     """One per topic on the host: Error with Status.PUBLISHER_EXISTS while another is live.
 
     device="cuda" declares a stream flux creates: a commit waits for it, and a loan is written on
-    the device through __cuda_array_interface__ or __dlpack__.
+    the device through __cuda_array_interface__ or __dlpack__. stream=, a flux.Stream, declares
+    that one instead, whatever the device.
     """
 
     def __init__(
@@ -360,6 +371,7 @@ class Publisher(_flux._Publisher):
         memory="default",
         max_subscribers=DEFAULT_MAX_SUBSCRIBERS,
         device="cpu",
+        stream=None,
         fence_timeout=None,
         mirror_to_ros=False,
         mirror_qos=None,
@@ -421,6 +433,7 @@ class Publisher(_flux._Publisher):
             image_width,
             image_height,
             _growth(growth),
+            _stream(stream),
         )
         self._set_fence_timeout(bound)
         if commit_after_callback:
@@ -438,7 +451,7 @@ class Publisher(_flux._Publisher):
 class Subscription(_flux._Subscription):
     """Attaches once a publisher is up, and again after it restarts.
 
-    Raises on a QoS the channel would refuse, before anything is announced. Under an executor, a
+    Raises on a QoS or a stream the channel would refuse, before anything is announced. Under an executor, a
     subscription refused when it attaches is logged once and left out until its publisher
     restarts; the others keep running.
     """
@@ -453,13 +466,15 @@ class Subscription(_flux._Subscription):
         qos=None,
         memory="default",
         device="cpu",
+        stream=None,
         fence_timeout=None,
         release="wait",
     ):
         """A qos of None is QoS(), and an int a QoS of that depth. device="cuda" hands out Frames
         whose device memory is reachable only inside `with frame:` or the callback, and leaving
-        either waits for the subscription's stream before the slot goes back. fence_timeout, in
-        seconds, bounds that
+        either waits for the subscription's stream before the slot goes back. stream=, a
+        flux.Stream, is that stream instead of one flux creates, whatever the device.
+        fence_timeout, in seconds, bounds that
         wait; None waits as long as it takes. A release that runs out keeps its slot until the
         work is done, and counts in fence_failed. release="deferred" does not wait: the slot goes
         back once the device is done, at the next take or executor pass, and counts against
@@ -483,6 +498,7 @@ class Subscription(_flux._Subscription):
             _qos(qos),
             _memory(memory),
             _cuda(device),
+            _stream(stream),
         )
         self._set_fence_timeout(bound)
         self._set_release_deferred(release == "deferred")

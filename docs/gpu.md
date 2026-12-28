@@ -57,7 +57,9 @@ if (flux::Frame frame = sub->take()) {
 
 `launch_my_kernel`과 `read_on_device`는 사용자의 커널 호출 자리다.
 
-- 옵션의 `device`를 `flux::Device::Cuda`로 두면 flux가 스트림을 생성해 선언한다. 직접 만든 스트림은 옵션의 `stream`에 `flux::gpu::Stream::from_native(cudaStream_t)`로 넘기고, 채널과 view보다 오래 유지한다. legacy default 스트림(`nullptr`)은 스레드마다 다른 스트림이므로 거절한다.
+- 옵션의 `device`를 `flux::Device::Cuda`로 두면 flux가 스트림을 생성해 선언한다. 직접 만든 스트림은 옵션의 `stream`에 `flux::gpu::Stream::from_native(cudaStream_t)`로 넘기고, 채널과 view보다 오래 유지한다. 선언한 `stream`은 `device`보다 우선한다.
+- 스레드마다 다른 스트림을 가리키는 핸들은 채널에 선언 불가능하다. legacy default 스트림(`nullptr`)은 `from_native()`가 거절하고, 스레드별 기본 스트림(`cudaStreamPerThread`)은 발행자나 구독을 생성하는 시점에 `flux::Error`(`InvalidArgument`)로 거절한다. commit이나 해제를 다른 스레드에서 하면 작업을 올린 스트림이 아닌 스트림을 기다리게 되기 때문이다.
+- 채널에 선언한 스트림의 핸들은 `Publisher::stream()`과 `Subscription::stream()`으로 읽는다. 호스트 채널이면 `nullptr`이다.
 - 주소는 `device_ptr()`로 얻고, 커널은 `stream()`의 채널 스트림에 올린다. 다른 스트림의 작업은 flux가 기다리지 않는다.
 - `commit()`은 스트림의 작업이 끝난 뒤 발행하므로, 구독자는 받은 프레임을 CPU 채널처럼 바로 읽어도 된다.
 - view를 해제하면 스트림의 작업이 끝난 뒤 슬롯이 반납된다. 구독의 GPU 매핑은 읽기 전용이다(`ShmRegistered`에서는 GPU가 읽기 전용 등록을 지원하는 경우).
@@ -87,7 +89,10 @@ if frame is not None:
         print(depth.shape, float(depth.mean()))
 ```
 
-- `device="cuda"` 구독의 `flux.Frame`은 `frame.on_device`가 참이다. 이 Frame은 GPU 메모리를 `with frame:` 블록이나 콜백 안에서만 제공하고, `shape`, `dtype`, `nbytes`, `stream`은 언제든 읽기 가능하다.
+- 직접 만든 스트림은 `stream=flux.Stream.from_native(핸들)`로 넘긴다. 핸들은 정수이고, torch 스트림이면 `torch.cuda.Stream().cuda_stream`이다. 그 스트림을 채널과 Frame보다 오래 유지한다.
+- `flux.Stream.create()`는 flux가 소유하는 스트림을 생성한다. 선언한 `stream`은 `device`보다 우선한다. C++와 같은 핸들을 거절하고, 오류는 `flux.InvalidArgument`다.
+- `Publisher.stream`과 `Subscription.stream`은 채널에 선언한 스트림의 핸들이고, 호스트 채널이면 0이다.
+- `device="cuda"`나 `stream`을 준 구독의 `flux.Frame`은 `frame.on_device`가 참이다. 이 Frame은 GPU 메모리를 `with frame:` 블록이나 콜백 안에서만 제공하고, `shape`, `dtype`, `nbytes`, `stream`은 언제든 읽기 가능하다.
 - `Frame`과 `Loan`은 `__dlpack__`과 `__cuda_array_interface__`를 제공한다. torch는 읽기 전용인 `__cuda_array_interface__`를 받지 않으므로 `torch.from_dlpack()`을 사용한다. bf16은 `__dlpack__`으로만 받는다.
 - flux는 `__dlpack__(stream=s)`로 받은 소비자 측 스트림(torch의 현재 스트림)도 해제나 commit 전에 상한 없이 기다린다. 그래서 torch가 자기 스트림에서 읽고 쓰는 동안 슬롯이 넘어가지 않는다. 생성된 View의 `<필드>__device`도 같다.
 - 그 스트림은 frame이 해제될 때까지 지우지 않는다. flux는 해제할 때 스트림 핸들로 기다리므로, 먼저 지운 스트림은 기다리지 못한다. 기다리기가 실패하면 frame은 슬롯을 점유한 채 남는다(아래). 스레드별 기본 스트림(`cudaStreamPerThread`, 핸들 2)은 해제하는 스레드의 스트림으로 해석되므로, frame을 그 스트림을 쓴 스레드에서 해제한다.

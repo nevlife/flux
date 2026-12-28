@@ -283,7 +283,8 @@ public:
   }
 
   // The caller's cudaStream_t, which must outlive every channel and view declared on it. The
-  // legacy default stream (nullptr) is refused: it is a different stream on each thread.
+  // legacy default stream (nullptr) is refused: it is a different stream on each thread. So is
+  // cudaStreamPerThread, by the channel: a Frame's after() and before() take it.
   static auto from_native(void * native) -> Stream
   {
     flux_stream * s = nullptr;
@@ -751,6 +752,14 @@ public:
     detail::check(flux_channel_open(
       name.c_str(), fingerprint, static_cast<std::int32_t>(mem), stream.raw(), &ch));
     return Channel(ch);
+  }
+
+  // Throws on a stream no channel takes, before there is a publisher to attach to.
+  static void check_stream(const gpu::Stream & stream)
+  {
+    if (stream.declared()) {
+      detail::check(flux_stream_check_channel(stream.raw()));
+    }
   }
 
   // Through a watch, which arms it first. Once the watch has attached, a channel starts at its

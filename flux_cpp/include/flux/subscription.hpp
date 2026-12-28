@@ -51,7 +51,7 @@ class Subscription : public detail::Source
 public:
   using Callback = std::function<void(Frame &&)>;
 
-  // Throws on a QoS the channel would refuse, before anything is announced.
+  // Throws on a QoS or a stream the channel would refuse, before anything is announced.
   Subscription(
     const NodeRef & node, const std::string & topic, const QoS & qos, Callback callback,
     const SubscriptionOptions & options, std::uint64_t fingerprint = kNoSchema);
@@ -83,6 +83,8 @@ public:
   }
   [[nodiscard]] auto resizes() const noexcept -> std::uint64_t { return sub_.resizes(); }
   [[nodiscard]] auto refused() const noexcept -> Refused { return sub_.refused(); }
+  // The declared cudaStream_t, as each frame's; null on a host channel.
+  [[nodiscard]] auto stream() const noexcept -> void * { return sub_.stream().native(); }
   // The attached publisher's slots: their size, count and aux bytes; 0 while not attached.
   [[nodiscard]] auto slot_size() const noexcept -> std::uint32_t
   {

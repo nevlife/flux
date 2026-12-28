@@ -23,7 +23,7 @@ namespace flux::detail
 class Subscriber
 {
 public:
-  // Throws on a QoS the channel would refuse.
+  // Throws on a QoS or a stream the channel would refuse.
   Subscriber(
     std::string signpost, std::uint64_t fingerprint, const QoS & qos, MemoryPolicy mem,
     gpu::Stream stream = {})
@@ -35,6 +35,7 @@ public:
   {
     // The channel is what judges a QoS, and with no publisher yet there is none to ask.
     Channel(1, 2).qos(qos_);
+    Channel::check_stream(stream_);
   }
 
   auto attach() -> bool

@@ -717,6 +717,9 @@ void *flux_stream_native(const struct flux_stream *s);
 
 int32_t flux_stream_device(const struct flux_stream *s);
 
+// `FLUX_INVALID_ARGUMENT` for `CU_STREAM_PER_THREAD`, which no channel takes.
+flux_status flux_stream_check_channel(const struct flux_stream *s);
+
 // Until all work queued on the stream so far has run; false if the wait failed.
 bool flux_stream_wait(const struct flux_stream *s);
 

@@ -230,6 +230,9 @@ fn refuse_wedged() -> Result<()> {
     }
 }
 
+/// `CU_STREAM_PER_THREAD`, a handle that names the calling thread's own stream.
+const PER_THREAD: usize = 2;
+
 struct StreamInner {
     native: usize,
     event: usize,
@@ -337,6 +340,19 @@ impl Stream {
         }
         let device = core.with_context(ctx, || core.current_device().unwrap_or(0));
         Stream::with_event(core, native, ctx, device, false)
+    }
+
+    /// Whether a channel may declare it. The per-thread stream is refused: a fence on another
+    /// thread than the one that queued the work would wait for that thread's stream instead.
+    pub fn check_channel(&self) -> Result<()> {
+        if self.0.as_ref().is_some_and(|s| s.native == PER_THREAD) {
+            return Err(Error::InvalidArgument(
+                "CU_STREAM_PER_THREAD is a different stream on each thread, so a channel's fence \
+                 may wait for the wrong one; pass Stream::create() or your own stream handle"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     /// The fence event lives in the stream's context. Blocking sync, so a waiting thread sleeps
