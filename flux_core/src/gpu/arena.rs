@@ -589,8 +589,9 @@ impl GpuArenaImport {
         })
     }
 
-    /// Imports chunks until `chunks` of them are mapped: the ones the publisher sent since. Only the
-    /// first call waits, for the chunks made before it asked.
+    /// Imports chunks until `chunks` of them are mapped: the ones the publisher sent since. Only a
+    /// connection's first use waits, for the chunks made before it asked: the first call, and the
+    /// one after a chunk the driver refused.
     pub fn reach(&self, chunks: u32) -> Result<()> {
         // order: arena_mapped
         if self.mapped.load(Ordering::Acquire) >= chunks {
