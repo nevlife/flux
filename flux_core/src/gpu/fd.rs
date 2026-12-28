@@ -21,6 +21,12 @@ const BINDING: &str = ".bind-";
 /// Marks a name a sweep moved an endpoint to, to check it. No endpoint name holds it.
 const SWEEPING: &str = ".sweep-";
 
+#[cfg(test)]
+thread_local! {
+    /// A test's value of how long an endpoint stays under a sweep's name before it is left over.
+    static ASIDE_AGE: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(STALE_BIND) };
+}
+
 /// The address and the length `bind` and `connect` take for a socket file.
 fn path_addr(path: &str) -> Result<(libc::sockaddr_un, libc::socklen_t)> {
     // SAFETY: sockaddr_un is plain data; all zeros is a valid value.
@@ -681,7 +687,9 @@ fn rename2(from: &str, to: &str, flags: libc::c_uint) -> io::Result<()> {
 /// endpoint is dead when nothing listens on it. A bind name (`BINDING` and the binder's pid) is
 /// renamed microseconds after the bind, so one that old is left over; the pid itself may be
 /// another pid namespace's. Between its bind and its listen nothing answers on it either. A name a
-/// sweep moved an endpoint to (`SWEEPING`) is left over the same way.
+/// sweep moved an endpoint to (`SWEEPING`) is that sweep's for the microseconds it judges it; one
+/// there longer was left by a sweep that died, and is judged as that sweep would have. Longer
+/// since the rename, which the change time shows: a live endpoint is as old as its server.
 pub(crate) fn remove_dead_endpoint(name: &str) {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let Some(rest) = name.strip_prefix(ENDPOINT_PREFIX) else {
@@ -694,25 +702,39 @@ pub(crate) fn remove_dead_endpoint(name: &str) {
     if !meta.file_type().is_socket() || meta.uid() != sys::euid() {
         return;
     }
-    let passing = rest.contains(BINDING) || rest.contains(SWEEPING);
-    let dead = if passing {
-        meta.modified()
+    if rest.contains(BINDING) {
+        let stale = meta
+            .modified()
             .ok()
             .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > STALE_BIND)
-    } else {
-        refuses(&path)
-    };
-    if !dead {
-        return;
-    }
-    if passing {
-        if file_ino(&path) == Some(meta.ino()) {
+            .is_some_and(|age| age > STALE_BIND);
+        if stale && file_ino(&path) == Some(meta.ino()) {
             unlink(&path);
         }
         return;
     }
-    remove_if_dead(&path);
+    if let Some((home, _)) = path.split_once(SWEEPING) {
+        // Whole seconds do: the age asked for is ten of them.
+        let moved =
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(meta.ctime().unsigned_abs());
+        if moved.elapsed().is_ok_and(|age| age >= aside_age()) {
+            remove_if_dead(&path, home);
+        }
+        return;
+    }
+    if refuses(&path) {
+        remove_if_dead(&path, &path);
+    }
+}
+
+#[cfg(not(test))]
+const fn aside_age() -> std::time::Duration {
+    STALE_BIND
+}
+
+#[cfg(test)]
+fn aside_age() -> std::time::Duration {
+    ASIDE_AGE.get()
 }
 
 /// Whether a connect to the socket file at `path` is refused: nothing listens on it, now or later.
@@ -723,22 +745,24 @@ fn refuses(path: &str) -> bool {
     })
 }
 
-/// Removes the endpoint at `path` if it is dead. A segment that reused a dead one's inode number
+/// Removes the endpoint at `from`, whose name is `home`, if it is dead: `from` is `home`, or the
+/// name a sweep that died left the endpoint under. A segment that reused a dead one's inode number
 /// has its endpoint name, and its server may rename a live socket onto it at any moment, so the
-/// endpoint is moved to a name of this sweep's first and judged there. The inode is no proof: a
-/// sweep that puts a live one back can make the name hold an inode it held before. A live one
-/// goes back. If the name was taken meanwhile, by one another sweep put back, the two are
-/// exchanged and the one from the name is judged in turn; if the name is empty again by the
+/// endpoint is moved to a name of this sweep's first and judged there. Only this sweep touches
+/// that name: two that meet one endpoint both try the rename, and one of them gets it. The inode
+/// is no proof: a sweep that puts a live one back can make the name hold an inode it held before.
+/// A live one goes back. If the name was taken meanwhile, by one another sweep put back, the two
+/// are exchanged and the one from the name is judged in turn; if the name is empty again by the
 /// exchange, the one held is judged and put back again. A name has at most one live endpoint, so
 /// this ends within a few turns; one still held after `TURNS` stays under this sweep's name,
-/// which a later sweep removes as it does a stale bind name. The model checking harness's endpoint
-/// model holds these steps.
-fn remove_if_dead(path: &str) {
+/// which a later sweep takes under its own and judges again. The model checking harness's
+/// endpoint model holds these steps.
+fn remove_if_dead(from: &str, home: &str) {
     const TURNS: usize = 8;
     static TURN: AtomicU32 = AtomicU32::new(0);
     let turn = TURN.fetch_add(1, Ordering::Relaxed);
-    let moved = format!("{path}{SWEEPING}{}.{turn}", sys::getpid());
-    if std::fs::rename(path, &moved).is_err() {
+    let moved = format!("{home}{SWEEPING}{}.{turn}", sys::getpid());
+    if std::fs::rename(from, &moved).is_err() {
         return;
     }
     for _ in 0..TURNS {
@@ -746,11 +770,11 @@ fn remove_if_dead(path: &str) {
             unlink(&moved);
             return;
         }
-        match rename2(&moved, path, libc::RENAME_NOREPLACE) {
+        match rename2(&moved, home, libc::RENAME_NOREPLACE) {
             Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {}
             _ => return,
         }
-        if let Err(e) = rename2(&moved, path, libc::RENAME_EXCHANGE)
+        if let Err(e) = rename2(&moved, home, libc::RENAME_EXCHANGE)
             && e.raw_os_error() != Some(libc::ENOENT)
         {
             return;
@@ -858,7 +882,7 @@ mod tests {
         };
         let live = socket(0).unwrap();
         let ino = bind_listening(live.as_raw_fd(), &path).unwrap();
-        super::remove_if_dead(&path);
+        super::remove_if_dead(&path, &path);
         assert_eq!(super::file_ino(&path), Some(ino), "the live endpoint went");
         unlink(&path);
         // Bound and never listening: a child another test forks meanwhile may hold a copy of
@@ -868,9 +892,62 @@ mod tests {
         // SAFETY: addr and len describe a sockaddr_un.
         let rc = unsafe { libc::bind(dead.as_raw_fd(), (&raw const addr).cast(), len) };
         assert_eq!(rc, 0);
-        super::remove_if_dead(&path);
+        super::remove_if_dead(&path, &path);
         assert_eq!(super::file_ino(&path), None, "the dead endpoint stayed");
         assert_eq!(leftovers(), 0);
+    }
+
+    /// A sweep holds an endpoint under a name of its own while it judges it. Another sweep that
+    /// meets that name meanwhile leaves it: its owner puts a live endpoint back. The endpoint's
+    /// own age says nothing here, a live one being as old as its server.
+    #[test]
+    fn a_sweep_leaves_an_endpoint_another_sweep_holds_aside() {
+        super::ASIDE_AGE.set(Duration::from_secs(3600));
+        let path = endpoint("asidebusy");
+        let live = socket(0).unwrap();
+        let ino = bind_listening(live.as_raw_fd(), &path).unwrap();
+        let long_ago = libc::timespec {
+            tv_sec: 1,
+            tv_nsec: 0,
+        };
+        let c = std::ffi::CString::new(path.clone()).unwrap();
+        // SAFETY: a valid path and two timespecs.
+        let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), [long_ago; 2].as_ptr(), 0) };
+        assert_eq!(rc, 0);
+        let aside = format!("{path}{}1.0", super::SWEEPING);
+        std::fs::rename(&path, &aside).unwrap();
+        super::remove_dead_endpoint(aside.strip_prefix("/dev/shm/").unwrap());
+        assert_eq!(super::file_ino(&aside), Some(ino), "taken from its sweep");
+        unlink(&aside);
+    }
+
+    /// An endpoint still under a sweep's name long after was left by a sweep that died. It is
+    /// judged as that sweep would have: put back at its name if it answers, removed if not.
+    #[test]
+    fn a_sweep_judges_an_endpoint_a_dead_sweep_left_aside() {
+        super::ASIDE_AGE.set(Duration::ZERO);
+        let path = endpoint("asideleft");
+        let aside = format!("{path}{}1.0", super::SWEEPING);
+        let live = socket(0).unwrap();
+        let ino = bind_listening(live.as_raw_fd(), &path).unwrap();
+        std::fs::rename(&path, &aside).unwrap();
+        super::remove_dead_endpoint(aside.strip_prefix("/dev/shm/").unwrap());
+        assert_eq!(
+            super::file_ino(&path),
+            Some(ino),
+            "the live endpoint is not back"
+        );
+        assert_eq!(super::file_ino(&aside), None);
+        unlink(&path);
+        // Bound and never listening, as in the test above.
+        let dead = socket(0).unwrap();
+        let (addr, len) = super::path_addr(&aside).unwrap();
+        // SAFETY: addr and len describe a sockaddr_un.
+        let rc = unsafe { libc::bind(dead.as_raw_fd(), (&raw const addr).cast(), len) };
+        assert_eq!(rc, 0);
+        super::remove_dead_endpoint(aside.strip_prefix("/dev/shm/").unwrap());
+        assert_eq!(super::file_ino(&aside), None, "the dead endpoint stayed");
+        assert_eq!(super::file_ino(&path), None);
     }
 
     /// A publisher slow to answer leaves the subscriber in `poll` while signals arrive.
