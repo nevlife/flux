@@ -951,8 +951,7 @@ impl Channel {
                 self.cursor = floor;
             }
 
-            // Never infer a restart from tickets: a commit stores the slot's ticket before it moves
-            // `latest`, so the cursor may sit above it for a moment. A restart is a new segment.
+            // A restart is never inferred from tickets: it is a new segment.
             let Some((s, t)) = self.next_frame(latest) else {
                 break;
             };
@@ -1062,6 +1061,9 @@ impl Channel {
 
     /// Nothing past `latest`: a ticket ahead of it is a commit in flight, and the one before it
     /// may not be visible yet.
+    // shortcut: two commits overlapping on two threads can move `latest` past a ticket not yet
+    // in its slot, and the take passes over that frame, counted in `lost`; until `finish_commit`
+    // keeps `latest` behind a pending ticket.
     #[inline(never)]
     fn oldest_in_slots(&self, latest: u64) -> Option<(u32, u64)> {
         let seg = &self.sh.seg;

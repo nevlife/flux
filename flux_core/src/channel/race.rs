@@ -79,8 +79,7 @@ fn a_held_view_is_never_rewritten() {
 
 /// One slot, so every publish claims the slot every take borrows: the Dekker pair meets on
 /// each frame, and a claim that misses a borrow writes the payload under it. The depth is
-/// past the ticket index, so a take that falls behind scans the slot and can find a ticket
-/// newer than the `latest` it read: only the ticket's own Release orders that frame.
+/// past the ticket index, so a take that falls behind scans the slot.
 #[test]
 fn a_claim_and_a_borrow_of_one_slot_exclude_each_other() {
     let publisher_side = Arc::new(ChannelShared::new(
@@ -470,4 +469,42 @@ fn a_take_with_nothing_new_leaves_a_commit_in_flight_alone() {
     committer.join().unwrap();
     assert_eq!(early, None);
     assert_eq!(sub.take().map(|v| v.data()[0]), Some(2));
+}
+
+/// The scan stops at `latest` too. Frame 2 is gone, so the take scans, and the only frame in a
+/// slot is a commit in flight ahead of `latest`.
+#[test]
+fn a_scan_for_the_next_frame_leaves_a_commit_in_flight_alone() {
+    let publisher_side = Arc::new(ChannelShared::new(
+        Arc::new(Segment::create_heap(u32::try_from(SLOT).unwrap(), 2, 0, 0).unwrap()),
+        0,
+    ));
+    let sh = subscriber(&publisher_side.seg, 1);
+    sh.seg.raise_readers(1);
+    let mut publisher = Channel::with_shared(publisher_side, MemoryPolicy::default());
+    let mut sub = Channel::with_shared(sh, MemoryPolicy::default());
+    sub.set_qos(QoS::new(1).unwrap()).unwrap();
+    assert_eq!(publisher.publish(&[1; SLOT]), Published::Ok);
+    assert_eq!(sub.take().map(|v| v.data()[0]), Some(1));
+    assert_eq!(publisher.publish(&[2; SLOT]), Published::Ok);
+    let mut loan = publisher.loan().unwrap();
+    loan.data_mut().fill(3);
+    let other = publisher.loan().unwrap();
+    let (at_tx, at_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let committer = std::thread::spawn(move || {
+        super::shared::BEFORE_LATEST.set(Some(Box::new(move || {
+            at_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+        })));
+        assert_eq!(loan.commit_len(SLOT), Published::Ok);
+    });
+    // Ticket 3 is in its slot, the other slot is claimed, and `latest` is still 2.
+    at_rx.recv().unwrap();
+    let early = sub.take().map(|v| v.data()[0]);
+    go_tx.send(()).unwrap();
+    committer.join().unwrap();
+    drop(other);
+    assert_eq!(early, None);
+    assert_eq!(sub.take().map(|v| v.data()[0]), Some(3));
 }
