@@ -871,7 +871,7 @@ mod tests {
     fn pages_a_block_reached_meanwhile_are_not_given_back() {
         use std::os::unix::fs::MetadataExt;
         let step = usize::try_from(COMMIT_STEP).unwrap();
-        let a: &'static Arena = Box::leak(Box::new(Arena::open(16 * step).unwrap()));
+        let a = std::rc::Rc::new(Arena::open(16 * step).unwrap());
         let committed = a.heap.lock().committed;
         a.ahead
             .store(committed + 3 * COMMIT_STEP, Ordering::Relaxed);
@@ -879,10 +879,11 @@ mod tests {
         sys::ALLOCATE_STEPS.set(Some(6));
         let block = std::rc::Rc::new(std::cell::Cell::new(0u64));
         let made = std::rc::Rc::clone(&block);
+        let reaching = std::rc::Rc::clone(&a);
         AHEAD_FAILED.set(Some(Box::new(move || {
-            let off = a.alloc(step + step / 2, 16).unwrap();
+            let off = reaching.alloc(step + step / 2, 16).unwrap();
             // SAFETY: the block is this test's, step + step / 2 bytes inside the arena.
-            unsafe { std::ptr::write_bytes(a.ptr(off), 0xa5, step + step / 2) };
+            unsafe { std::ptr::write_bytes(reaching.ptr(off), 0xa5, step + step / 2) };
             made.set(off);
         })));
         a.make_ahead();
