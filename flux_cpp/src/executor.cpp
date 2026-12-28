@@ -246,13 +246,15 @@ void Executor::pass(std::int64_t wait_ns)
     if (!ros_due) {
       ros_due = ros_ready_->load(std::memory_order_acquire) || (due >= 0 && since_ns(t0) >= due);
     }
-    return ros_due;
+    // A cancel ends the pass at the next callback, as it ends the spin at the next pass.
+    return ros_due || stop_;
   };
   core_.dispatch(yield);
 
   const bool woke = ros_ready_->exchange(false, std::memory_order_acq_rel);
   if (woke || ros_backlog_ || ros_due || (due >= 0 && since_ns(t0) >= due)) {
-    ros_backlog_ = pump_ros();
+    // After a cancel the ROS work waits for the next spin, as the flux work does.
+    ros_backlog_ = stop_ || pump_ros();
   }
 }
 
@@ -263,7 +265,7 @@ auto Executor::pump_ros() -> bool
   int n = 0;
   const auto start = std::chrono::steady_clock::now();
   rclcpp::AnyExecutable any;
-  while (n < kRosBudget && rclcpp::ok(context_) &&
+  while (n < kRosBudget && !stop_ && rclcpp::ok(context_) &&
          get_next_executable(any, std::chrono::nanoseconds(0))) {
     {
       const CallbackScope scope;
@@ -277,7 +279,7 @@ auto Executor::pump_ros() -> bool
   }
   // The wait that found a new entity only marked rclcpp's wait set for a rebuild: its work, already
   // announced by its hook, runs after the next one.
-  return n == kRosBudget || entities_need_rebuild_.load();
+  return n == kRosBudget || stop_ || entities_need_rebuild_.load();
 }
 
 // Every hook replays what arrived before it was set (for a ROS-time timer, that it is already

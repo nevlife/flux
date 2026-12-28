@@ -979,6 +979,31 @@ fn a_stop_before_spin_ends_it_and_is_cleared_on_the_way_out() {
     assert!(!h.is_spinning());
 }
 
+/// A stop ends the spin at the next callback boundary: what else was ready stays for the next
+/// spin or dispatch.
+#[test]
+fn a_stop_ends_the_spin_after_the_callback_in_progress() {
+    let f = Feed::new("stopmid");
+    let mut ex = executor();
+    let h = ex.handle();
+    let (s, st) = f.source(1);
+    let late = h.clone();
+    ex.add(s.on_deliver(move || h.stop()), 0).unwrap();
+    (1..=8).for_each(|i| f.publish(i));
+    // Ends the spin if no callback does: 500 ticks of 20 ms.
+    let mut passes = 0;
+    ex.on_pass(move || {
+        passes += 1;
+        if passes > 500 {
+            late.stop();
+        }
+        Ok(())
+    });
+    ex.spin(20_000_000).unwrap();
+    assert_eq!(st.delivered(), 1);
+    assert_eq!(ex.dispatch().unwrap(), 7);
+}
+
 #[test]
 fn a_cleared_run_flag_ends_the_spin() {
     let f = Feed::new("runflag");

@@ -529,7 +529,7 @@ impl<'a> Executor<'a> {
     }
 
     /// Work a `wait_for_work(0)` would find, read without a syscall: a frame or an attach since the
-    /// last pass sampled, a source past its `due`, or a pass that ran out of budget.
+    /// last pass sampled, a source past its `due`, or a pass that ended with frames left.
     pub fn ready(&self) -> bool {
         self.more
             || self.a_source_moved()
@@ -540,7 +540,8 @@ impl<'a> Executor<'a> {
             || self.entries.iter().any(overdue)
     }
 
-    /// The last pass ran out of budget, not of frames: skip the next wait.
+    /// The last pass ended on its budget, a yield or a stop, not for want of frames: skip the
+    /// next wait.
     pub fn has_more(&self) -> bool {
         self.more
     }
@@ -565,7 +566,12 @@ impl<'a> Executor<'a> {
 
     /// `yield_now` is asked between callbacks, never before the first: the frame that woke the
     /// wait is always delivered.
-    pub fn dispatch_yielding(&mut self, mut yield_now: impl FnMut() -> bool) -> Result<usize> {
+    pub fn dispatch_yielding(&mut self, yield_now: impl FnMut() -> bool) -> Result<usize> {
+        self.pass(false, yield_now)
+    }
+
+    /// `spinning`: a stop ends the pass between callbacks too, as a yield does.
+    fn pass(&mut self, spinning: bool, mut yield_now: impl FnMut() -> bool) -> Result<usize> {
         let mut now = None;
         for e in &mut self.entries {
             e.probed = false;
@@ -606,7 +612,9 @@ impl<'a> Executor<'a> {
         let mut dispatched = 0usize;
         self.more = false;
         loop {
-            if dispatched >= self.pass_budget as usize || (dispatched > 0 && yield_now()) {
+            if dispatched >= self.pass_budget as usize
+                || (dispatched > 0 && (yield_now() || (spinning && self.ctl.stop_requested())))
+            {
                 self.more = self.ready_entry().is_some();
                 break;
             }
@@ -809,14 +817,14 @@ impl<'a> Executor<'a> {
     /// One pass of `spin`. Never blocks when work is already ready. Every exit consumes the
     /// interrupt flag, so one interrupt ends at most one call.
     fn spin_once(&mut self, timeout_ns: i64) -> Result<usize> {
-        let ready = self.dispatch()?;
+        let ready = self.pass(true, || false)?;
         if ready > 0 {
             self.ctl.take_interrupt();
             return Ok(ready);
         }
         if timeout_ns < 0 {
             self.wait_for_work(timeout_ns)?;
-            let ready = self.dispatch()?;
+            let ready = self.pass(true, || false)?;
             self.ctl.take_interrupt();
             return Ok(ready);
         }
@@ -825,7 +833,7 @@ impl<'a> Executor<'a> {
         loop {
             let left = deadline.saturating_sub(sys::monotonic_ns());
             self.wait_for_work(i64::try_from(left).unwrap_or(i64::MAX))?;
-            let ready = self.dispatch()?;
+            let ready = self.pass(true, || false)?;
             let interrupted = self.ctl.take_interrupt();
             if ready > 0 || interrupted {
                 return Ok(ready);

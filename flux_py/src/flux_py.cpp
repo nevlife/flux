@@ -1822,8 +1822,15 @@ public:
     hook_ = std::move(hook);
   }
 
-  // Held if serve() has not started, so a stop racing its start is not lost.
-  void stop() const noexcept { handle_.stop(); }
+  // Held if serve() has not started, so a stop racing its start is not lost. A pass the rclpy
+  // executor drives ends at its next callback too, and none starts until the spin is over.
+  void stop() noexcept
+  {
+    canceled_.store(true, std::memory_order_relaxed);
+    handle_.stop();
+  }
+  // The spin a stop ended is over.
+  void spin_ended() noexcept { canceled_.store(false, std::memory_order_relaxed); }
 
   // From any thread: serve() asks `running` now rather than at the next tick. Unlike stop(), one
   // that comes after serve() returned only has the next serve() ask at its first pass, as it does.
@@ -1996,8 +2003,13 @@ private:
   auto run_pass(std::int64_t budget_ns) -> std::size_t
   {
     const Done done(*this);
+    if (canceled_.load(std::memory_order_relaxed)) {
+      return 0;
+    }
     const auto end = std::chrono::steady_clock::now() + std::chrono::nanoseconds(budget_ns);
-    auto over = [&]() noexcept { return std::chrono::steady_clock::now() >= end; };
+    auto over = [&]() noexcept {
+      return canceled_.load(std::memory_order_relaxed) || std::chrono::steady_clock::now() >= end;
+    };
     return core_->dispatch(over);
   }
 
@@ -2034,6 +2046,7 @@ private:
   bool closed_ = false;
   std::uint64_t generation_ = 0;
   std::atomic<bool> asked_{false};
+  std::atomic<bool> canceled_{false};
 };
 
 auto executor_traverse(PyObject * self, visitproc visit, void * arg) -> int
@@ -2393,6 +2406,7 @@ NB_MODULE(_flux, m)
       "add_join", &Executor::add_join, "subs"_a, "consumed"_a, "callback"_a, "key"_a.none(),
       "tolerance_ns"_a, "timeout_ns"_a, "priority"_a = 0)
     .def("cancel", &Executor::stop)
+    .def("spin_ended", &Executor::spin_ended)
     .def("ask", &Executor::ask)
     .def("serve", &Executor::serve, "running"_a = nb::none())
     .def("open_bridge", &Executor::open_bridge)

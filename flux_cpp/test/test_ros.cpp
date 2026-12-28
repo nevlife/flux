@@ -315,6 +315,57 @@ TEST_F(Ros, CreateFunctionsTakeTheirOptions)
   EXPECT_TRUE(eventually([&] { return got == 1; }));
 }
 
+// cancel() ends spin() at the next callback boundary: the frames behind the callback that called
+// it stay for the next spin.
+TEST_F(Ros, ACancelFromACallbackEndsTheSpinAfterThatCallback)
+{
+  flux::PublisherOptions po;
+  po.slot_size = kSlot;
+  po.slot_count = kSlots;
+  auto pub = flux::create_publisher(*node_, topic("cancel_mid"), po);
+  std::atomic<int> got{0};
+  auto sub = flux::create_subscription(*node_, topic("cancel_mid"), 4, [&](const flux::Frame &) {
+    if (++got == 1) {
+      ex_->cancel();
+    }
+  });
+  ex_->add(*sub);
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_EQ(pub->publish("frame", 5), flux::Published::Ok);
+  }
+  // The time limit ends the spin if no callback does.
+  std::promise<void> never;
+  ex_->spin_until_future_complete(never.get_future(), 10s);
+  EXPECT_EQ(got, 1);
+  const Spinning spin{*ex_};
+  EXPECT_TRUE(eventually([&] { return got == 3; }));
+}
+
+// The same for ROS work: the timers due behind the one that called cancel() run in the next spin.
+TEST_F(Ros, ACancelFromARosCallbackEndsTheSpinAfterThatCallback)
+{
+  ex_->add_node(node_);
+  std::atomic<int> ran{0};
+  std::vector<rclcpp::TimerBase::SharedPtr> timers;
+  timers.reserve(5);
+  for (int i = 0; i < 5; ++i) {
+    timers.push_back(node_->create_wall_timer(1ms, [&] {
+      if (++ran == 1) {
+        ex_->cancel();
+      }
+    }));
+  }
+  ASSERT_TRUE(eventually([&] {
+    return std::all_of(timers.begin(), timers.end(), [](const auto & t) { return t->is_ready(); });
+  }));
+  std::promise<void> never;
+  ex_->spin_until_future_complete(never.get_future(), 10s);
+  EXPECT_EQ(ran, 1);
+  for (const auto & t : timers) {
+    t->cancel();
+  }
+}
+
 TEST_F(Ros, ASlotPublisherThatAllocsOnSubscriberPublishesOnceOneAttaches)
 {
   flux::PublisherOptions po;

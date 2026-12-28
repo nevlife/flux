@@ -296,6 +296,53 @@ def test_a_callback_error_leaves_spin_and_the_next_spin_delivers(node):
     assert spin_until(ex, lambda: seen == [b"a", b"b"])
 
 
+# cancel() ends spin() at the next callback boundary: the frames behind the callback that called
+# it stay for the next spin.
+def test_a_cancel_from_a_callback_ends_the_spin_after_that_callback(node):
+    pub = flux.Publisher(node, topic("cancel_mid"), **SMALL)
+    got = []
+    ex = flux.Executor()
+
+    def cb(v):
+        got.append(bytes(v))
+        if len(got) == 1:
+            ex.cancel()
+
+    sub = flux.Subscription(node, pub.topic_name, callback=cb, qos=flux.QoS(depth=4, max_borrow=4))
+    ex.add(sub)
+    for b in (b"a", b"b", b"c"):
+        pub.publish(b)
+    # The time limit ends the spin if no callback does.
+    ex.spin_until_future_complete(Future(), timeout_sec=10)
+    assert got == [b"a"]
+    assert spin_until(ex, lambda: got == [b"a", b"b", b"c"])
+
+
+# The same when the rclpy executor drives the flux passes.
+def test_a_cancel_from_a_callback_ends_a_spin_that_has_a_node(node):
+    pub = flux.Publisher(node, topic("cancel_node"), **SMALL)
+    got = []
+    ex = flux.Executor()
+
+    def cb(v):
+        got.append(bytes(v))
+        if len(got) == 1:
+            ex.cancel()
+
+    sub = flux.Subscription(node, pub.topic_name, callback=cb, qos=flux.QoS(depth=4, max_borrow=4))
+    ex.add(sub)
+    ros_node = Node("cancel_node_ros")
+    ex.add_node(ros_node)
+    try:
+        for b in (b"a", b"b", b"c"):
+            pub.publish(b)
+        ex.spin_until_future_complete(Future(), timeout_sec=10)
+        assert got == [b"a"]
+        assert spin_until(ex, lambda: got == [b"a", b"b", b"c"])
+    finally:
+        ros_node.destroy_node()
+
+
 def test_a_stop_before_spin_is_held(node):
     ex = flux.Executor()
     ex.cancel()

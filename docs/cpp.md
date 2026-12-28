@@ -162,7 +162,7 @@ auto flux::create_subscription(node, topic, const QoS & qos, Callback callback,
 | `add(sub, priority = 0)` | 콜백이 있는 구독을 넣는다. 콜백이 없으면 `flux::Error`(`Status::InvalidArgument`). 구독은 executor보다 오래 살아야 하고, 다른 executor에 넣지 않는다 |
 | `add_node(node)` | rclcpp와 같다. spin 중에도 호출 가능하다. 노드에 나중에 생긴 엔티티와, 콜백 그룹에 넣은 flux 구독([컴포넌트 컨테이너](#컴포넌트-컨테이너))도 찾는다 |
 | `spin()`, `spin_until_future_complete()` | `cancel()`, context 종료(Ctrl-C), 콜백 예외 중 하나가 일어날 때까지 실행한다. `spin_until_future_complete()`의 timeout은 준비된 일을 한 번 처리한 뒤에 보므로, rclcpp처럼 timeout 0도 준비된 콜백을 실행한다. 이미 완료된 future면 spin하지 않고 `SUCCESS`를 반환하고, 그 전에 호출한 `cancel()`은 다음 spin까지 남는다 |
-| `cancel()` | 어느 스레드에서든 spin을 끝낸다. spin 전에 호출하면 다음 spin이 바로 끝난다 |
+| `cancel()` | 어느 스레드에서든 spin을 끝낸다. 실행 중인 콜백이 반환하면 spin이 끝나고, 그 뒤에 밀려 있던 프레임과 ROS 콜백은 다음 spin이 처리한다. spin 전에 호출하면 다음 spin이 바로 끝난다 |
 | `spin_once()`, `spin_some()`, `spin_all()` | `flux::Error`(`Status::Unsupported`)를 던진다. rclcpp wait set 기준으로 처리량을 정해 flux 구독을 건너뛰기 때문이다. `rclcpp::Executor &`로 받는 코드에 넘길 때도 같으므로, 그 코드가 이 셋을 부르지 않는지 확인한다 |
 
 - 우선순위가 큰 구독이 먼저 실행되고, 같은 우선순위는 한 프레임씩 번갈아 실행된다. pass마다 flux 콜백을 64개까지 실행한다.

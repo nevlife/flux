@@ -717,6 +717,7 @@ class Executor:
             if timer is not None:
                 timer.cancel()
             self._stop = False
+            self._flux.spin_ended()
             self._spinning = False
             _live.discard(self)
             self._ended.set()
