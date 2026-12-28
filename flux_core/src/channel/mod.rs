@@ -349,7 +349,7 @@ pub struct Channel {
     fingerprint: u64,
     orphaned: bool,
     last_seen_ticket: u64,
-    /// Set by the first frame taken, so `set_qos` no longer moves the cursor.
+    /// Set by the first frame taken and by a re-attach, so `set_qos` no longer moves the cursor.
     taken: bool,
     refused: Refused,
     /// Why the publisher of this signpost epoch refused a re-attach, or the slot of it that would
@@ -618,6 +618,7 @@ impl Channel {
         ch.announce_depth();
         if watch.joined.swap(true, Ordering::Relaxed) {
             ch.cursor = 0;
+            ch.taken = true;
         } else {
             ch.position_cursor();
         }
@@ -1265,6 +1266,8 @@ impl Channel {
         sys::retire(std::mem::replace(&mut self.sh, sh));
         self.signpost_epoch = epoch;
         self.cursor = 0;
+        // Placed: a `set_qos` before the first frame does not move it past this publisher's.
+        self.taken = true;
         self.orphaned = false;
         self.attach_error = None;
         self.attach_gen = next_attach_generation();
@@ -1298,8 +1301,9 @@ impl Channel {
         true
     }
 
-    /// Before the first take it also sets where reading starts. After it, a new depth applies at
-    /// the next take, which counts what falls behind it in `lost`, and the replay is unused.
+    /// Before the first take it also sets where reading starts. After it, and after a re-attach,
+    /// a new depth applies at the next take, which counts what falls behind it in `lost`, and the
+    /// replay is unused.
     pub fn set_qos(&mut self, q: QoS) -> Result<()> {
         q.validate()?;
         self.qos = q;

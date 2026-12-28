@@ -1349,3 +1349,45 @@ fn a_child_forked_after_another_publisher_went_does_not_keep_a_killed_one_alive(
     }
     assert!(again.is_ok(), "{:?}", again.err());
 }
+
+/// A re-attached subscription reads from its new publisher's first frame. Its depth set after
+/// the re-attach, before any frame was ever taken, does not move it past the frames sent meanwhile.
+#[test]
+fn a_qos_set_after_a_reattach_does_not_skip_the_new_publishers_frames() {
+    let _g = shared();
+    let t = Topic::new("qos_after_reattach");
+    let p = publisher(&t, 4);
+    let mut s = subscriber(&t);
+    drop(p);
+    let mut p = publisher(&t, 4);
+    assert!(s.take().is_none());
+    assert_eq!(p.publish(b"A"), Published::Ok);
+    assert_eq!(p.publish(b"B"), Published::Ok);
+    s.set_qos(QoS::new(4).unwrap()).unwrap();
+    assert_eq!(s.take().map(|v| v.data().to_vec()), Some(b"A".to_vec()));
+    assert_eq!(s.take().map(|v| v.data().to_vec()), Some(b"B".to_vec()));
+    assert_eq!(s.lost(), 0);
+}
+
+/// The same for a subscription opened again through a watch that attached once: it reads from
+/// the next publisher's first frame, and a depth set before its first take does not move it.
+#[test]
+fn a_qos_set_after_a_watched_reopen_does_not_skip_the_new_publishers_frames() {
+    let _g = shared();
+    let t = Topic::new("qos_after_reopen");
+    let p = publisher(&t, 4);
+    let watch = flux_core::PublisherWatch::open(&t.0).unwrap();
+    let open = || {
+        Channel::open_watched(&watch, NO_SCHEMA, QoS::default(), MemoryPolicy::default()).unwrap()
+    };
+    drop(open());
+    drop(p);
+    let mut p = publisher(&t, 4);
+    assert_eq!(p.publish(b"A"), Published::Ok);
+    assert_eq!(p.publish(b"B"), Published::Ok);
+    let mut s = open();
+    s.set_qos(QoS::new(4).unwrap()).unwrap();
+    assert_eq!(s.take().map(|v| v.data().to_vec()), Some(b"A".to_vec()));
+    assert_eq!(s.take().map(|v| v.data().to_vec()), Some(b"B".to_vec()));
+    assert_eq!(s.lost(), 0);
+}
