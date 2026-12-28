@@ -562,7 +562,7 @@ pub(super) fn note_unregister(base: usize) {
 
 /// True in a child of this test binary that runs only `test` with `env` set; the parent runs that
 /// child and checks that it passed.
-fn child(test: &str, env: &str) -> bool {
+pub(super) fn child(test: &str, env: &str) -> bool {
     child_with(test, env, &[])
 }
 
