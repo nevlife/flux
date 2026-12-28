@@ -71,6 +71,13 @@ pub unsafe extern "C" fn flux_stream_device(s: *const flux_stream) -> i32 {
     unsafe { &(*s).s }.device()
 }
 
+/// `FLUX_INVALID_ARGUMENT` for `CU_STREAM_PER_THREAD`, which no channel takes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_stream_check_channel(s: *const flux_stream) -> flux_status {
+    // SAFETY: valid handle.
+    status(unsafe { &(*s).s }.check_channel())
+}
+
 /// Until all work queued on the stream so far has run; false if the wait failed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_stream_wait(s: *const flux_stream) -> bool {

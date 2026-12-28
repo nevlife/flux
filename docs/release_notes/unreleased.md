@@ -164,6 +164,7 @@
 * 기본 슬롯 크기: C `FLUX_UNTYPED_SLOT_SIZE`, `FLUX_SLOT_STRING_BYTES`. Python `flux.UNTYPED_SLOT_SIZE`, `flux.SLOT_STRING_BYTES`. `flux_wrapper`: `PublisherOptions`의 `slot_size`, `max_slot_size`, `max_slot_count`, Python `Publisher(slot_size=...)`
 * GPU 메모리 채널: C++ `flux::gpu::fingerprint`, `Schemas::contains_gpu`, `Schemas::at_gpu`, `Schemas::Type::with_data`. Python `flux.gpu_fingerprint`. C `flux_gpu_fingerprint`, `flux_schemas_find_gpu`, `flux_schema_with_data`
 * `flux_wrapper`: `SubscriptionOptions::max_borrow`, `Subscription::HeldCallback`, `View::after`
+* 직접 만든 CUDA 스트림을 Python 채널에도 선언한다: `flux.Stream`(`create()`, `from_native(native)`, `native`, `device`, `wait()`), `Publisher(stream=...)`, `Subscription(stream=...)`. Python의 `Publisher.stream`, `Subscription.stream`과 같은 C++ `Publisher::stream()`, `Subscription::stream()`. C `flux_stream_check_channel`
 * Python `Loan.resize`. `str(flux.Published)`이 C++ `flux::to_string`과 같은 문자열이다(전에는 `Published.TOO_LARGE` 같은 enum 이름)
 * arena: C++ `flux::ArenaScope`, `Loan::heap`, `Frame::heap`, `wire::Heap`, 생성된 `adopt__<name>`, `View::budget__`. Python `flux.arena_scope`, 생성된 `adopt__<name>`, `flux.wire.Reader.budget`. C `flux_heap`, `flux_loan_heap`, `flux_heap_alloc`, `flux_heap_adopt`, `flux_view_heap`, `flux_arena_scope_enter`, `flux_arena_scope_leave`, `FLUX_HEAP_BASE`. 라이브러리 `libflux_heaphook.so`
 * GPU arena: C++ `wire::DeviceSpan`, `wire::GpuHeap`, `wire::GpuBlock`, `Writer::alloc_device`, `Reader::device`, `Frame::gpu_heap`, 생성된 `alloc_device__<name>`와 `<name>__device`. C `flux_heap.gpu`, `flux_heap_alloc_device`, `flux_gpu_heap`, `flux_gpu_block`, `flux_view_gpu_heap`, `flux_layout_register`, `FLUX_GPU_HEAP_BASE`, `FLUX_ARENA_UNIT`, `FLUX_GPU_HEAP_POS`. C++ `wire::Ref`, `wire::position`, `wire::wire`. arena 필드를 프레임 안으로 복사: C `flux_schema_inline_arena`, C++ `Schemas::Type::inline_arena`, `flux::in_arena`. Python 생성된 `alloc_device__<name>`와 `<name>__device`, `flux.wire.DeviceSpan`, `flux.wire.Reader.device`, `flux.wire.Writer.alloc_device`
@@ -423,4 +424,13 @@
     # 후
     b.gain[0] = 0.5
     g = v.gain[0]
+    ```
+
+29. 채널에 스레드별 기본 스트림(`cudaStreamPerThread`)을 선언하면 `flux::Error`(`InvalidArgument`)로 거절한다. 전에는 받았고, commit이나 해제를 다른 스레드에서 하면 작업이 끝나기 전에 발행하거나 반납할 가능성이 있었다. 받은 프레임을 읽는 소비자 측 스트림으로는 그대로 받는다.
+
+    ```cpp
+    // 전
+    options.stream = flux::gpu::Stream::from_native(cudaStreamPerThread);
+    // 후
+    options.stream = flux::gpu::Stream::create();
     ```

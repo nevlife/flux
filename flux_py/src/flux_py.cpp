@@ -1124,6 +1124,13 @@ auto config(
   return c;
 }
 
+// As the C++ options: a declared stream takes precedence over the device.
+auto declared_stream(const flux::gpu::Stream * stream, bool cuda) -> flux::gpu::Stream
+{
+  return stream != nullptr ? *stream
+                           : flux::gpu::stream_for(cuda ? flux::Device::Cuda : flux::Device::Cpu);
+}
+
 class Publisher
 {
 public:
@@ -1133,8 +1140,8 @@ public:
     flux::MemoryPolicy mem, std::uint32_t max_subscribers, bool cuda, std::uint32_t aux_size,
     bool slot, std::uint32_t max_slot_size, std::uint32_t max_slot_count, bool on_subscriber,
     std::int32_t image_slots, std::uint32_t image_encoding, std::uint32_t image_width,
-    std::uint32_t image_height, std::int32_t growth)
-  : stream_(flux::gpu::stream_for(cuda ? flux::Device::Cuda : flux::Device::Cpu)),
+    std::uint32_t image_height, std::int32_t growth, const flux::gpu::Stream * stream)
+  : stream_(declared_stream(stream, cuda)),
     ch_(flux::detail::Channel::create_config(
       signpost,
       config(
@@ -1210,10 +1217,9 @@ class Subscription
 public:
   Subscription(
     const std::string & signpost, const std::string & topic, const std::string & label,
-    std::uint64_t fingerprint, const flux::QoS & qos, flux::MemoryPolicy mem, bool cuda)
-  : sub_(
-      signpost, fingerprint, qos, mem,
-      flux::gpu::stream_for(cuda ? flux::Device::Cuda : flux::Device::Cpu)),
+    std::uint64_t fingerprint, const flux::QoS & qos, flux::MemoryPolicy mem, bool cuda,
+    const flux::gpu::Stream * stream)
+  : sub_(signpost, fingerprint, qos, mem, declared_stream(stream, cuda)),
     announced_(signpost, topic, label, false)
   {
     flux_trace_endpoint_init(
@@ -2215,6 +2221,28 @@ NB_MODULE(_flux, m)
   m.def("probe", &flux::gpu::probe, "device"_a = 0);
   m.def("gpu_wedged", &flux::gpu::wedged);
 
+  nb::class_<flux::gpu::Stream>(
+    m, "Stream",
+    "A CUDA stream to declare on a channel, whose commits and releases wait for all of its work.")
+    .def_static(
+      "create", &flux::gpu::Stream::create,
+      "A stream flux owns, on the current context or the current device's primary one.")
+    .def_static(
+      "from_native",
+      [](std::uint64_t native) { return flux::gpu::Stream::from_native(ptr_of(native)); },
+      "native"_a,
+      "The caller's cudaStream_t as an int, such as torch.cuda.Stream().cuda_stream. It must "
+      "outlive every channel and Frame declared on it.")
+    .def_prop_ro("native", [](const flux::gpu::Stream & s) { return addr_of(s.native()); })
+    .def_prop_ro("device", &flux::gpu::Stream::device)
+    .def(
+      "wait",
+      [](const flux::gpu::Stream & s) {
+        const Unlocked unlocked;
+        return s.wait();
+      },
+      "Until the work queued on it so far has run; False when it could not wait.");
+
   nb::class_<DeviceSpan>(m, "DeviceSpan")
     .def_prop_ro("__cuda_array_interface__", &DeviceSpan::cai)
     .def("__dlpack__", &DeviceSpan::dlpack)
@@ -2298,13 +2326,13 @@ NB_MODULE(_flux, m)
         const std::string &, const std::string &, const std::string &, std::uint64_t, std::uint32_t,
         std::uint32_t, flux::MemoryPolicy, std::uint32_t, bool, std::uint32_t, bool, std::uint32_t,
         std::uint32_t, bool, std::int32_t, std::uint32_t, std::uint32_t, std::uint32_t,
-        std::int32_t>(),
+        std::int32_t, const flux::gpu::Stream *>(),
       "signpost"_a, "topic"_a, "label"_a, "fingerprint"_a, "slot_size"_a, "slot_count"_a,
       "memory"_a, "max_subscribers"_a = FLUX_DEFAULT_MAX_SUBSCRIBERS, "cuda"_a = false,
       "aux_size"_a = 0, "slot"_a = false, "max_slot_size"_a = 0, "max_slot_count"_a = 0,
       "alloc_on_subscriber"_a = false, "image_slots"_a = FLUX_IMAGE_SLOTS_AUTO,
       "image_encoding"_a = 0, "image_width"_a = 0, "image_height"_a = 0,
-      "growth"_a = FLUX_GROWTH_POWER_OF_TWO)
+      "growth"_a = FLUX_GROWTH_POWER_OF_TWO, "stream"_a = nb::none())
     .def("publish", &Publisher::publish, "array"_a)
     .def("loan", &Publisher::loan, "shape"_a = nb::none(), "dtype"_a = "uint8")
     .def_prop_ro("dropped", &Publisher::dropped)
@@ -2328,8 +2356,9 @@ NB_MODULE(_flux, m)
     .def(
       nb::init<
         const std::string &, const std::string &, const std::string &, std::uint64_t,
-        const flux::QoS &, flux::MemoryPolicy, bool>(),
-      "signpost"_a, "topic"_a, "label"_a, "fingerprint"_a, "qos"_a, "memory"_a, "cuda"_a = false)
+        const flux::QoS &, flux::MemoryPolicy, bool, const flux::gpu::Stream *>(),
+      "signpost"_a, "topic"_a, "label"_a, "fingerprint"_a, "qos"_a, "memory"_a, "cuda"_a = false,
+      "stream"_a = nb::none())
     .def("take", &Subscription::take)
     .def(
       "take_blocking", &Subscription::take_blocking, "timeout_ns"_a = -1, "running"_a = nb::none())

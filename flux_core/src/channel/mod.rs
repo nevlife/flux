@@ -465,6 +465,7 @@ impl Channel {
         stamp_offset: i32,
         scalar_bytes: Option<u32>,
     ) -> Result<Channel> {
+        stream.check_channel()?;
         let device = if stream.declared() && scalar_bytes.is_none() {
             let route = gpu::require_route(stream.device())?.route;
             (route == Route::DeviceHandle).then_some(stream.device())
@@ -1618,6 +1619,7 @@ fn attach_subscriber(
     fence: &Arc<FenceStats>,
     stamp_offset: i32,
 ) -> Result<(Arc<ChannelShared>, u32)> {
+    stream.check_channel()?;
     let (seg, lease, epoch) = reader::subscribe(signpost, fingerprint, mem)?;
     let mut sh = ChannelShared::new(seg, stamp_offset);
     sh.attach_device(stream, fence, false)?;

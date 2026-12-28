@@ -38,8 +38,8 @@ if flux.faulted(p):
 
 ```python
 flux.create_publisher(node, topic, *, fingerprint=flux.NO_SCHEMA, slot_size=0, slot_count=0,
-                      memory="default", max_subscribers=16, device="cpu", fence_timeout=None,
-                      mirror_to_ros=False, mirror_qos=None, aux_size=0, alloc="arena",
+                      memory="default", max_subscribers=16, device="cpu", stream=None,
+                      fence_timeout=None, mirror_to_ros=False, mirror_qos=None, aux_size=0, alloc="arena",
                       max_slot_size=0, max_slot_count=0,
                       alloc_on_subscriber=False, image_slots="auto", image_encoding="",
                       image_width=0, image_height=0, growth="power_of_two",
@@ -53,6 +53,7 @@ flux.create_publisher(node, topic, *, fingerprint=flux.NO_SCHEMA, slot_size=0, s
 - `alloc="slot"`인 발행자와 GPU 메모리 채널 발행자가 해제되는 시점에 flux가 그 채널의 슬롯을 추가하거나 슬롯 크기를 바꾸는 중이면, 해제는 그 작업이 끝날 때까지 기다린다. 뜻은 C++와 같다([cpp.md](cpp.md#발행)).
 - `mirror_qos`는 `mirror_to_ros=True`일 때 ROS 2 토픽의 QoS다. rclpy `QoSProfile`이나 depth를 받는다. `None`이면 C++ `mirror_to_ros()`처럼 `flux_bridge`와 같은 규칙으로 그 토픽의 ROS 2 구독자가 요청한 reliability와 durability를 depth 1로 따른다([ros2_tools.md](ros2_tools.md#발행자의-ros-2-mirror)).
 - `fence_timeout`은 초 단위 `float`이고 `None`이면 상한이 없다. 0 이하는 `flux.InvalidArgument`다. 뜻은 [gpu.md](gpu.md#대기-상한과-해제-방식)에 있다.
+- `stream`은 직접 만든 CUDA 스트림을 담은 `flux.Stream`이고, `device`보다 우선한다. `None`이면 `device`를 따른다. 구독에서도 같다([gpu.md](gpu.md#python)).
 - `growth`는 `"power_of_two"`, `"best_fit"`, `"static"` 중 하나이고 뜻은 C++ `flux::Growth`와 같다([concepts.md](concepts.md#발행자와-슬롯)).
 - `commit_after_callback=True`이면 flux 구독과 `Join`의 콜백 안에서 한 발행을 그 콜백이 반환할 때 발행한다. 뜻은 C++와 같다([cpp.md](cpp.md#콜백이-끝난-뒤-발행)). rclpy가 실행하는 콜백(타이머, ROS 구독)은 flux가 범위를 열지 않으므로, `flux.callback_scope`로 연다.
 
@@ -119,7 +120,7 @@ ex.spin()
 
 ```python
 flux.create_subscription(node, topic, qos, callback, *, fingerprint=flux.NO_SCHEMA, memory="default",
-                         device="cpu", fence_timeout=None, release="wait")
+                         device="cpu", stream=None, fence_timeout=None, release="wait")
 ```
 
 - 앞의 네 인자는 C++ `flux::create_subscription`과 같은 순서다. `qos`가 `None`이면 `flux.QoS()`이고, 정수면 그 depth의 QoS다(C++ `QoS(depth)`와 같다). `callback`이 `None`이면 `take()`로 받는다. `callback` 뒤의 인자는 이름으로만 받는다.

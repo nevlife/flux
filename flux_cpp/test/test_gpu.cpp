@@ -905,6 +905,72 @@ TEST_F(Gpu, PublisherOptionsDeclareTheStreamOfTheirDevice)
   EXPECT_EQ(h.device_ptr(), nullptr);
 }
 
+// As Python's test_a_stream_of_the_callers_is_declared.
+TEST_F(Gpu, AStreamOfTheCallersIsDeclared)
+{
+  if (!rclcpp::ok()) {
+    rclcpp::init(0, nullptr);
+  }
+  auto node = std::make_shared<rclcpp::Node>("flux_gpu_own_stream");
+  const std::string topic = "/gpu" + std::to_string(getpid()) + "_own_stream";
+  const auto writes = flux::gpu::Stream::create();
+  const auto reads = flux::gpu::Stream::create();
+  flux::PublisherOptions o;
+  o.slot_size = 1 << 16;
+  o.slot_count = 4;
+  o.stream = flux::gpu::Stream::from_native(writes.native());
+  flux::Publisher pub(*node, topic, o);
+  EXPECT_EQ(pub.stream(), writes.native());
+  flux::SubscriptionOptions so;
+  so.stream = flux::gpu::Stream::from_native(reads.native());
+  flux::Subscription sub(*node, topic, flux::QoS(4), {}, so);
+  EXPECT_EQ(sub.stream(), reads.native());
+
+  flux::Loan w = pub.loan();
+  ASSERT_TRUE(w);
+  EXPECT_EQ(w.stream(), writes.native());
+  ASSERT_EQ(driver()->memset(addr(w.device_ptr()), 0x33, 64, writes.native()), 0);
+  ASSERT_EQ(w.commit(64), flux::Published::Ok);
+  EXPECT_EQ(pub.fence_wait().commit_waits, 1U);
+  flux::Frame v = sub.take_blocking(std::chrono::seconds(1));
+  ASSERT_TRUE(v);
+  EXPECT_EQ(v.stream(), reads.native());
+  EXPECT_TRUE(all(read_back(v.device_ptr(), 64), 0x33));
+
+  o.stream = {};
+  flux::Publisher host(*node, topic + "_host", o);
+  EXPECT_EQ(host.stream(), nullptr);
+}
+
+// As Python's test_a_channel_refuses_the_per_thread_stream.
+TEST_F(Gpu, AChannelRefusesThePerThreadStream)
+{
+  if (!rclcpp::ok()) {
+    rclcpp::init(0, nullptr);
+  }
+  auto node = std::make_shared<rclcpp::Node>("flux_gpu_per_thread");
+  const std::string topic = "/gpu" + std::to_string(getpid()) + "_per_thread";
+  const auto current = flux::gpu::Stream::create();  // leaves a context current
+  // CUDA defines cudaStreamPerThread as the address 2.
+  void * handle = reinterpret_cast<void *>(2);  // NOLINT(*-reinterpret-cast,performance-*)
+  const auto per_thread = flux::gpu::Stream::from_native(handle);
+  const auto refused = [](const auto & make) {
+    try {
+      make();
+    } catch (const flux::Error & e) {
+      return e.status() == flux::Status::InvalidArgument;
+    }
+    return false;
+  };
+  flux::PublisherOptions o;
+  o.stream = per_thread;
+  EXPECT_TRUE(refused([&] { flux::Publisher(*node, topic, o); }));
+  // With no publisher up: at once, not when one appears.
+  flux::SubscriptionOptions so;
+  so.stream = per_thread;
+  EXPECT_TRUE(refused([&] { flux::Subscription(*node, topic, flux::QoS(4), {}, so); }));
+}
+
 TEST_F(Gpu, ABoundedFenceWaitsForWorkThatEndsInTime)
 {
   if (!rclcpp::ok()) {

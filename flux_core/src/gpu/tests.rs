@@ -193,6 +193,43 @@ fn the_legacy_default_stream_is_refused() {
     assert!(unsafe { Stream::from_native(std::ptr::null_mut()) }.is_err());
 }
 
+/// It names each thread's own stream, so a fence on another thread would wait for the wrong work. A
+/// consumer's stream may still be one, which only the thread that reads the frame waits for.
+#[test]
+fn a_channel_refuses_the_per_thread_stream() {
+    use crate::{Channel, Error, MemoryPolicy, PublisherConfig, PublisherWatch, QoS};
+    use crate::{signpost_name, trace};
+
+    if gpu().is_none() {
+        return;
+    }
+    let own = Stream::create().unwrap();
+    // SAFETY: CU_STREAM_PER_THREAD is always a valid stream.
+    let per_thread = unsafe { Stream::from_native(std::ptr::without_provenance_mut(2)) }.unwrap();
+    assert!(per_thread.wait());
+    let name = signpost_name(&format!("/g{}_per_thread", std::process::id()), 0).unwrap();
+    let mem = MemoryPolicy::default();
+    let create = |s: &Stream| {
+        let config = PublisherConfig {
+            slot_size: 4096,
+            slot_count: 4,
+            ..PublisherConfig::default()
+        };
+        Channel::create_config(&name, &config, 0, mem, s.clone(), trace::NO_STAMP, None)
+    };
+    let refused = |r: crate::Result<Channel>| matches!(r, Err(Error::InvalidArgument(_)));
+    let watch = PublisherWatch::open(&name).unwrap();
+    let open = |s: &Stream| {
+        Channel::open_watched_on(&watch, 0, QoS::default(), mem, s.clone(), trace::NO_STAMP)
+    };
+    // Before a publisher is up too, when a subscriber would otherwise be told to retry.
+    assert!(refused(open(&per_thread)));
+    assert!(refused(create(&per_thread)));
+    let _publisher = create(&own).unwrap();
+    assert!(refused(open(&per_thread)));
+    assert!(open(&own).is_ok());
+}
+
 #[test]
 fn an_undeclared_stream_waits_for_nothing() {
     let s = Stream::default();

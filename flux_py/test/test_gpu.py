@@ -844,6 +844,58 @@ def test_an_image_slot_publisher_reaches_a_subscriber(node):
         flux.Publisher(node, topic("image_yes"), alloc="slot", image_slots=True)
 
 
+def test_a_stream_of_the_callers_is_declared(node):
+    """As C++'s AStreamOfTheCallersIsDeclared."""
+    t = topic("own_stream")
+    writes, reads = torch.cuda.Stream(), torch.cuda.Stream()
+    pub = flux.Publisher(node, t, stream=flux.Stream.from_native(writes.cuda_stream), **SMALL)
+    assert pub.stream == writes.cuda_stream
+    sub = flux.Subscription(
+        node, t, qos=flux.QoS(depth=4), stream=flux.Stream.from_native(reads.cuda_stream)
+    )
+    assert sub.stream == reads.cuda_stream
+
+    loan = pub.loan((16,), "int32")
+    assert loan.stream == writes.cuda_stream
+    write_on_device(loan, 7)
+    assert loan.commit() == flux.Published.OK
+    assert pub.fence_wait.commit_waits == 1
+    with sub.take_blocking(1.0) as f:
+        assert f.on_device and f.stream == reads.cuda_stream
+        with torch.cuda.stream(reads):
+            assert torch.from_dlpack(f).tolist() == [7] * 16
+
+    assert flux.Publisher(node, topic("own_host"), **SMALL).stream == 0
+
+
+def test_a_channel_refuses_the_per_thread_stream(node):
+    """As C++'s AChannelRefusesThePerThreadStream. A consumer of a frame may still name it."""
+    t = topic("per_thread")
+    per_thread = flux.Stream.from_native(2)
+    with pytest.raises(flux.InvalidArgument, match="CU_STREAM_PER_THREAD"):
+        flux.Publisher(node, t, stream=per_thread, **SMALL)
+    # With no publisher up: at once, not when one appears.
+    with pytest.raises(flux.InvalidArgument, match="CU_STREAM_PER_THREAD"):
+        flux.Subscription(node, t, stream=per_thread)
+
+    pub = flux.Publisher(node, t, device="cuda", **SMALL)
+    sub = flux.Subscription(node, t, qos=flux.QoS(depth=4), device="cuda")
+    assert pub.publish(np.full(4, 5, np.int32)) == flux.Published.OK
+    with sub.take_blocking(1.0) as f:
+        assert f.__dlpack__(stream=2) is not None
+    assert sub.fence_failed == 0
+
+
+def test_a_stream_of_flux_reports_its_device_and_waits(node):
+    s = flux.Stream.create()
+    assert s.native != 0 and s.device == 0 and s.wait()
+    with pytest.raises(flux.InvalidArgument):
+        flux.Stream.from_native(0)
+    # A bare handle is not taken for a flux.Stream.
+    with pytest.raises(TypeError, match="from_native"):
+        flux.Publisher(node, topic("handle"), stream=s.native, **SMALL)
+
+
 def test_an_alloc_other_than_arena_or_slot_is_refused(node):
     with pytest.raises(ValueError, match="alloc"):
         flux.Publisher(node, topic("bad_alloc"), alloc="heap", **SMALL)
