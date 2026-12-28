@@ -36,6 +36,16 @@ pub(super) struct Grow {
 }
 
 impl Grow {
+    /// Drops the channel made for a resize the publisher never took. It holds the publisher lock
+    /// as the publisher's own does, and a loan still out would keep it with this `Grow`.
+    pub(super) fn drop_made(&self) {
+        // Out of `made` first: the filler takes that lock while it is on the channel.
+        let made = self.made.lock().take();
+        if let Some((sh, _)) = made {
+            filler::unwatch(&sh);
+        }
+    }
+
     pub(super) fn new(
         growth: Growth,
         slot: u32,
@@ -87,11 +97,17 @@ impl ChannelShared {
         let Some(g) = self.grow.get() else {
             return;
         };
-        let want = g.want.load(Ordering::Relaxed);
         let current = self.seg.layout().slot_size;
-        if want == 0 || current != g.slot.load(Ordering::Relaxed) || g.made.lock().is_some() {
-            return;
-        }
+        // Read under `made`, where the publisher's move writes them: a pass that comes during the
+        // move sees it whole, and makes no second channel for the frame the first was made for.
+        let want = {
+            let made = g.made.lock();
+            let want = g.want.load(Ordering::Relaxed);
+            if want == 0 || current != g.slot.load(Ordering::Relaxed) || made.is_some() {
+                return;
+            }
+            want
+        };
         let Some(size) = next_slot_size(g.growth, current, want, g.max.load(Ordering::Relaxed))
         else {
             g.want.store(0, Ordering::Relaxed);
@@ -150,12 +166,19 @@ impl Channel {
         if self.sh.held.load(Ordering::Relaxed) > 0 {
             return;
         }
-        let Some((sh, epoch)) = g.made.lock().take() else {
-            return;
+        let (sh, epoch) = {
+            let mut made = g.made.lock();
+            let Some(taken) = made.take() else {
+                return;
+            };
+            #[cfg(test)]
+            super::shared::hook(&super::shared::RESIZE_TAKEN);
+            g.slot
+                .store(taken.0.seg.layout().slot_size, Ordering::Relaxed);
+            g.want.store(0, Ordering::Relaxed);
+            taken
         };
         let _ = sh.grow.set(Arc::clone(g));
-        g.slot.store(sh.seg.layout().slot_size, Ordering::Relaxed);
-        g.want.store(0, Ordering::Relaxed);
         // The new segment holds the signpost too; the old one lets go, or a loan still out on it
         // would keep the publisher lock after this publisher is gone.
         if let Some(map) = self.sh.seg.signpost.lock().take() {
@@ -172,6 +195,8 @@ impl Channel {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::disallowed_types, reason = "a test")]
+
+    use std::sync::Arc;
 
     use super::super::{Alloc, Channel, Growth, Published, PublisherConfig, hold, soon};
     use crate::discovery::signpost_name;
@@ -432,5 +457,149 @@ mod tests {
         assert_eq!(crate::manifest::read_channel_stats(&n).epoch, epoch);
         assert_eq!(p.wake_seq(), seq, "the child woke the parent's subscribers");
         assert!(publish_soon(&mut p, &vec![1u8; 5 * MIB]));
+    }
+
+    /// Has the filler stop on `sh` at its next pass. Returns once it is there; it stays until the
+    /// returned sender is used or dropped.
+    fn filler_on(sh: &Arc<super::ChannelShared>) -> std::sync::mpsc::Sender<()> {
+        let (there_tx, there_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let hook = Box::new(move || {
+            let _ = there_tx.send(());
+            let _ = go_rx.recv();
+        });
+        super::filler::ON_PASS
+            .lock()
+            .unwrap()
+            .push((Arc::as_ptr(sh) as usize, hook));
+        super::filler::wake();
+        there_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the filler did not come to the channel");
+        go_tx
+    }
+
+    /// Whether a thread came to wait for `lock` within `limit`.
+    fn waited_for<T>(lock: &crate::sys::PiMutex<T>, limit: std::time::Duration) -> bool {
+        let end = std::time::Instant::now() + limit;
+        while lock.word() & libc::FUTEX_WAITERS == 0 {
+            if std::time::Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        true
+    }
+
+    /// Drops `p` on another thread while the filler is on the channel `gate` is of, and lets the
+    /// filler go once the drop waits for it.
+    fn drop_under_the_filler(
+        p: Channel,
+        gate: &crate::sys::PiMutex<bool>,
+        go: std::sync::mpsc::Sender<()>,
+    ) {
+        let dropper = std::thread::spawn(move || drop(p));
+        let waited = waited_for(gate, std::time::Duration::from_secs(2));
+        drop(go);
+        dropper.join().unwrap();
+        assert!(waited, "the drop did not wait for the filler");
+    }
+
+    /// The filler holds a publisher's channel while it is on it. The publisher's drop waits for
+    /// it, so the name is free when the drop returns: a publisher of it can be made at once.
+    #[test]
+    fn a_publisher_dropped_while_the_filler_is_on_it_can_be_made_again_at_once() {
+        let n = name("refill");
+        let p = publisher(&n, 65536, Growth::Static);
+        let go = filler_on(&p.sh);
+        let gate = Arc::clone(p.sh.watched.get().unwrap());
+        drop_under_the_filler(p, &gate, go);
+        drop(try_publisher(&n, 65536, Growth::Static).expect("the name was still taken"));
+    }
+
+    /// The same for the channel the filler made for a resize the publisher has not taken: it holds
+    /// the publisher lock too.
+    #[test]
+    fn a_publisher_dropped_with_a_resize_waiting_can_be_made_again_at_once() {
+        let n = name("refill_made");
+        let mut p = publisher(&n, 0, Growth::PowerOfTwo);
+        assert_eq!(p.publish(&vec![1u8; 5 * MIB]), Published::TooLarge);
+        let made = || {
+            let g = p.sh.grow.get().unwrap().made.lock();
+            g.as_ref().map(|(sh, _)| Arc::clone(sh))
+        };
+        assert!(soon(|| made().is_some()));
+        let waiting = made().unwrap();
+        let go = filler_on(&waiting);
+        let gate = Arc::clone(waiting.watched.get().unwrap());
+        drop(waiting);
+        drop_under_the_filler(p, &gate, go);
+        drop(try_publisher(&n, 0, Growth::PowerOfTwo).expect("the name was still taken"));
+    }
+
+    /// A loan still out on slots the publisher left keeps their channel, and with it what the
+    /// filler made for a later resize. The publisher's drop lets go of that, or the loan would
+    /// keep the name. A loan on the slots the publisher is on keeps it: it may still commit.
+    #[test]
+    fn a_loan_on_slots_the_publisher_left_does_not_keep_a_resize_it_never_took() {
+        let n = name("refill_loan");
+        let mut p = publisher(&n, 0, Growth::PowerOfTwo);
+        let out = p.loan().unwrap();
+        let big = vec![1u8; 5 * MIB];
+        assert_eq!(p.publish(&big), Published::TooLarge);
+        assert!(publish_soon(&mut p, &big));
+        assert_eq!(p.publish(&vec![1u8; 9 * MIB]), Published::TooLarge);
+        assert!(soon(|| p.sh.grow.get().unwrap().made.lock().is_some()));
+        drop(p);
+        drop(try_publisher(&n, 0, Growth::PowerOfTwo).expect("the name was still taken"));
+        drop(out);
+    }
+
+    /// The filler makes one channel for a resize. A pass that comes while the publisher moves to
+    /// it makes no second: nothing would take that one, and it would hold the publisher lock.
+    #[test]
+    fn a_filler_pass_during_the_move_makes_no_second_channel() {
+        let n = name("one_made");
+        let mut p = publisher(&n, 0, Growth::PowerOfTwo);
+        let big = vec![1u8; 5 * MIB];
+        assert_eq!(p.publish(&big), Published::TooLarge);
+        assert!(soon(|| p.sh.grow.get().unwrap().made.lock().is_some()));
+        let old = Arc::clone(&p.sh);
+        let grow = Arc::clone(old.grow.get().unwrap());
+        // The filler is on the channel the publisher is about to leave, before its pass.
+        let go = filler_on(&old);
+        super::super::shared::RESIZE_TAKEN.set(Some(Box::new(move || {
+            drop(go);
+            // The move holds `made`, so the pass comes to wait for it. A move that did not would
+            // let the pass through, and the limit then leaves it the time to make a channel.
+            waited_for(&grow.made, std::time::Duration::from_millis(500));
+        })));
+        assert_eq!(p.publish(&big), Published::Ok);
+        // That pass is over once the filler is back on the channel.
+        drop(filler_on(&old));
+        assert!(
+            p.sh.grow.get().unwrap().made.lock().is_none(),
+            "a second channel was made for the resize the publisher took"
+        );
+    }
+
+    fn try_publisher(name: &str, slot_size: u32, growth: Growth) -> crate::Result<Channel> {
+        let config = PublisherConfig {
+            alloc: Alloc::Slot,
+            slot_size,
+            slot_count: 4,
+            growth,
+            ..PublisherConfig::default()
+        };
+        let none = Stream::default();
+        Channel::create_config(
+            name,
+            &config,
+            NO_SCHEMA,
+            MemoryPolicy::default(),
+            none,
+            -1,
+            None,
+        )
     }
 }

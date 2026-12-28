@@ -10,14 +10,14 @@ use std::time::Duration;
 
 use super::shared::ChannelShared;
 use crate::qos::MemoryPolicy;
-use crate::sys;
+use crate::sys::{self, PiMutex};
 
 /// How often a channel without its start slots looks for a subscriber: attaching sends the
 /// publisher nothing.
 const POLL: Duration = Duration::from_millis(10);
 
 enum Ask {
-    Watch(Weak<ChannelShared>, MemoryPolicy),
+    Watch(Weak<ChannelShared>, MemoryPolicy, Arc<PiMutex<bool>>),
     Slot,
     Arena,
 }
@@ -71,7 +71,19 @@ pub(super) fn available() -> bool {
 
 /// Hands `sh` to the filler; false when there is none.
 pub(super) fn watch(sh: &Arc<ChannelShared>, mem: MemoryPolicy) -> bool {
-    sender().is_some_and(|tx| tx.send(Ask::Watch(Arc::downgrade(sh), mem)).is_ok())
+    let gate = Arc::clone(sh.watched.get_or_init(|| Arc::new(PiMutex::new(true))));
+    sender().is_some_and(|tx| tx.send(Ask::Watch(Arc::downgrade(sh), mem, gate)).is_ok())
+}
+
+/// Ends the filler's passes over `sh` and waits out the one it may be in: on return the filler
+/// holds `sh` no more and never will, so the caller's drop of it is not left to the filler. A
+/// forked child has no filler, and its copy of the lock may be held by the parent's for good.
+pub(super) fn unwatch(sh: &ChannelShared) {
+    if !sh.inherited()
+        && let Some(gate) = sh.watched.get()
+    {
+        *gate.lock() = false;
+    }
 }
 
 /// Asks for one more slot of `sh`; again only once the filler took the last ask, and not once the
@@ -103,7 +115,7 @@ pub(super) fn wake() {
 }
 
 fn run(rx: &Receiver<Ask>) {
-    let mut watched: Vec<(Weak<ChannelShared>, MemoryPolicy)> = Vec::new();
+    let mut watched: Vec<(Weak<ChannelShared>, MemoryPolicy, Arc<PiMutex<bool>>)> = Vec::new();
     let mut waiting = false;
     loop {
         let got = if waiting {
@@ -112,7 +124,7 @@ fn run(rx: &Receiver<Ask>) {
             rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
         };
         match got {
-            Ok(Ask::Watch(w, mem)) => watched.push((w, mem)),
+            Ok(Ask::Watch(w, mem, gate)) => watched.push((w, mem, gate)),
             Ok(Ask::Arena) => {
                 ARENA_ASKED.store(false, Ordering::Relaxed);
                 if let Some(a) = crate::arena::existing() {
@@ -124,11 +136,24 @@ fn run(rx: &Receiver<Ask>) {
             Err(RecvTimeoutError::Disconnected) => return,
         }
         waiting = false;
-        watched.retain(|(w, mem)| {
+        watched.retain(|(w, mem, gate)| {
+            // Held from before the upgrade until what it gave is dropped: `unwatch` waits for both.
+            let watching = gate.lock();
+            if !*watching {
+                return false;
+            }
             let Some(sh) = w.upgrade() else {
                 return false;
             };
+            #[cfg(test)]
+            on_pass(&sh);
             waiting |= fill(&sh, *mem);
+            // The last hold of a channel its publisher moved off: dropped with the lock released,
+            // as a channel's drop may wait for device work.
+            if let Some(last) = Arc::into_inner(sh) {
+                drop(watching);
+                drop(last);
+            }
             true
         });
     }
@@ -159,6 +184,31 @@ fn fill(sh: &ChannelShared, mem: MemoryPolicy) -> bool {
 
 fn add(sh: &ChannelShared, mem: MemoryPolicy) -> bool {
     sh.seg.add_slot(mem).is_some()
+}
+
+/// What a test has the filler run once it is on a channel, by the channel's address.
+#[cfg(test)]
+pub(super) static ON_PASS: std::sync::Mutex<Vec<(usize, PassHook)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(super) type PassHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+fn on_pass(sh: &Arc<ChannelShared>) {
+    let at = Arc::as_ptr(sh) as usize;
+    let hook = {
+        let mut hooks = ON_PASS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        hooks
+            .iter()
+            .position(|(p, _)| *p == at)
+            .map(|i| hooks.remove(i).1)
+    };
+    if let Some(f) = hook {
+        f();
+    }
 }
 
 /// Polls `done` for up to 2 s: the filler works off the caller's thread.

@@ -1503,6 +1503,14 @@ impl Channel {
 impl Drop for Channel {
     fn drop(&mut self) {
         self.sh.orphan_late();
+        // A publisher's lock on its name goes with the last hold of its channel. The filler holds
+        // the channels it is on, so it is waited for here rather than left to let go later.
+        filler::unwatch(&self.sh);
+        if !self.sh.inherited()
+            && let Some(g) = self.sh.grow.get()
+        {
+            g.drop_made();
+        }
     }
 }
 

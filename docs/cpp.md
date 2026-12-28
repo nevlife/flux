@@ -59,6 +59,7 @@ auto flux::create_publisher(node, topic, const PublisherOptions & options = {},
 - 기본값은 `flux.h`의 `FLUX_DEFAULT_SLOT_SIZE`, `FLUX_DEFAULT_SLOT_COUNT`, `FLUX_DEFAULT_MAX_SUBSCRIBERS`이고, Python과 같다. `slot_size`와 `slot_count` 0의 뜻은 [concepts.md](concepts.md#발행자와-슬롯)에 있다. 타입이 없는 발행자의 크기는 `FLUX_UNTYPED_SLOT_SIZE`(8 MiB, `Alloc::Slot` 발행자와 GPU 메모리 채널은 4 MiB), 문자열 자리는 `FLUX_SLOT_STRING_BYTES`(4096 B)다.
 - `publish(data, dtype, shape)`는 배열을 슬롯에 한 번 복사한다. `publish(data, nbytes)`는 `u8[nbytes]`로 발행한다.
 - 같은 채널에 살아 있는 발행자가 있으면 생성자가 `flux::Error`(`Status::PublisherExists`)를 던진다.
+- `alloc`이 `Alloc::Slot`인 발행자와 GPU 메모리 채널 발행자의 소멸자는 flux가 그 채널의 슬롯을 추가하거나 슬롯 크기를 바꾸는 중이면 그 작업이 끝날 때까지 반환하지 않는다. 반환한 뒤에는 그 발행자의 loan, 붙잡아 둔 프레임, 끝나지 않은 GPU 작업이 없으면 같은 토픽의 발행자를 바로 생성 가능하다.
 - `Publisher`는 복사도 이동도 불가능하다. trace와 mirror가 객체의 주소로 발행자를 가리키기 때문이다. 여러 개를 다루려면 `create_publisher`의 `shared_ptr`나 `std::optional::emplace`를 쓴다.
 
 | 멤버 | 뜻 |

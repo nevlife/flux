@@ -125,6 +125,9 @@ pub struct ChannelShared {
     /// the publisher is on this channel: one `resize` made but not taken holds none, so it does
     /// not keep itself.
     pub(super) grow: OnceLock<Arc<super::resize::Grow>>,
+    /// Publisher only: held by `filler` while it is on this channel; false once the publisher's
+    /// drop told it to stay away.
+    pub(super) watched: OnceLock<Arc<PiMutex<bool>>>,
     /// Subscriber side: the publisher's arena, mapped by the first frame that named it. One
     /// publisher process, so one arena, per segment.
     pub(super) arena_map: OnceLock<Arc<ArenaMap>>,
@@ -287,6 +290,7 @@ impl ChannelShared {
             want_slot: AtomicBool::new(false),
             slot_only: AtomicBool::new(false),
             grow: OnceLock::new(),
+            watched: OnceLock::new(),
             arena_map: OnceLock::new(),
             gpu_arena: OnceLock::new(),
             gpu_import: OnceLock::new(),
@@ -1421,6 +1425,8 @@ thread_local! {
     pub(super) static AFTER_CLAIM_CAS: Hook = const { std::cell::Cell::new(None) };
     /// Runs once on this thread when a claim starts its scan over.
     pub(super) static RESCAN: Hook = const { std::cell::Cell::new(None) };
+    /// Runs once on this thread when a publisher has taken the channel made for its resize.
+    pub(super) static RESIZE_TAKEN: Hook = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
