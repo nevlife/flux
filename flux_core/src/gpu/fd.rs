@@ -578,11 +578,11 @@ fn serve(listen: RawFd, stop: RawFd, share: &Share) {
         }
         // SAFETY: a new descriptor this thread owns.
         let conn = unsafe { OwnedFd::from_raw_fd(conn) };
-        if !peer_is_us(conn.as_raw_fd()) {
-            continue;
-        }
-        if let Some(first) = request(conn.as_raw_fd()) {
+        let raw = conn.as_raw_fd();
+        if let Some(first) = peer_is_us(raw).then(|| request(raw)).flatten() {
             share.admit(conn, first);
+        } else {
+            let_go(raw);
         }
     }
 }
@@ -1045,6 +1045,46 @@ mod tests {
         // SAFETY: reaps our own child.
         unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
         assert_eq!(have, 601);
+    }
+
+    /// A peer that asks nothing in time sees the connection end, though a child forked meanwhile
+    /// holds a copy of the server's end: its request would otherwise go unanswered, unseen.
+    #[test]
+    #[allow(clippy::used_underscore_binding, reason = "polls the listener")]
+    fn a_peer_too_slow_to_ask_sees_the_connection_end() {
+        let endpoint = endpoint("slow");
+        let share = Share::new(CHUNK);
+        let server = FdServer::start(&endpoint, Arc::clone(&share)).unwrap();
+        // Before the connection: waiting for it after would outlast the server's patience.
+        let forks = crate::sys::TEST_FORKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let conn = super::connected(&endpoint).unwrap();
+        // The server's end exists once the listener has nothing left to accept.
+        assert!(crate::channel::soon(|| {
+            let mut p = libc::pollfd {
+                fd: server._listen.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd; no wait.
+            unsafe { libc::poll(&raw mut p, 1, 0) == 0 }
+        }));
+        // SAFETY: the child only sleeps and exits without unwinding.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            std::thread::sleep(Duration::from_secs(30));
+            // SAFETY: ends the child without running the parent's destructors.
+            unsafe { libc::_exit(0) };
+        }
+        drop(forks);
+        super::wait_readable_for(conn.as_raw_fd(), 5_000_000_000);
+        let ended = matches!(recv_batch(conn.as_raw_fd()), Got::Closed);
+        // SAFETY: our own child.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        // SAFETY: reaps our own child.
+        unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+        assert!(ended, "the connection stayed open with nobody serving it");
     }
 
     /// A peer that hung up goes when the next one comes. One still connected stays, and gets the
