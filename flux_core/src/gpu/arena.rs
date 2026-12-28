@@ -301,6 +301,12 @@ impl GpuArena {
         }
         let size = size / CHUNK * CHUNK;
         sys::watch_fork();
+        let uuid = vmm::device_uuid(ordinal)
+            .ok_or_else(|| Error::Unsupported("cuDeviceGetUuid failed".into()))?;
+        let id = host_arena::random();
+        let endpoint = endpoint_of(id);
+        let share = Share::new(CHUNK);
+        let server = FdServer::start(&endpoint, Arc::clone(&share))?;
         let mut base: DevicePtr = 0;
         // SAFETY: valid out-pointer; no fixed address, default alignment.
         let rc = core.with_context(ctx, || unsafe {
@@ -309,6 +315,10 @@ impl GpuArena {
         if rc != SUCCESS {
             return Err(Error::Unsupported("cuMemAddressReserve failed".into()));
         }
+        let free_range = || {
+            // SAFETY: reserved just above at this size, with nothing mapped in it.
+            core.with_context(ctx, || unsafe { (vmm.address_free)(base, size) });
+        };
         // Tags only: untouched pages cost nothing, as the host arena's do.
         // SAFETY: a fresh private mapping; no existing memory is affected.
         let shadow = unsafe {
@@ -323,18 +333,10 @@ impl GpuArena {
         };
         let Some(shadow) = NonNull::new(shadow.cast::<u8>()).filter(|_| shadow != libc::MAP_FAILED)
         else {
-            return Err(Error::io(
-                "mmap",
-                "the GPU arena's tags",
-                io::Error::last_os_error(),
-            ));
+            let e = io::Error::last_os_error();
+            free_range();
+            return Err(Error::io("mmap", "the GPU arena's tags", e));
         };
-        let uuid = vmm::device_uuid(ordinal)
-            .ok_or_else(|| Error::Unsupported("cuDeviceGetUuid failed".into()))?;
-        let id = host_arena::random();
-        let endpoint = endpoint_of(id);
-        let share = Share::new(CHUNK);
-        let server = FdServer::start(&endpoint, Arc::clone(&share))?;
         let target = Target {
             device,
             ctx: ctx as usize,
@@ -350,7 +352,13 @@ impl GpuArena {
                 Some(&mut |from, to| grow(vmm, target, &mut handles, &share, from, to)),
             )
         });
-        let heap = heap.map_err(|e| Error::io("the first GPU arena chunk", &endpoint, e))?;
+        let heap = heap.map_err(|e| {
+            // Its first chunk failed, so the range holds none.
+            // SAFETY: mapped above with size; the heap that wrote it is gone.
+            unsafe { libc::munmap(shadow.as_ptr().cast(), size) };
+            free_range();
+            Error::io("the first GPU arena chunk", &endpoint, e)
+        })?;
         Ok(GpuArena {
             ordinal,
             id,
@@ -862,6 +870,33 @@ mod tests {
             .alloc(bytes, 256)
             .expect("the arena grows once memory is back");
         a.free(b);
+    }
+
+    /// An arena whose first chunk could not be made gives its address ranges back: each publisher
+    /// made while the GPU is out of memory tries again. In a child, where no other test maps.
+    #[test]
+    fn an_arena_that_could_not_be_made_leaves_no_range() {
+        let test = "gpu::arena::tests::an_arena_that_could_not_be_made_leaves_no_range";
+        if !crate::gpu::tests::child(test, "FLUX_ARENA_RANGE_TEST") {
+            return;
+        }
+        let Ok((core, _)) = vmm::vmm() else { return };
+        if vmm::device_handle(core, 0).is_none() {
+            return;
+        }
+        let mapped = || {
+            let s = std::fs::read_to_string("/proc/self/statm").unwrap();
+            s.split(' ').next().unwrap().parse::<usize>().unwrap() * 4096
+        };
+        let size = 1 << 30;
+        drop(GpuArena::create(0, size, None).unwrap());
+        let before = mapped();
+        for _ in 0..8 {
+            FAIL_CREATE.set(Some(0));
+            assert!(GpuArena::create(0, size, None).is_err());
+        }
+        let left = mapped().saturating_sub(before);
+        assert!(left < size, "{left} bytes of address space left");
     }
 
     /// A chunk the device may not read is not counted as mapped, where a later frame reaching it
