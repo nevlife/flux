@@ -265,7 +265,7 @@ fn a_host_copy_registers_each_piece_where_it_is() {
     if !probe(0).host_register {
         return;
     }
-    let buf = HostBuffer::new(4 * PIECE, 1, 0).unwrap();
+    let buf = HostBuffer::new(4 * PIECE, PIECE, 1, 0).unwrap();
     assert_eq!(buf.registered.load(Ordering::Acquire), PIECE);
     buf.back(PIECE).unwrap();
     assert_eq!(buf.regs.lock().len(), 1, "a piece already registered");
@@ -1013,6 +1013,51 @@ mod channel {
             assert!(c.data()[..4096].iter().all(|&b| b == i), "frame {i}");
         }
         assert!(soon(|| p.slots_ready() > start), "the filler added slots");
+    }
+
+    /// Slots of no whole number to a piece of the host copy: each slot added later is still
+    /// registered as one, as the driver refuses a copy across two registrations.
+    #[test]
+    fn an_added_slot_is_copied_to_the_host_whatever_its_size() {
+        let Some((memset, _)) = gpu() else { return };
+        let Some(_route) = discrete() else { return };
+        let name = topic("devodd");
+        let slot = 640 * 480 * 3;
+        let mut p = Channel::create_on(
+            &name,
+            slot,
+            0,
+            DEFAULT_MAX_SUBSCRIBERS,
+            0,
+            NO_SCHEMA,
+            MemoryPolicy::default(),
+            Stream::create().unwrap(),
+            crate::trace::NO_STAMP,
+            None,
+        )
+        .unwrap();
+        let mut cpu = subscriber(&name, Stream::default()).unwrap();
+        cpu.set_qos(QoS::new(20).unwrap()).unwrap();
+        let mut i = 0u8;
+        let mut frame = |p: &mut Channel| {
+            let w = loan_soon(p);
+            fill(memset, w.device_ptr(), i, slot as usize, &w.stream());
+            assert_eq!(w.commit_len(slot as usize), Published::Ok);
+            let v = cpu.take();
+            let v = v.unwrap_or_else(|| panic!("frame {i}: {:?}", cpu.refused()));
+            assert!(v.data().iter().all(|&b| b == i), "frame {i}");
+            i = i.wrapping_add(1);
+        };
+        assert!(
+            soon(|| {
+                frame(&mut p);
+                p.slots_ready() == p.slot_count()
+            }),
+            "the filler added every slot"
+        );
+        for _ in 0..2 * crate::sizing::SLOT_ALLOC_MAX_SLOTS {
+            frame(&mut p);
+        }
     }
 
     /// A chunk the publisher fails to map is not sent: the subscribers' chunks stay where the
