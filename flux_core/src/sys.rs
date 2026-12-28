@@ -176,8 +176,14 @@ pub(crate) fn allocate_range(fd: RawFd, from: usize, bytes: usize) -> io::Result
     let off = |n: usize| {
         libc::off_t::try_from(n).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
     };
+    #[cfg(test)]
+    let fail_after = ALLOCATE_STEPS.take();
     let mut done = 0;
     while done < bytes {
+        #[cfg(test)]
+        if fail_after.is_some_and(|n| done / STEP >= n) {
+            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+        }
         let n = (bytes - done).min(STEP);
         // SAFETY: plain syscall on a descriptor we hold.
         if unsafe { libc::fallocate(fd, 0, off(from + done)?, off(n)?) } == 0 {
@@ -190,6 +196,18 @@ pub(crate) fn allocate_range(fd: RawFd, from: usize, bytes: usize) -> io::Result
         }
     }
     Ok(())
+}
+
+/// Gives back the pages of `[from, from + bytes)`, for a reservation that failed partway: nothing
+/// was told of its pages, and they would hold the space from every other file. The file keeps
+/// its size.
+pub(crate) fn release_range(fd: RawFd, from: usize, bytes: usize) {
+    let (Ok(from), Ok(bytes)) = (libc::off_t::try_from(from), libc::off_t::try_from(bytes)) else {
+        return;
+    };
+    let mode = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
+    // SAFETY: plain syscall on a descriptor we hold.
+    unsafe { libc::fallocate(fd, mode, from, bytes) };
 }
 
 fn mmap(fd: RawFd, bytes: usize, prot: libc::c_int) -> io::Result<NonNull<u8>> {
@@ -821,6 +839,37 @@ pub(crate) fn test_output(cmd: &mut std::process::Command) -> std::process::Outp
             .unwrap()
     };
     child.wait_with_output().unwrap()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The steps the next `allocate_range` on this thread makes before it fails as a full
+    /// /dev/shm does; a range of fewer steps is reserved whole.
+    pub(crate) static ALLOCATE_STEPS: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Lowers `RLIMIT_MEMLOCK` to what this process has locked, so its next `mlock` fails. False where
+/// the limit does not bind.
+#[cfg(test)]
+pub(crate) fn lock_no_more() -> bool {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let kib: libc::rlim_t = status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmLck:"))
+        .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+        .unwrap();
+    let lim = libc::rlimit {
+        rlim_cur: kib * 1024,
+        rlim_max: kib * 1024,
+    };
+    // SAFETY: a valid rlimit, lowering this process's own.
+    let set = unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &raw const lim) };
+    assert_eq!(set, 0);
+    // A page past the limit locks anyway as root, and under a sanitizer, whose mlock does nothing.
+    let probe = 0u8;
+    // SAFETY: locks the page holding a local, which outlives the call.
+    unsafe { libc::mlock((&raw const probe).cast(), 1) != 0 }
 }
 
 #[cfg(test)]

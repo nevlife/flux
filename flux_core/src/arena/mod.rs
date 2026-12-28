@@ -113,7 +113,8 @@ fn commit_file(fd: RawFd, base: NonNull<u8>, from: u64, to: u64) -> io::Result<(
     policy_apply(unsafe { base.add(from) }, len, policy())
 }
 
-// The union of what publishers asked for, never undone, as a segment mapping's is.
+// The union of what publishers asked for and were granted, never undone once granted, as a
+// segment mapping's is.
 const PRECOMMIT: u8 = 1;
 const LOCK: u8 = 2;
 static POLICY: AtomicU8 = AtomicU8::new(0);
@@ -123,6 +124,14 @@ fn policy() -> u8 {
 }
 
 const MADV_POPULATE_WRITE: libc::c_int = 23;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once on this thread after its next reservation ahead failed, before the pages are
+    /// given back.
+    static AHEAD_FAILED: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
 
 fn policy_apply(p: NonNull<u8>, len: usize, policy: u8) -> io::Result<()> {
     let failed = if policy & LOCK != 0 {
@@ -144,14 +153,35 @@ fn policy_apply(p: NonNull<u8>, len: usize, policy: u8) -> io::Result<()> {
 /// now, later ones as they come.
 pub(crate) fn request(mem: MemoryPolicy) -> Result<()> {
     let bits = if mem.lock { LOCK } else { 0 } | if mem.precommit { PRECOMMIT } else { 0 };
-    let old = POLICY.fetch_or(bits, Ordering::Relaxed);
-    let Some(a) = existing().filter(|_| old | bits != old) else {
+    // With no arena yet the bits wait for its first pages. shortcut: a lock those pages are then
+    // refused leaves the process without an arena, and this call said Ok; until the arena is
+    // made where a lock is asked for.
+    let mut waiting = 0;
+    if existing().is_none() {
+        waiting = bits & !POLICY.fetch_or(bits, Ordering::Relaxed);
+    }
+    let Some(a) = existing() else {
         return Ok(());
     };
+    // Under the heap's lock from here: no other request, and no block reaching for new pages,
+    // sees a bit that is not granted yet.
     let h = a.heap.lock();
+    let old = POLICY.fetch_or(bits, Ordering::Relaxed) & !waiting;
+    if old | bits == old {
+        return Ok(());
+    }
     #[allow(clippy::cast_possible_truncation)]
-    policy_apply(a.base, h.committed as usize, old | bits)
-        .map_err(|e| Error::io("mlock or madvise of the arena", &a.name, e))
+    let committed = h.committed as usize;
+    policy_apply(a.base, committed, old | bits).map_err(|e| {
+        // Not granted: the next request asks again, and new pages are not held to it.
+        POLICY.fetch_and(!(bits & !old), Ordering::Relaxed);
+        if old & LOCK == 0 {
+            // SAFETY: the committed pages are inside the mapping. What a refused mlock left
+            // locked is let go; none was locked before.
+            unsafe { libc::munlock(a.base.as_ptr().cast(), committed) };
+        }
+        Error::io("mlock or madvise of the arena", &a.name, e)
+    })
 }
 
 /// Why `Arena::alloc` gave no block.
@@ -391,7 +421,8 @@ impl Arena {
     /// Makes the pages up to what `alloc` asked for usable and maps them into this process, so
     /// the blocks that reach them neither fallocate nor fault. Run by `flux-filler`. The file
     /// calls run outside the heap's lock: they touch only pages no block has reached, and an
-    /// allocation that reaches them meanwhile makes the same pages usable itself.
+    /// allocation that reaches them meanwhile makes the same pages usable itself. A reservation
+    /// that fails is given back, under the lock a step at a time.
     pub(crate) fn make_ahead(&self) {
         let want = self.ahead.load(Ordering::Relaxed);
         let (from, step) = {
@@ -404,6 +435,7 @@ impl Arena {
         let to = (want.div_ceil(step) * step).min(self.size as u64);
         let (fd, base) = (self.live.raw(), self.base);
         if commit_file(fd, base, from, to).is_err() {
+            self.give_back(from, to);
             return;
         }
         #[allow(clippy::cast_possible_truncation)]
@@ -414,6 +446,35 @@ impl Arena {
         // 5.14) refuses it, and the pages then fault on first store as before.
         unsafe { libc::madvise(p.as_ptr().cast(), len, MADV_POPULATE_WRITE) };
         self.heap.lock().extend(to);
+    }
+
+    /// Gives back the pages of `[from, to)` that no allocation was told of, after a reservation
+    /// ahead that failed: they would hold /dev/shm from every other channel. From the top, a
+    /// step under the lock at a time, as far down as `committed` then is: under the lock no
+    /// block is reaching for new pages, and what one reached before lies below it.
+    fn give_back(&self, from: u64, to: u64) {
+        #[cfg(test)]
+        if let Some(f) = AHEAD_FAILED.take() {
+            f();
+        }
+        let (fd, base) = (self.live.raw(), self.base);
+        let mut end = to;
+        while end > from {
+            let h = self.heap.lock();
+            let start = end.saturating_sub(h.step()).max(h.committed).max(from);
+            if start >= end {
+                return;
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            let (at, len) = (start as usize, (end - start) as usize);
+            // SAFETY: start is inside the mapping.
+            let p = unsafe { base.add(at) };
+            // SAFETY: [start, end) is inside the mapping. Pages a lock policy locked before the
+            // reservation failed stay counted as locked unless they are unlocked first.
+            unsafe { libc::munlock(p.as_ptr().cast(), len) };
+            sys::release_range(fd, at, len);
+            end = start;
+        }
     }
 
     pub fn free(&self, off: u64) {
@@ -777,6 +838,94 @@ mod tests {
         let next = a.alloc(bytes, 16).unwrap();
         assert!(next + bytes as u64 <= a.heap.lock().committed);
         a.free(next);
+        a.free(off);
+    }
+
+    /// Pages the filler reserved for a block whose pages could not all be had are given back:
+    /// no allocation was told of them, and they would hold /dev/shm from every other channel.
+    #[test]
+    fn the_filler_gives_back_the_pages_of_a_reservation_that_failed() {
+        use std::os::unix::fs::MetadataExt;
+        let step = usize::try_from(COMMIT_STEP).unwrap();
+        let a = Arena::open(16 * step).unwrap();
+        let blocks = || {
+            std::fs::metadata(format!("/dev/shm{}", a.name))
+                .unwrap()
+                .blocks()
+        };
+        let (committed, before) = (a.heap.lock().committed, blocks());
+        let want = committed + 3 * COMMIT_STEP;
+        a.ahead.store(want, Ordering::Relaxed);
+        sys::ALLOCATE_STEPS.set(Some(2));
+        a.make_ahead();
+        assert_eq!((a.heap.lock().committed, blocks()), (committed, before));
+        a.make_ahead();
+        let made = a.heap.lock().committed >= want;
+        sys::shm_unlink(&a.name);
+        assert!(made);
+    }
+
+    /// A block that reached into the failed reservation before its pages are given back keeps
+    /// them: only what lies past `committed` then goes.
+    #[test]
+    fn pages_a_block_reached_meanwhile_are_not_given_back() {
+        use std::os::unix::fs::MetadataExt;
+        let step = usize::try_from(COMMIT_STEP).unwrap();
+        let a: &'static Arena = Box::leak(Box::new(Arena::open(16 * step).unwrap()));
+        let committed = a.heap.lock().committed;
+        a.ahead
+            .store(committed + 3 * COMMIT_STEP, Ordering::Relaxed);
+        // 6 MiB of the 12 are reserved when the reservation fails.
+        sys::ALLOCATE_STEPS.set(Some(6));
+        let block = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        let made = std::rc::Rc::clone(&block);
+        AHEAD_FAILED.set(Some(Box::new(move || {
+            let off = a.alloc(step + step / 2, 16).unwrap();
+            // SAFETY: the block is this test's, step + step / 2 bytes inside the arena.
+            unsafe { std::ptr::write_bytes(a.ptr(off), 0xa5, step + step / 2) };
+            made.set(off);
+        })));
+        a.make_ahead();
+        let off = block.get();
+        // SAFETY: as above; the block is still allocated.
+        let bytes = unsafe { std::slice::from_raw_parts(a.ptr(off), step + step / 2) };
+        let whole = bytes.iter().all(|&b| b == 0xa5);
+        let reserved = std::fs::metadata(format!("/dev/shm{}", a.name))
+            .unwrap()
+            .blocks()
+            * 512;
+        let committed = a.heap.lock().committed;
+        a.free(off);
+        sys::shm_unlink(&a.name);
+        assert!(whole, "the block's pages were given back under it");
+        assert_eq!(reserved, committed);
+    }
+
+    /// A lock request the kernel refused is not remembered as granted: the next one is refused
+    /// too, and a publisher that asked for no lock still gets new pages.
+    #[test]
+    fn a_lock_request_that_failed_is_not_kept() {
+        const TEST: &str = "arena::tests::a_lock_request_that_failed_is_not_kept";
+        if !sys::alone(TEST, &[]) {
+            return;
+        }
+        let a = arena().expect("arena");
+        if !sys::lock_no_more() {
+            eprintln!("skipped: RLIMIT_MEMLOCK does not bind here");
+            return;
+        }
+        let lock = MemoryPolicy {
+            lock: true,
+            ..MemoryPolicy::default()
+        };
+        assert!(request(lock).is_err());
+        assert!(
+            request(lock).is_err(),
+            "a refused lock was taken as granted"
+        );
+        let off = a
+            .alloc(2 * usize::try_from(COMMIT_STEP).unwrap(), 16)
+            .unwrap();
         a.free(off);
     }
 

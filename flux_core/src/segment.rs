@@ -608,12 +608,12 @@ impl Segment {
             };
             e.back(s).ok()?;
         } else if self.host_payload() {
-            sys::allocate_range(
-                fd,
-                self.layout.payload_offset() + s as usize * stride,
-                stride,
-            )
-            .ok()?;
+            let at = self.layout.payload_offset() + s as usize * stride;
+            if sys::allocate_range(fd, at, stride).is_err() {
+                // No slot reads these pages, and only this thread adds slots.
+                sys::release_range(fd, at, stride);
+                return None;
+            }
         } else {
             let DevicePayload::Exported(alloc) = self.device.get()? else {
                 return None;

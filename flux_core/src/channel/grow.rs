@@ -144,6 +144,36 @@ fn a_slot_publisher_has_its_slots_at_creation() {
     assert_eq!(p.slots_ready(), crate::sizing::SLOT_ALLOC_START_SLOTS);
 }
 
+/// A slot whose pages could not all be reserved leaves none reserved: nothing uses them, and
+/// they would hold /dev/shm from every other channel until the publisher goes.
+#[test]
+fn a_slot_that_could_not_be_reserved_whole_leaves_no_pages() {
+    // A slot of 4 MiB is reserved in four steps.
+    let config = crate::channel::PublisherConfig {
+        alloc: crate::channel::Alloc::Slot,
+        slot_size: 4 << 20,
+        slot_count: 2,
+        max_slot_count: 4,
+        ..crate::channel::PublisherConfig::default()
+    };
+    let none = crate::gpu::Stream::default();
+    let p = Channel::create_config(
+        &name("partial"),
+        &config,
+        NO_SCHEMA,
+        MemoryPolicy::default(),
+        none,
+        -1,
+        None,
+    )
+    .unwrap();
+    let (ready, before) = (p.slots_ready(), resident(&p));
+    crate::sys::ALLOCATE_STEPS.set(Some(2));
+    assert!(p.sh.seg.add_slot(MemoryPolicy::default()).is_none());
+    assert_eq!((p.slots_ready(), resident(&p)), (ready, before));
+    assert!(p.sh.seg.add_slot(MemoryPolicy::default()).is_some());
+}
+
 #[test]
 fn a_slot_publisher_that_allocs_on_subscriber_has_slot_memory_only_once_one_attaches() {
     let n = name("on_sub");
@@ -343,28 +373,6 @@ fn in_child(test: &str) {
     );
 }
 
-/// Lowers `RLIMIT_MEMLOCK` to what this process has locked, so its next `mlock` fails. False where
-/// the limit does not bind.
-fn lock_no_more() -> bool {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap();
-    let kib: libc::rlim_t = status
-        .lines()
-        .find_map(|l| l.strip_prefix("VmLck:"))
-        .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
-        .unwrap();
-    let lim = libc::rlimit {
-        rlim_cur: kib * 1024,
-        rlim_max: kib * 1024,
-    };
-    // SAFETY: a valid rlimit, lowering this process's own.
-    let set = unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &raw const lim) };
-    assert_eq!(set, 0);
-    // A page past the limit locks anyway as root, and under a sanitizer, whose mlock does nothing.
-    let probe = 0u8;
-    // SAFETY: locks the page holding a local, which outlives the call.
-    unsafe { libc::mlock((&raw const probe).cast(), 1) != 0 }
-}
-
 const LOCKED: MemoryPolicy = MemoryPolicy {
     precommit: true,
     lock: true,
@@ -384,7 +392,7 @@ fn child_subscriber_short_of_locked_memory() {
     let mut p = publisher(&n, 0);
     let mut s = Channel::open(&n, NO_SCHEMA, LOCKED).unwrap();
     s.set_qos(QoS::new(20).unwrap()).unwrap();
-    if !lock_no_more() {
+    if !crate::sys::lock_no_more() {
         println!("skipped: the memlock limit does not bind");
         return;
     }
@@ -413,7 +421,7 @@ fn child_publisher_short_of_locked_memory() {
     let mut p =
         Channel::create(&n, SLOT, 0, DEFAULT_MAX_SUBSCRIBERS, 0, NO_SCHEMA, LOCKED).unwrap();
     let mut s = subscriber(&n, QoS::new(1).unwrap().max_borrow(12).unwrap());
-    if !lock_no_more() {
+    if !crate::sys::lock_no_more() {
         println!("skipped: the memlock limit does not bind");
         return;
     }
