@@ -316,6 +316,18 @@ impl Loan {
     /// block of the frame. The frame's new length, `nbytes` when it owns no block; None when they
     /// do not fit.
     fn write_trailer(&self, nbytes: usize) -> Option<usize> {
+        let mut full = false;
+        let written = self.trailer(nbytes, &mut full);
+        // The list's block is asked for under `owned`, which a sweep's releases stay out of. A
+        // refusal has written nothing, so it is asked again once the lock is let go.
+        if written.is_none() && full && sweep_orphans() {
+            return self.trailer(nbytes, &mut full);
+        }
+        written
+    }
+
+    /// `full`: the arena had no room for the list.
+    fn trailer(&self, nbytes: usize, full: &mut bool) -> Option<usize> {
         let cap = self.capacity();
         let at = nbytes.next_multiple_of(8);
         let base = self.sh.seg.payload(self.slot);
@@ -349,7 +361,10 @@ impl Loan {
             } else {
                 let len = u32::try_from(list).ok()?;
                 let a = arena::arena()?;
-                let off = a.alloc(list, 8).ok()?;
+                let Ok(off) = a.alloc(list, 8) else {
+                    *full = true;
+                    return None;
+                };
                 // SAFETY: list bytes of the arena, this frame's from here.
                 unsafe { write_list(v, a.ptr(off)) };
                 v.push(Owned::Block(off, len));

@@ -183,3 +183,35 @@ fn a_block_list_at_the_start_of_the_arena_is_read_from_the_arena() {
     frame.extend_from_slice(&trailer(None, false, u32::try_from(HEAP_BASE).unwrap(), 1));
     assert_eq!(blocks(&frame, Some(&heap)), Some(&heap[..BLOCK_BYTES]));
 }
+
+/// A commit puts its block list in the arena when the slot has no room for it. With the arena
+/// full, that too first frees the blocks of a dropped publisher's frame its reader let go of.
+#[test]
+fn a_commit_whose_list_finds_the_arena_full_frees_a_dropped_publishers_blocks() {
+    in_child(
+        "a_commit_whose_list_finds_the_arena_full_frees_a_dropped_publishers_blocks",
+        1 << 20,
+        || {
+            let mut p = publisher(&topic("listgone"), 4096);
+            let mut s = subscriber(&topic("listgone"));
+            publish_run(&mut p, 1, 256 << 10);
+            let held = s.take().unwrap();
+            drop(p);
+            let mut q = publisher(&topic("listfull"), 256);
+            let mut w = q.loan().unwrap();
+            let heap = w.heap().unwrap();
+            // More blocks than the 256 byte slot has room to list.
+            for _ in 0..24 {
+                // SAFETY: w is live.
+                unsafe { heap.alloc(16, 16) }.unwrap();
+            }
+            for shift in (4..20).rev() {
+                // SAFETY: w is live.
+                while unsafe { heap.alloc(1 << shift, 16) }.is_some() {}
+            }
+            drop(held);
+            w.data_mut()[..4].fill(0);
+            assert_eq!(w.commit_len(4), Published::Ok);
+        },
+    );
+}
