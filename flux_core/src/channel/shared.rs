@@ -1188,7 +1188,7 @@ impl ChannelShared {
         }
         let counter = self.reader(slot);
         let prev = counter.fetch_sub(1, Ordering::Release); // order: readers
-        if prev.wrapping_sub(1) >= COUNT_CORRUPT {
+        if prev == 0 || prev >= COUNT_CORRUPT {
             // Undone. A count found at 0 is left at 1 instead: the slot stays held until the
             // segment goes, a leak rather than a rewrite under a view that still reads it.
             counter.fetch_add(if prev == 0 { 2 } else { 1 }, Ordering::Relaxed);

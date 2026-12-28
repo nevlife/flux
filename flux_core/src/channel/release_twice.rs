@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use super::{Channel, ChannelShared, Frame, Published};
+use super::{COUNT_CORRUPT, Channel, ChannelShared, Frame, Published};
 use crate::qos::{MemoryPolicy, QoS};
 use crate::reader::ReaderLease;
 use crate::segment::Segment;
@@ -60,5 +60,19 @@ fn a_release_of_a_rewritten_slot_leaves_the_new_borrow_standing() {
     drop(twin);
     assert_eq!(p.publish(b"c"), Published::Backpressure);
     assert_eq!(held.data(), b"b");
+    assert_eq!(s.misreleased(), 1);
+}
+
+/// 2^31 is the first count the protocol does not make. A release that finds it leaves it there.
+#[test]
+fn a_count_found_at_the_first_corrupt_value_is_refused() {
+    let (mut p, mut s) = pair(2);
+    assert_eq!(p.publish(b"a"), Published::Ok);
+    let v = s.take().unwrap();
+    let slot = v.slot;
+    s.sh.reader(slot).store(COUNT_CORRUPT, Ordering::Relaxed);
+    drop(v);
+    assert_eq!(s.sh.reader(slot).load(Ordering::Relaxed), COUNT_CORRUPT);
+    assert_eq!(s.sh.outstanding.load(Ordering::Relaxed), 1);
     assert_eq!(s.misreleased(), 1);
 }
