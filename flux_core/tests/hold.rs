@@ -214,8 +214,6 @@ fn a_publisher_that_did_not_opt_in_publishes_inside_a_callback_at_once() {
     let out = Arc::new(Mutex::new(publisher(&name, false)));
     let seen = Arc::new(Mutex::new(subscriber(&name, 8)));
     let (o, s) = (Arc::clone(&out), Arc::clone(&seen));
-    // Another publisher of the process holds, so the callback's scope is open.
-    let _holder = publisher(&topic("holder"), true);
     run_once(move || {
         assert_eq!(lock(&o).publish(&[1]), Published::Ok);
         assert!(lock(&s).ready());
@@ -276,7 +274,6 @@ fn a_commit_from_another_thread_during_a_callback_is_published_at_once() {
 /// An executor spun inside a callback adds to its caller's scope rather than opening its own.
 #[test]
 fn a_scope_inside_a_scope_is_not_opened() {
-    let _holder = publisher(&topic("nest"), true);
     assert!(hold::open());
     assert!(!hold::open());
     hold::close(true);
@@ -342,4 +339,43 @@ fn a_forked_child_ending_the_scope_leaves_the_held_commit_to_its_parent() {
     assert!(!seen.ready(), "the child published its parent's frame");
     hold::close(true);
     assert_eq!(taken(&mut seen), b"a");
+}
+
+/// The callback that makes the process's first holding publisher is held like any later one: a
+/// scope is open in every callback, whether or not a publisher holds yet. Alone in a child
+/// process, so that no other test's publisher came first.
+#[test]
+fn the_first_holding_publisher_made_inside_a_callback_is_held_in_that_callback() {
+    const ALONE: &str = "FLUX_TEST_HOLD_ALONE";
+    if std::env::var_os(ALONE).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "the_first_holding_publisher_made_inside_a_callback_is_held_in_that_callback",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(ALONE, "1")
+            .output()
+            .unwrap();
+        let ran = String::from_utf8_lossy(&out.stdout).contains("1 passed");
+        assert!(
+            out.status.success() && ran,
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    let name = topic("first");
+    let out = Arc::new(Mutex::new(publisher(&name, false)));
+    let seen = Arc::new(Mutex::new(subscriber(&name, 8)));
+    let (o, s) = (Arc::clone(&out), Arc::clone(&seen));
+    run_once(move || {
+        let mut p = lock(&o);
+        p.set_commit_after_callback(true);
+        assert_eq!(p.publish(&[1]), Published::Ok);
+        assert!(!lock(&s).ready(), "published inside the callback");
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(taken(&mut lock(&seen)), [1]);
 }

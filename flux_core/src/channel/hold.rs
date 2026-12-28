@@ -1,23 +1,17 @@
 //! Commits held until the executor callback that made them returns: the claimed slot with its
 //! frame written, no copy. No subscriber sees it before its ticket, which the release gives.
 
-#![allow(
-    clippy::disallowed_types,
-    reason = "the process-wide opt-in flag and the held counts; Relaxed only"
-)]
+#![allow(clippy::disallowed_types, reason = "the held counts; Relaxed only")]
 
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 use crate::layout::FrameMeta;
 use crate::sys;
 use crate::trace::{self, event};
 
 use super::ChannelShared;
-
-/// Set by the first publisher that holds: until then a callback opens no scope.
-static WANTED: AtomicBool = AtomicBool::new(false);
 
 struct Held {
     sh: Arc<ChannelShared>,
@@ -53,15 +47,11 @@ fn opened() -> bool {
     OPEN.get() == Some(sys::fork_gen())
 }
 
-pub(super) fn want() {
-    WANTED.store(true, Ordering::Relaxed);
-}
-
-/// Opens this thread's scope before a callback. False when no publisher holds, or a scope is open
-/// already: an executor spun inside a callback adds to its caller's scope. Close only what opened.
+/// Opens this thread's scope before a callback, whether or not a publisher holds yet. False when
+/// one is open, as for an executor spun inside a callback: close only what opened.
 pub fn open() -> bool {
     let now = Some(sys::fork_gen());
-    if !WANTED.load(Ordering::Relaxed) || OPEN.get() == now {
+    if OPEN.get() == now {
         return false;
     }
     OPEN.set(now);

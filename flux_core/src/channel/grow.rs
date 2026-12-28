@@ -525,7 +525,6 @@ fn a_child_forked_inside_a_callback_holds_no_commit_of_its_own() {
     // The filler and the reaper, started before the fork as in the test above.
     drop(slot_publisher(&name("before_scope"), 0, 0, true));
     crate::sys::start_reaper();
-    super::hold::want();
     let n = name("fork_scope");
     assert!(super::hold::open());
     // SAFETY: the child publishes once and ends with _exit.

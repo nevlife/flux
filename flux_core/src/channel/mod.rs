@@ -678,9 +678,6 @@ impl Channel {
     /// returns, then published in the order made; dropped unpublished if the callback fails. A held
     /// frame keeps its slot as a loan does. Elsewhere a commit is published at once.
     pub fn set_commit_after_callback(&mut self, on: bool) {
-        if on {
-            hold::want();
-        }
         self.after_callback = on;
     }
 
