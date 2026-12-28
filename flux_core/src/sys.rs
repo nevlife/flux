@@ -65,6 +65,16 @@ pub(crate) fn lock_state(fd: RawFd, byte: i64) -> Option<libc::c_int> {
     (r == 0).then(|| libc::c_int::from(fl.l_type))
 }
 
+/// Whether another description holds a lock on any byte of the file; an unanswered question is
+/// read as one.
+pub(crate) fn locked_anywhere(fd: RawFd) -> bool {
+    let mut fl = flock_at(libc::F_WRLCK, 0);
+    fl.l_len = 0;
+    // SAFETY: fl is a valid flock the kernel fills in.
+    let r = unsafe { libc::fcntl(fd, libc::F_OFD_GETLK, &raw mut fl) };
+    r != 0 || libc::c_int::from(fl.l_type) != libc::F_UNLCK
+}
+
 /// `lock_state`, with an unanswered question read as no lock.
 pub(crate) fn lock_held(fd: RawFd, byte: i64) -> libc::c_int {
     lock_state(fd, byte).unwrap_or(libc::F_UNLCK)

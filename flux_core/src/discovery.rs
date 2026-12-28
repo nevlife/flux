@@ -575,12 +575,20 @@ fn listing_dir() -> String {
 /// The layout version of another build's signpost for the same key and fingerprint, from a listing
 /// of /dev/shm the process shares. A subscriber with no publisher yet asks on every attach, and an
 /// executor attaches on every pass: at most once a `SKEW_PROBE_NS` the directory's stamp is read,
-/// and the listing renewed only when the stamp changed.
+/// and the listing renewed only when the stamp changed. A signpost of that name counts while a
+/// process holds it, asked at most once a `SKEW_PROBE_NS` too.
 fn other_layout(signpost: &str) -> Option<u32> {
+    struct Name {
+        version: u32,
+        rest: String,
+        /// When `held` was asked, 0 before the first time.
+        asked_ns: u64,
+        held: bool,
+    }
     struct Listing {
         at_ns: u64,
         stamp: Option<(u64, u64, i64, i64)>,
-        names: Vec<(u32, String)>,
+        names: Vec<Name>,
     }
     static LISTING: Mutex<Listing> = Mutex::new(Listing {
         at_ns: 0,
@@ -608,18 +616,48 @@ fn other_layout(signpost: &str) -> Option<u32> {
                     .filter_map(|e| {
                         let n = e.file_name().into_string().ok()?;
                         let (v, rest) = n.strip_prefix("flux.v")?.split_once('.')?;
-                        let v = v.parse().ok().filter(|&v| v != LAYOUT_VERSION)?;
-                        Some((v, rest.to_owned()))
+                        let version = v.parse().ok().filter(|&v| v != LAYOUT_VERSION)?;
+                        Some(Name {
+                            version,
+                            rest: rest.to_owned(),
+                            asked_ns: 0,
+                            held: false,
+                        })
                     })
                     .collect();
             }
             l.stamp = stamp;
         }
         l.names
-            .iter()
-            .find(|(v, rest)| rest == if *v < 11 { ours_bare } else { ours })
-            .map(|&(v, _)| v)
+            .iter_mut()
+            .filter(|n| n.rest == if n.version < 11 { ours_bare } else { ours })
+            .find_map(|n| {
+                // Asked as seldom as the listing: this runs on every attach of a subscription
+                // that has no publisher yet.
+                if n.asked_ns == 0 || now.saturating_sub(n.asked_ns) >= SKEW_PROBE_NS {
+                    n.asked_ns = now.max(1);
+                    n.held = in_use(n.version, &n.rest);
+                }
+                n.held.then_some(n.version)
+            })
     })
+}
+
+/// Whether a process holds another layout's signpost: every layout's users lock a byte of it,
+/// whichever byte. One nobody holds is what a killed process left, and no build to meet. A
+/// signpost that cannot be opened and is still there counts as held.
+fn in_use(version: u32, rest: &str) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    // Any user can plant the name: a FIFO or a link there must not hold this open, which runs
+    // under the fork lock.
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_NOCTTY)
+        .open(format!("{}/flux.v{version}.{rest}", listing_dir()));
+    match opened {
+        Ok(f) => sys::locked_anywhere(f.as_raw_fd()),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
 }
 
 /// The current segment of `signpost`, opened but not mapped: a process maps a segment once for all
@@ -890,6 +928,40 @@ mod tests {
         assert!(!st.ours());
     }
 
+    /// A signpost of another layout that no process holds is what a killed process left, not a
+    /// build to meet: the subscriber goes on waiting for a publisher.
+    #[test]
+    fn a_signpost_another_layout_left_behind_is_not_reported() {
+        let name = signpost_name(&format!("/d{}_left", std::process::id()), NO_SCHEMA).unwrap();
+        let ours = name
+            .strip_prefix(&format!("/flux.v{LAYOUT_VERSION}."))
+            .unwrap();
+        let theirs = format!("/flux.v11.{ours}");
+        let planted = crate::sys::shm_open(&theirs, libc::O_CREAT | libc::O_RDWR).unwrap();
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&planted);
+        assert!(crate::sys::lock_read(fd, crate::layout::SIGNPOST_USER_BYTE));
+        let map = SignpostMap::open(&name).unwrap();
+        let start = std::time::Instant::now();
+        // Held, it is reported once the listing has it.
+        while !matches!(open_subscriber_fd(&map), Err(Error::Mismatch(_))) {
+            assert!(
+                start.elapsed().as_secs() < 10,
+                "the held signpost was never reported"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        drop(planted);
+        // Within a probe, and once no child another test forked still holds a copy of the lock.
+        let start = std::time::Instant::now();
+        let mut left = open_subscriber_fd(&map);
+        while !matches!(left, Err(Error::NotReady(_))) && start.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            left = open_subscriber_fd(&map);
+        }
+        crate::sys::shm_unlink(&theirs);
+        assert!(matches!(left, Err(Error::NotReady(_))), "{:?}", left.err());
+    }
+
     /// Another build's signpost has the same key and fingerprint under its own layout version, so
     /// the two never share an object; the subscriber says so instead of waiting for good.
     #[test]
@@ -905,7 +977,7 @@ mod tests {
         for (v, rest) in [(10, bare), (11, ours)] {
             let theirs = format!("/flux.v{v}.{rest}");
             let planted = crate::sys::shm_open(&theirs, libc::O_CREAT | libc::O_RDWR).unwrap();
-            // In use, as the other build holds it; a sweep would remove it otherwise.
+            // In use, as the other build holds it: one nobody holds is not reported.
             assert!(crate::sys::lock_read(
                 std::os::fd::AsRawFd::as_raw_fd(&planted),
                 crate::layout::SIGNPOST_USER_BYTE
@@ -988,7 +1060,17 @@ mod tests {
             .strip_prefix(&format!("/flux.v{LAYOUT_VERSION}."))
             .unwrap();
         let theirs = std::path::Path::new(&dir).join(format!("flux.v11.{rest}"));
-        std::fs::write(&theirs, b"").unwrap();
+        // Held, as the other build holds it.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&theirs)
+            .unwrap();
+        assert!(crate::sys::lock_read(
+            held.as_raw_fd(),
+            crate::layout::SIGNPOST_USER_BYTE
+        ));
         let start = Instant::now();
         let err = loop {
             match attach() {
