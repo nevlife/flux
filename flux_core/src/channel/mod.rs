@@ -1038,22 +1038,31 @@ impl Channel {
         None
     }
 
-    /// The oldest frame in (cursor, latest], found through the ticket index. A cursor further
-    /// behind than the index reaches scans every slot instead.
+    /// The oldest frame newer than the cursor. The ticket index is a hint: a commit writes its
+    /// entry before `latest` moves, over the entry of a ticket one index length older, so only
+    /// the next ticket is taken on its word. When the index does not hold that one, the slots
+    /// are scanned: a frame another subscriber holds is still in its slot, however old.
     fn next_frame(&self, latest: u64) -> Option<(u32, u64)> {
         let seg = &self.sh.seg;
-        let n = seg.layout().slot_count;
-        let ticket = |s: u32| seg.slot(s).commit_ticket.load(Ordering::Relaxed);
-        if latest.saturating_sub(self.cursor) > seg.layout().index_len() as u64 {
-            return (0..n)
-                .map(|s| (s, ticket(s)))
-                .filter(|&(_, t)| t != TICKET_CLAIMED && t > self.cursor)
-                .min_by_key(|&(_, t)| t);
+        let next = self.cursor.saturating_add(1);
+        if next <= latest && next < TICKET_CLAIMED {
+            let s = seg.index_entry(next).load(Ordering::Relaxed);
+            if s < seg.layout().slot_count
+                && seg.slot(s).commit_ticket.load(Ordering::Relaxed) == next
+            {
+                return Some((s, next));
+            }
         }
-        (self.cursor.saturating_add(1)..=latest.min(TICKET_CLAIMED - 1)).find_map(|t| {
-            let s = seg.index_entry(t).load(Ordering::Relaxed);
-            (s < n && ticket(s) == t).then_some((s, t))
-        })
+        self.oldest_in_slots()
+    }
+
+    #[inline(never)]
+    fn oldest_in_slots(&self) -> Option<(u32, u64)> {
+        let seg = &self.sh.seg;
+        (0..seg.layout().slot_count)
+            .map(|s| (s, seg.slot(s).commit_ticket.load(Ordering::Relaxed)))
+            .filter(|&(_, t)| t != TICKET_CLAIMED && t > self.cursor)
+            .min_by_key(|&(_, t)| t)
     }
 
     /// `timeout_ns` < 0 waits forever.

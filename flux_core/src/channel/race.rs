@@ -398,3 +398,46 @@ fn a_commit_overtaken_at_the_sweep_gate_leaves_the_gate_where_it_was_put() {
     assert_eq!(sh.last_sweep_ns.load(Ordering::Relaxed), moved.get());
     sh.remove_waiter(waiter);
 }
+
+/// A commit writes its index entry before `latest` moves, over the entry of the ticket one index
+/// length older. A take that far behind does not go by the index: the frame is still in its slot,
+/// held by another subscriber, and is found.
+#[test]
+fn a_take_at_the_edge_of_the_index_finds_a_frame_a_commit_in_flight_wrote_over() {
+    let publisher_side = Arc::new(ChannelShared::new(
+        Arc::new(Segment::create_heap(u32::try_from(SLOT).unwrap(), 3, 0, 0).unwrap()),
+        0,
+    ));
+    assert_eq!(publisher_side.seg.layout().index_len(), 8);
+    let holder_sh = subscriber(&publisher_side.seg, 1);
+    let late_sh = subscriber(&publisher_side.seg, 2);
+    holder_sh.seg.raise_readers(1);
+    late_sh.seg.raise_readers(2);
+    let mut publisher = Channel::with_shared(publisher_side, MemoryPolicy::default());
+    let mut holder = channel(&holder_sh);
+    let mut late = Channel::with_shared(late_sh, MemoryPolicy::default());
+    late.set_qos(QoS::new(100).unwrap()).unwrap();
+    assert_eq!(publisher.publish(&[1; SLOT]), Published::Ok);
+    let held = holder.take().unwrap();
+    for b in 2..=8u8 {
+        assert_eq!(publisher.publish(&[b; SLOT]), Published::Ok);
+    }
+    let mut loan = publisher.loan().unwrap();
+    loan.data_mut().fill(9);
+    let (at_tx, at_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let committer = std::thread::spawn(move || {
+        super::shared::BEFORE_LATEST.set(Some(Box::new(move || {
+            at_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+        })));
+        assert_eq!(loan.commit_len(SLOT), Published::Ok);
+    });
+    // Ticket 9 and its index entry, which was ticket 1's, are written; `latest` is still 8.
+    at_rx.recv().unwrap();
+    let first = late.take().map(|v| v.data()[0]);
+    go_tx.send(()).unwrap();
+    committer.join().unwrap();
+    assert_eq!((first, late.lost()), (Some(1), 0));
+    drop(held);
+}

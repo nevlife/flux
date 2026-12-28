@@ -29,7 +29,7 @@ fn pair() -> (Arc<ChannelShared>, Channel, Channel) {
 }
 
 /// A ticket index entry naming the first slot past the last is not followed: the take finds the
-/// next frame instead.
+/// frame in its slot instead.
 #[test]
 fn an_index_entry_past_the_last_slot_is_skipped() {
     let (sh, mut p, mut s) = pair();
@@ -39,7 +39,7 @@ fn an_index_entry_past_the_last_slot_is_skipped() {
     sh.seg.index_entry(1).store(2, Ordering::Relaxed);
     let took = catch_unwind(AssertUnwindSafe(|| s.take().map(|v| v.data().to_vec())));
     let took = took.expect("the take read a slot past the last");
-    assert_eq!(took.as_deref(), Some(&b"b"[..]));
+    assert_eq!(took.as_deref(), Some(&b"a"[..]));
 }
 
 /// A header whose rank is past `MAX_DIMS`, or whose item size is not its type's, is refused even
