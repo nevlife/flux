@@ -413,7 +413,8 @@ impl DeviceImport {
     }
 
     /// Maps the publisher's chunks until the first `bytes` are mapped: the ones it sent since. Only
-    /// the first call (`open`'s) waits, for the chunks made before it asked.
+    /// a connection's first use waits, for the chunks made before it asked: `open`'s call, and the
+    /// one after a chunk the driver refused.
     pub(crate) fn reach(&self, bytes: usize) -> Result<()> {
         if self.range.covers(bytes) {
             return Ok(());
@@ -425,7 +426,7 @@ impl DeviceImport {
         let fds = mail.collect(have as u32, bytes.div_ceil(chunk) as u32)?;
         // All that came, past `bytes` too: the publisher does not send a chunk twice.
         let reached = ((have + fds.len()) * chunk).min(self.range.size);
-        self.range.extend(
+        let r = self.range.extend(
             reached,
             MEM_ACCESS_READ,
             |vmm, i| {
@@ -450,7 +451,12 @@ impl DeviceImport {
                 Ok((h, ()))
             },
             |()| {},
-        )?;
+        );
+        if r.is_err() {
+            // The chunk that failed and the rest of the batch come again on the next connection.
+            mail.reconnect();
+        }
+        r?;
         if !self.range.covers(bytes) {
             return Err(Error::NotReady(
                 "the publisher has not sent the device chunks a frame reaches".into(),
