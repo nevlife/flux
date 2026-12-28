@@ -32,7 +32,7 @@ C++와 Python API에 공통인 규칙이다. 언어별 사용법은 [cpp.md](cpp
 | --- | --- | --- |
 | `slot_size` | 0 | 슬롯 하나의 크기(bytes). 0이면 생성된 어댑터의 타입은 그 타입의 크기(고정 필드, 문자열 자리 4096 B, arena trailer를 4 KiB 단위로 올림)이고, 타입이 없는 호스트 발행자는 8 MiB다. `Alloc::Slot` 발행자와 GPU 메모리 채널은 4 MiB다. 생성된 어댑터가 아닌 프레임은 이 크기를 초과 불가능하다 |
 | `slot_count` | 0 | 링의 슬롯 수. 2 이상. 0이면 슬롯 크기로 상한을 정하고(256 MiB 안에서 최대 256개, 최소 2개), 필요한 만큼 늘린다. `Alloc::Slot` 발행자와 GPU 메모리 채널은 0이면 12개로 시작해 `max_slot_count`까지 늘린다. `max_slot_count` 없이 지정하면 그 수로 고정한다 |
-| `max_slot_size`, `max_slot_count` | 0 | `Alloc::Slot` 발행자와 GPU 메모리 채널의 슬롯 크기와 수의 최대. 0이면 16 MiB, 16개다. 넘는 설정은 생성이 실패한다. 슬롯 수는 최대까지 필요한 만큼 늘린다 |
+| `max_slot_size`, `max_slot_count` | 0 | `Alloc::Slot` 발행자와 GPU 메모리 채널의 슬롯 크기와 수의 최대. 0이면 16 MiB, 16개다. 직접 지정한 `slot_size`나 `slot_count`가 최대를 넘으면 생성이 실패하고, 0으로 둔 쪽은 최대 이하로 줄인다(`max_slot_count = 8`이면 8개로 시작한다). 슬롯 수는 최대까지 필요한 만큼 늘린다 |
 | `growth` | `PowerOfTwo` | `Alloc::Slot` 발행자와 GPU 메모리 채널이 `slot_size`를 0으로 둘 때, 슬롯에 들어가지 않는 프레임을 만나면 슬롯을 키우는 규칙. `PowerOfTwo`는 그 프레임 크기를 2의 거듭제곱으로 올린 크기로, `BestFit`은 4 KiB 단위로 올린 크기로 키우고, `Static`은 키우지 않는다. `max_slot_size`가 상한이다. 아래에 동작이 있다 |
 | `max_subscribers` | 16 | 구독 가능한 프로세스 수. 0이면 16, 최대 4096 |
 | `aux_size` | 0 | 슬롯마다 있는 aux의 크기(bytes). 최대 32 KiB |

@@ -115,8 +115,9 @@ pub fn next_slot_size(growth: Growth, current: u32, needed: u64, max: u32) -> Op
 
 /// The slots of a publisher. `Arena` as `slot_size`, `slot_count` and `start_slots`. `Slot`, and a
 /// GPU memory channel (a stream, no generated type: its payload is the frame's data), take the
-/// `SLOT_ALLOC_*` value for each 0 and reserve `max_count` slots, `count` of them at start; a
-/// `count` given alone is all the slots. Their size left at 0 grows by `growth` up to `max_size`.
+/// `SLOT_ALLOC_*` value for each 0, or the maximum given for it when that is less, and reserve
+/// `max_count` slots, `count` of them at start; a `count` given alone is all the slots. Their
+/// size left at 0 grows by `growth` up to `max_size`.
 #[allow(clippy::too_many_arguments)]
 pub fn plan(
     alloc: Alloc,
@@ -142,20 +143,22 @@ pub fn plan(
     }
     let grows = size == 0 && growth != Growth::Static;
     let or = |n: u32, default: u32| if n == 0 { default } else { n };
-    let (size, max_size) = (
-        or(size, SLOT_ALLOC_SLOT_SIZE),
-        or(max_size, SLOT_ALLOC_MAX_SLOT_SIZE),
-    );
+    if max_count == 1 {
+        return Err(Error::InvalidArgument(
+            "max_slot_count 1 is less than the 2 slots a publisher needs".into(),
+        ));
+    }
+    // A maximum given alone bounds the default it leaves.
+    let max_size = or(max_size, SLOT_ALLOC_MAX_SLOT_SIZE);
+    let size = or(size, SLOT_ALLOC_SLOT_SIZE.min(max_size));
     // A count given without a maximum is the count, as an Arena publisher's.
     let reserve = match (count, max_count) {
         (_, m) if m != 0 => m,
         (c, _) if c != 0 => c,
         _ => SLOT_ALLOC_MAX_SLOTS,
     };
-    let (count, max_count) = (
-        or(count, SLOT_ALLOC_START_SLOTS),
-        or(max_count, SLOT_ALLOC_MAX_SLOTS),
-    );
+    let max_count = or(max_count, SLOT_ALLOC_MAX_SLOTS);
+    let count = or(count, SLOT_ALLOC_START_SLOTS.min(max_count));
     if size > max_size {
         return Err(Error::InvalidArgument(format!(
             "slot_size {size} is past max_slot_size {max_size}"
@@ -193,6 +196,35 @@ mod tests {
         slot_size, start_slots, typed_slot_size,
     };
     use crate::channel::{Alloc, Growth};
+
+    /// A maximum given without the value it bounds bounds the default: the user asked for less
+    /// than flux would take. A value given past its maximum is still refused.
+    #[test]
+    fn a_maximum_given_alone_bounds_the_default_it_leaves() {
+        let p = |size, count, max_size, max_count| {
+            plan(
+                Alloc::Slot,
+                size,
+                count,
+                max_size,
+                max_count,
+                None,
+                false,
+                Growth::PowerOfTwo,
+            )
+        };
+        let few = p(0, 0, 0, 8).unwrap();
+        assert_eq!((few.start, few.slot_count), (8, 8));
+        let small = p(0, 0, 1 << 20, 0).unwrap();
+        assert_eq!((small.slot_size, small.grow_to), (1 << 20, 1 << 20));
+        assert!(p(0, 9, 0, 8).is_err());
+        assert!(p(2 << 20, 0, 1 << 20, 0).is_err());
+        let one = p(0, 0, 0, 1)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(one.contains("max_slot_count"), "{one}");
+    }
 
     /// A frame past the slot moves it to its size in a power of two, or in pages, up to the most
     /// it may be; one that fits, one past the most and a `Static` publisher do not move it.

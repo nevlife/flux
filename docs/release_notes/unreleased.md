@@ -114,6 +114,9 @@
 * 발행자가 덮을 슬롯을 고르는 동안 구독자가 더 오래된 슬롯을 반납하고 다음 프레임을 take하면, 발행자가 그 빈 슬롯 대신 더 새 프레임의 슬롯에 쓸 가능성이 있었다. 그 프레임을 아직 받지 않은 구독자에게는 그 프레임이 전달되지 않았다. 이제 발행자는 점유된 슬롯을 지나 다른 슬롯을 고르기 전에 지나간 슬롯을 다시 확인하고, 빈 슬롯이 있으면 가장 오래된 빈 슬롯부터 다시 찾는다
 * 생성된 어댑터가 길이 1인 고정 배열 `T[1]`을 필드 `T`처럼 값 하나로 읽고 썼다. 그래서 C++ ROS 쪽 헤더(`<name>_ros.hpp`)는 rosidl의 `std::array<T, 1>`과 값 사이의 대입이라 컴파일되지 않았고, Python `msg_to_frame()`은 `ValueError`를 던졌고, Python `frame_to_msg()`는 그 필드에 길이 1 배열 대신 값 하나를 저장했다. 이제 `T[1]`은 `T[N]`처럼 C++ `Span`, Python ndarray로 읽고 쓴다([messages.md](../messages.md#접근자-규칙))
 * C++ `mirror_to_ros(qos)`에 `KeepAll` QoS를 주면 mirror가 변환이 밀린 프레임을 1개만 기다렸다. Python `mirror_qos`의 `KEEP_ALL`은 그 profile의 depth(rclpy의 기본값 10)만큼 기다렸다. 이제 두 언어 모두 `KEEP_ALL`이면 depth와 상관없이 10개를 기다린다
+* `cancel()`(core `stop()`)을 호출해도 그 pass에 밀려 있던 콜백이 최대 63개 더 실행되었다. 20 ms 콜백이면 spin이 1.3초 뒤에 끝났다. 이제 실행 중인 콜백이 반환하면 spin이 끝나고, 남은 프레임은 다음 spin이 처리한다. C++ `flux::Executor`는 밀려 있던 ROS 콜백도 다음 spin에 남긴다. Python `Executor`는 노드를 추가한 경우에도 같다. `PartitionedExecutor`의 스레드는 cancel이 전달된 시점부터 같다
+* 다른 레이아웃 버전의 프로세스가 강제 종료되며 남긴 signpost가 있으면, 발행자를 기다리는 구독이 `NotReady` 대신 `Mismatch`를 받았다. 이제 그 signpost를 점유한 프로세스가 없으면 `NotReady`다
+* `Alloc::Slot` 발행자와 GPU 메모리 채널에 `max_slot_count`나 `max_slot_size`만 지정하면, flux의 기본값(12개, 4 MiB)이 그 최대를 넘는다는 이유로 생성이 실패했다. 이제 지정하지 않은 값을 최대 이하로 줄인다
 * Python `flux_wrapper` 구독이 `device="cuda"` 발행자의 슬롯 수를 확인하지 않아, 슬롯이 `max_borrow`개 이하인 GPU 발행자에도 연결되었다. 이제 C++처럼 거절한다
 
 ### 리팩터링
