@@ -572,3 +572,23 @@ fn a_registration_outlives_the_context_current_at_its_making() {
     // SAFETY: mapped above with n bytes; the registration is gone.
     unsafe { sys::munmap(base, n) };
 }
+
+/// After a sticky error a publish and a commit are refused before any call to the driver. Marked
+/// here without one: the stand-in would go on answering, as a second context might.
+#[test]
+fn a_wedged_process_refuses_a_publish_and_a_commit_before_it_calls_the_driver() {
+    if !stand_in("a_wedged_process_refuses_a_publish_and_a_commit_before_it_calls_the_driver") {
+        return;
+    }
+    let mut p = publisher(&topic("wedgecalls"), Stream::create().unwrap());
+    let held = p.loan().unwrap();
+    crate::gpu::failed(ILLEGAL_ADDRESS);
+    let before = fake::calls();
+    assert_eq!(p.publish(b"x"), Published::GpuWedged);
+    assert_eq!(held.commit(), Published::GpuWedged);
+    assert_eq!(
+        fake::calls(),
+        before,
+        "the driver was called after the wedge"
+    );
+}

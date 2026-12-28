@@ -909,10 +909,17 @@ impl ChannelShared {
     }
 
     /// Before a commit or a release declares done what the stream may still be doing. A forked
-    /// child has no CUDA and returns no borrow anyway.
+    /// child has no CUDA and returns no borrow anyway. After a sticky error the driver is not
+    /// asked: it would answer with that error, and another context's stream might not.
     pub(super) fn fence(&self, seam: Seam) -> Fenced {
         match &self.gpu {
-            Some(g) if !self.inherited() => g.stats.fence(&g.stream, seam, self.waker()),
+            Some(g) if !self.inherited() => {
+                if gpu::wedged().is_some() {
+                    g.stats.count_failed();
+                    return Fenced::Failed;
+                }
+                g.stats.fence(&g.stream, seam, self.waker())
+            }
             _ => Fenced::Done,
         }
     }
