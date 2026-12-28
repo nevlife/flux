@@ -380,6 +380,39 @@ fn chunks_added_after_an_import_are_mapped_where_the_publishers_are() {
     }
 }
 
+/// A chunk the driver refused to map once comes again on a later reach, with those after it.
+#[test]
+fn chunks_of_a_reach_that_failed_come_again() {
+    let Some((memset, copy)) = gpu() else { return };
+    let p = probe(0);
+    if !(p.vmm && p.posix_fd_handle) {
+        return;
+    }
+    let (core, vmm) = super::vmm::vmm().unwrap();
+    let device = super::vmm::device_handle(core, 0).unwrap();
+    let chunk = super::vmm::slot_chunk(vmm, device, 1).unwrap();
+    let endpoint = format!("t{}.vmmagain", std::process::id());
+    let alloc = DeviceAlloc::create(&endpoint, 4 * chunk, chunk, chunk, 0).unwrap();
+    let import = DeviceImport::open(&endpoint, 4 * chunk, chunk, chunk, 0).unwrap();
+    alloc.back(3 * chunk).unwrap();
+    let stream = Stream::create().unwrap();
+    for i in 0..3u8 {
+        let at = alloc.base() + u64::from(i) * chunk as u64;
+        fill(memset, at, 0x40 + i, 4096, &stream);
+    }
+    assert!(stream.wait());
+    FAIL_MAP_MINE.set(true);
+    assert!(import.reach(3 * chunk).is_err(), "the map was refused once");
+    assert!(
+        crate::channel::soon(|| import.reach(3 * chunk).is_ok()),
+        "the chunks never came again"
+    );
+    for i in 0..3u8 {
+        let at = import.base() + u64::from(i) * chunk as u64;
+        assert_eq!(read_back(copy, at, 4096), vec![0x40 + i; 4096], "chunk {i}");
+    }
+}
+
 /// A call made in a context leaves the thread's own as it found it: here none.
 #[test]
 fn a_context_made_current_for_a_call_is_not_left_current() {
@@ -595,11 +628,14 @@ pub(super) static FAIL_MAP: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 pub(super) fn fail_map_here() -> bool {
-    std::thread::current().name() == Some("flux-filler")
-        && FAIL_MAP.swap(false, std::sync::atomic::Ordering::Relaxed)
+    FAIL_MAP_MINE.replace(false)
+        || std::thread::current().name() == Some("flux-filler")
+            && FAIL_MAP.swap(false, std::sync::atomic::Ordering::Relaxed)
 }
 
 thread_local! {
+    /// The next chunk this thread maps into a device range fails as `cuMemMap` would.
+    static FAIL_MAP_MINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static UNMAPPED_UNREGISTERS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// The route `probe` reports on this thread, in place of the host's.
     pub(super) static ROUTE: std::cell::Cell<Option<Route>> = const { std::cell::Cell::new(None) };
