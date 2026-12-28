@@ -971,6 +971,90 @@ fn an_inherited_subscription_takes_nothing_and_counts_no_reader() {
     assert_eq!(s.refused().no_reader, 0);
 }
 
+/// Development mode prints a refused take each time and lets the process go on.
+#[test]
+fn an_inherited_subscriptions_takes_are_printed_in_development_mode() {
+    let _g = alone();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "an_inherited_subscription_takes_nothing_and_counts_no_reader",
+            "--exact",
+            "--nocapture",
+        ])
+        .env("FLUX_DEV", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "{stdout}{stderr}"
+    );
+    let lines = stderr
+        .lines()
+        .filter(|l| l.starts_with("flux: FLUX_DEV: a take on ") && l.ends_with("before a fork()"))
+        .count();
+    assert_eq!(lines, 2, "{stderr}");
+}
+
+/// In the child it is the refused loan itself.
+#[test]
+fn a_subscribers_loan_is_printed_in_development_mode() {
+    if std::env::var_os("FLUX_DEV").is_some() {
+        let t = Topic::new("devloan");
+        let _p = publisher(&t, 2);
+        let mut s = subscriber(&t);
+        assert!(s.loan().is_none());
+        return;
+    }
+    let _g = alone();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "a_subscribers_loan_is_printed_in_development_mode",
+            "--exact",
+            "--nocapture",
+        ])
+        .env("FLUX_DEV", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "{stdout}{stderr}"
+    );
+    let lines = stderr
+        .lines()
+        .filter(|l| l.contains("flux: FLUX_DEV: ") && l.ends_with("gave NotPublisher"))
+        .count();
+    assert_eq!(lines, 1, "{stderr}");
+}
+
+#[test]
+fn a_refused_re_attach_is_printed_in_development_mode() {
+    let _g = alone();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "a_refused_re_attach_is_reported_until_the_publisher_restarts",
+            "--exact",
+            "--nocapture",
+        ])
+        .env("FLUX_DEV", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "{stdout}{stderr}"
+    );
+    let lines = stderr
+        .lines()
+        .filter(|l| l.contains("flux: FLUX_DEV: a take on ") && l.contains(" gave nothing: "))
+        .count();
+    assert_eq!(lines, 1, "{stderr}");
+}
+
 #[test]
 fn a_forked_child_subscribes_under_a_number_of_its_own() {
     let _g = alone();

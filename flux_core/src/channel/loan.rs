@@ -230,14 +230,20 @@ impl Loan {
         published
     }
 
+    #[cold]
+    fn failed(&self, why: (Published, i32)) -> (Published, i32) {
+        self.sh.publish_failed(why.0);
+        why
+    }
+
     pub(super) fn settle(&self) -> (Published, i32) {
         if self.sh.inherited() {
-            return (Published::NotPublisher, trace::LOAN_NOT_PUBLISHER);
+            return self.failed((Published::NotPublisher, trace::LOAN_NOT_PUBLISHER));
         }
         if !fits(&self.meta, self.sh.seg.layout()) {
             self.sh.want_larger(self.meta.nbytes);
             self.refuse();
-            return (Published::TooLarge, trace::LOAN_TOO_LARGE);
+            return self.failed((Published::TooLarge, trace::LOAN_TOO_LARGE));
         }
         match self.sh.fence(Seam::Commit) {
             Fenced::Done => {}
@@ -245,12 +251,18 @@ impl Loan {
             // may still write it. The claim and the mapping stay for the process's life.
             Fenced::Failed => {
                 std::mem::forget(Arc::clone(&self.sh));
-                return fence_failed(trace::LOAN_FENCE_FAILED, trace::LOAN_GPU_WEDGED);
+                return self.failed(fence_failed(
+                    trace::LOAN_FENCE_FAILED,
+                    trace::LOAN_GPU_WEDGED,
+                ));
             }
             // Aborted once the kernel is done, by a later claim.
             Fenced::Late(late) => {
                 self.sh.defer(late, self.slot, 0, Seam::Commit, false);
-                return fence_failed(trace::LOAN_FENCE_FAILED, trace::LOAN_GPU_WEDGED);
+                return self.failed(fence_failed(
+                    trace::LOAN_FENCE_FAILED,
+                    trace::LOAN_GPU_WEDGED,
+                ));
             }
         }
         if !(self.after_callback && hold::hold(&self.sh, self.slot, &self.meta)) {
@@ -287,6 +299,7 @@ impl Loan {
             let Some(n) = self.write_trailer(nbytes) else {
                 self.refuse();
                 self.end(trace::LOAN_TOO_LARGE);
+                self.sh.publish_failed(Published::TooLarge);
                 return Published::TooLarge;
             };
             nbytes = n;
@@ -302,6 +315,7 @@ impl Loan {
             self.sh.want_larger(n);
             self.refuse();
             self.end(trace::LOAN_TOO_LARGE);
+            self.sh.publish_failed(Published::TooLarge);
             return Published::TooLarge;
         }
         m.nbytes = n;

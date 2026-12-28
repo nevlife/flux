@@ -2,6 +2,7 @@
 
 pub mod arena;
 mod channel;
+mod dev;
 mod discovery;
 mod error;
 mod executor;

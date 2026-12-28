@@ -283,6 +283,7 @@ impl Drop for Frame {
                 self.sh.end_borrow(self.slot, self.ticket);
             }
             Fenced::Failed => {
+                self.sh.release_failed(self.slot);
                 ledger::kept(self.sh.trace_handle(), self.slot);
                 self.sh.leases_leaked.fetch_add(1, Ordering::Release); // order: leases_leaked
                 std::mem::forget(Arc::clone(&self.sh));

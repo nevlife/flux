@@ -683,6 +683,11 @@ impl Channel {
     }
 
     /// Publishes the claimed slot `s`, or holds it for the callback's end.
+    #[allow(
+        clippy::inline_always,
+        reason = "out of line it costs a publish about 15 instructions, and one refusal branch more in a caller puts it there"
+    )]
+    #[inline(always)]
     fn commit_claimed(&mut self, s: u32, meta: &FrameMeta) {
         if self.after_callback && hold::hold(&self.sh, s, meta) {
             self.order.loaned.push(s);
@@ -723,6 +728,7 @@ impl Channel {
         };
         if let Some((published, why)) = refused {
             event!(flux_trace_claim(self.trace_handle(), trace::NONE, why, 0));
+            self.sh.publish_failed(published);
             return published;
         }
         let Some(s) = self.claim(0) else {
@@ -760,7 +766,9 @@ impl Channel {
             Fenced::Late(late) => self.sh.defer(late, s, 0, Seam::Commit, false),
         }
         self.order.loaned.push(s);
-        fence_failed(trace::CLAIM_FENCE_FAILED, trace::CLAIM_GPU_WEDGED).0
+        let failed = fence_failed(trace::CLAIM_FENCE_FAILED, trace::CLAIM_GPU_WEDGED).0;
+        self.sh.publish_failed(failed);
+        failed
     }
 
     /// The whole slot as one u8 run; commit the prefix written with `commit_len`.
@@ -795,11 +803,13 @@ impl Channel {
                 refused,
                 1
             ));
-            return Err(if refused == trace::CLAIM_GPU_WEDGED {
+            let why = if refused == trace::CLAIM_GPU_WEDGED {
                 Published::GpuWedged
             } else {
                 Published::NotPublisher
-            });
+            };
+            self.sh.publish_failed(why);
+            return Err(why);
         }
         let slot = self.claim(1).ok_or(Published::Backpressure)?;
         self.order.loaned.push(slot);
@@ -816,6 +826,8 @@ impl Channel {
     /// The oldest free frame goes first, so the newest are overwritten last. A slot is added
     /// instead while that frame is within a subscriber's depth, or when none is free. `loan` is
     /// for the trace event.
+    #[allow(clippy::inline_always, reason = "as commit_claimed")]
+    #[inline(always)]
     fn claim(&mut self, loan: i32) -> Option<u32> {
         let mut slot = self.claim_free(loan);
         // A callback's own held frames gave none: its oldest goes, as one run keeps its newest
@@ -968,6 +980,7 @@ impl Channel {
             let meta = unsafe { *sl.meta.get() };
             if let Err(e) = self.sh.seg.cover_slot(s, self.mem) {
                 counter.fetch_sub(1, Ordering::Release); // order: readers
+                self.sh.take_failed(&e);
                 self.attach_error = Some((self.signpost_epoch, e));
                 break;
             }
@@ -978,6 +991,7 @@ impl Channel {
             if !fits(&meta, self.sh.seg.layout()) {
                 counter.fetch_sub(1, Ordering::Release); // order: readers
                 self.refused.bad_frame += 1;
+                self.sh.bad_frame(s, t);
                 event!(flux_trace_refused(
                     self.sh.trace_handle(),
                     trace::REFUSED_BAD_FRAME
@@ -1003,6 +1017,8 @@ impl Channel {
                 self.sh.leases_leaked.fetch_add(1, Ordering::Release); // order: leases_leaked
                 std::mem::forget(Arc::clone(&self.sh));
                 self.refused.fence += 1;
+                self.sh
+                    .take_failed(&"its frame could not be copied, and the borrow stays");
                 event!(flux_trace_refused(
                     self.sh.trace_handle(),
                     trace::REFUSED_FENCE
@@ -1108,6 +1124,7 @@ impl Channel {
     fn begin_borrow(&mut self) -> bool {
         if self.sh.inherited() {
             self.refused.no_reader += 1;
+            self.sh.take_failed(&"the channel was made before a fork()");
             event!(flux_trace_refused(
                 self.sh.trace_handle(),
                 trace::REFUSED_NO_READER
@@ -1127,15 +1144,20 @@ impl Channel {
             return false;
         }
         if self.sh.lease.get().is_none() {
-            let Ok(l) = reader::lease_for(&self.sh.seg) else {
-                self.refused.no_reader += 1;
-                event!(flux_trace_refused(
-                    self.sh.trace_handle(),
-                    trace::REFUSED_NO_READER
-                ));
-                return false;
-            };
-            let _ = self.sh.lease.set(l);
+            match reader::lease_for(&self.sh.seg) {
+                Ok(l) => {
+                    let _ = self.sh.lease.set(l);
+                }
+                Err(e) => {
+                    self.refused.no_reader += 1;
+                    self.sh.take_failed(&e);
+                    event!(flux_trace_refused(
+                        self.sh.trace_handle(),
+                        trace::REFUSED_NO_READER
+                    ));
+                    return false;
+                }
+            }
         }
         // order: outstanding
         if self.sh.outstanding.fetch_add(1, Ordering::AcqRel) >= self.qos.borrow_limit() {
@@ -1144,6 +1166,8 @@ impl Channel {
             // order: leases_leaked
             if self.sh.leases_leaked.load(Ordering::Acquire) >= self.qos.borrow_limit() {
                 self.refused.fence += 1;
+                self.sh
+                    .take_failed(&"borrows kept by failed fences reached max_borrow");
                 event!(flux_trace_refused(
                     self.sh.trace_handle(),
                     trace::REFUSED_FENCE
@@ -1251,6 +1275,7 @@ impl Channel {
                 return false;
             }
             Err(e) => {
+                self.sh.take_failed(&e);
                 self.attach_error = Some((epoch, e));
                 return false;
             }

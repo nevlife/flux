@@ -206,6 +206,9 @@ fn failed(rc: CuResult) {
             .is_ok()
     {
         event!(flux_trace_gpu_wedged(rc));
+        crate::dev::impossible(format_args!(
+            "CUDA error {rc} is sticky, so the GPU of this process is wedged"
+        ));
     }
 }
 

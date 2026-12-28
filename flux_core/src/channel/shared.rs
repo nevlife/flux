@@ -260,6 +260,7 @@ impl ChannelShared {
 
     pub(super) fn new(seg: Arc<Segment>, stamp_offset: i32) -> ChannelShared {
         sys::watch_fork();
+        crate::dev::prime();
         ChannelShared {
             born: sys::fork_gen(),
             trace_name: CString::new(seg.name()).unwrap_or_default(),
@@ -1005,6 +1006,9 @@ impl ChannelShared {
                 if !d.leaked && d.seam == Seam::Release {
                     self.leases_leaked.fetch_add(1, Ordering::Release); // order: leases_leaked
                 }
+                if d.seam == Seam::Release {
+                    self.release_failed(d.slot);
+                }
                 if let Some(g) = &self.gpu {
                     g.stats.count_failed();
                 }
@@ -1223,10 +1227,60 @@ impl ChannelShared {
         }
     }
 
+    /// The name development mode prints; a heap channel has none.
+    fn named(&self) -> &str {
+        match self.seg.name() {
+            "" => "(heap)",
+            name => name,
+        }
+    }
+
+    /// Development mode's line for a publish, loan or commit that did not go out.
+    #[cold]
+    pub(super) fn publish_failed(&self, why: super::Published) {
+        crate::dev::failed(format_args!(
+            "a publish, loan or commit on '{}' gave {why:?}",
+            self.named()
+        ));
+    }
+
+    /// Development mode's line for a take that gave nothing, for a reason no load explains.
+    #[cold]
+    pub(super) fn take_failed(&self, why: &dyn std::fmt::Display) {
+        crate::dev::failed(format_args!(
+            "a take on '{}' gave nothing: {why}",
+            self.named()
+        ));
+    }
+
+    /// Development mode's line for a view whose release fence failed: its borrow stays for the
+    /// process's life.
+    #[cold]
+    pub(super) fn release_failed(&self, slot: u32) {
+        crate::dev::failed(format_args!(
+            "the view of slot {slot} of '{}' is not given back: its release fence failed",
+            self.named()
+        ));
+    }
+
+    /// A frame header this build refuses: the publisher's bug, or a peer writing over it.
+    #[cold]
+    pub(super) fn bad_frame(&self, slot: u32, ticket: u64) {
+        crate::dev::impossible(format_args!(
+            "the header of the frame of ticket {ticket} in slot {slot} of '{}' is refused: \
+             its size, shape or dtype is not one this build takes",
+            self.named()
+        ));
+    }
+
     #[cold]
     pub(super) fn misreleased(&self, slot: u32, ticket: u64, why: &str) {
         static WARNED: AtomicBool = AtomicBool::new(false);
         self.misreleased.fetch_add(1, Ordering::Relaxed);
+        crate::dev::impossible(format_args!(
+            "a release of the view of ticket {ticket} in slot {slot} of '{}' was refused: {why}",
+            self.named()
+        ));
         if !WARNED.swap(true, Ordering::Relaxed) {
             eprintln!(
                 "flux: refused a second release of the view of ticket {ticket} in slot {slot} of \

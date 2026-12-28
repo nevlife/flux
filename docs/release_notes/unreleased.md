@@ -19,6 +19,7 @@
 * Python `PartitionedExecutor`도 spin 중에 노드를 추가, 제거 가능하다. 전에는 spin 중의 `add_node()`가 `flux.UsageError`였다. `remove_node()`는 노드의 스레드만 멈추고 그룹 스레드는 그대로 둔다. rclpy 콜백 그룹은 노드에 속하지 않기 때문이다
 * `flux` 명령의 bash Tab 자동완성. 하위 명령과 이 호스트에 보이는 채널 이름을 채운다
 * 외장 GPU에서 CPU와 GPU의 네 조합을 모두 받는다. GPU 메모리 채널의 CPU 구독과 호스트 메모리 채널의 GPU 구독은 구독자가 take마다 한 번 복사한다. GPU 메모리 채널의 `publish(호스트 배열)`은 슬롯으로 복사해 발행한다. 전에는 각각 `MISMATCH`, `INVALID_ARGUMENT`, `WrongDevice`였다
+* 개발 모드. 환경 변수 `FLUX_DEV=1`로 시작한 프로세스는 프로토콜상 발생 불가능한 상태(view의 두 번 반납, 슬롯 범위를 벗어난 프레임, 멈춘 GPU)에서 한 줄을 출력하고 `abort()`하고, 반환값으로만 알리던 publish, loan, commit, take의 실패를 발생마다 stderr에 출력한다([qos.md](../qos.md))
 * C ABI가 기본값 상수 `FLUX_DEFAULT_SLOT_SIZE`, `FLUX_DEFAULT_SLOT_COUNT`, `FLUX_DEFAULT_TURN_NS`를 내보낸다
 * C ABI가 arena trailer의 크기와 GPU arena의 최대 크기를 `FLUX_ARENA_TRAILER_BYTES`, `FLUX_GPU_ARENA_TRAILER_BYTES`, `FLUX_MAX_GPU_ARENA_BYTES`로 내보낸다. C++ `flux/wire.hpp`의 같은 상수가 이 값과 다르면 컴파일되지 않는다
 * `record_flux`와 `play_flux`가 `ros2 bag record`, `ros2 bag play`의 옵션을 모두 받는다. 인자의 정의, 검사, 변환은 설치된 `ros2bag`의 것이다. bag 나누기(`-b`, `-d`), rosbag2 압축(`--compression-mode`, `--storage-preset-profile zstd_fast`), snapshot, 반복(`-l`), remap, `--start-offset`, `--playback-duration` 등이 flux 채널에도 적용된다. 옵션마다 flux 채널에 적용되는 방식은 [ros2_tools.md](../ros2_tools.md#flux_bag)에 있다
