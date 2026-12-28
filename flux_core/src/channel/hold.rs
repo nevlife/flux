@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::layout::FrameMeta;
+use crate::sys;
 use crate::trace::{self, event};
 
 use super::ChannelShared;
@@ -39,11 +40,17 @@ impl Held {
 }
 
 thread_local! {
-    static OPEN: Cell<bool> = const { Cell::new(false) };
+    // The fork generation that opened the scope. In a forked child it is not open: the child may
+    // never return through the callback that would close it, so its commits are published at once.
+    static OPEN: Cell<Option<u32>> = const { Cell::new(None) };
     // HELD's length, read without touching HELD, whose first use registers a destructor.
     static COUNT: Cell<usize> = const { Cell::new(0) };
     // Kept between scopes, so a callback that holds no more than an earlier one allocates nothing.
     static HELD: RefCell<Vec<Held>> = const { RefCell::new(Vec::new()) };
+}
+
+fn opened() -> bool {
+    OPEN.get() == Some(sys::fork_gen())
 }
 
 pub(super) fn want() {
@@ -53,17 +60,18 @@ pub(super) fn want() {
 /// Opens this thread's scope before a callback. False when no publisher holds, or a scope is open
 /// already: an executor spun inside a callback adds to its caller's scope. Close only what opened.
 pub fn open() -> bool {
-    if !WANTED.load(Ordering::Relaxed) || OPEN.get() {
+    let now = Some(sys::fork_gen());
+    if !WANTED.load(Ordering::Relaxed) || OPEN.get() == now {
         return false;
     }
-    OPEN.set(true);
+    OPEN.set(now);
     true
 }
 
 /// Closes the scope `open` opened, once the callback returned: publishes what it holds in the
 /// order held, or, when the callback failed, gives those slots back unpublished.
 pub fn close(completed: bool) {
-    OPEN.set(false);
+    OPEN.set(None);
     if COUNT.replace(0) == 0 {
         return;
     }
@@ -105,7 +113,7 @@ pub(super) fn drop_oldest(sh: &Arc<ChannelShared>) -> bool {
 
 /// Holds the commit of the claimed `slot` when this thread is in a scope. False: commit it now.
 pub(super) fn hold(sh: &Arc<ChannelShared>, slot: u32, meta: &FrameMeta) -> bool {
-    if !OPEN.get() {
+    if !opened() {
         return false;
     }
     sh.held.fetch_add(1, Ordering::Relaxed);

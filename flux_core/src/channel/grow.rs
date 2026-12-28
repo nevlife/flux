@@ -474,3 +474,74 @@ fn a_slot_publisher_made_in_a_forked_child_gets_its_slots_without_the_filler() {
         "the child's publisher: {status:#x} (2: no slot memory, 101: a panic)"
     );
 }
+
+/// Ends a forked child with `code`, or with 101 when `body` panicked.
+fn child(body: impl FnOnce() -> i32 + std::panic::UnwindSafe) -> ! {
+    // SAFETY: plain syscall; a child stuck on a lock its parent held dies of SIGALRM.
+    unsafe { libc::alarm(60) };
+    let code = std::panic::catch_unwind(body).unwrap_or(101);
+    // SAFETY: ends the child without running the parent's destructors.
+    unsafe { libc::_exit(code) }
+}
+
+fn exit_code(pid: libc::pid_t) -> i32 {
+    let mut status = 0;
+    // SAFETY: reaps our own child.
+    assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, 0) }, pid);
+    assert!(libc::WIFEXITED(status), "the child was killed: {status:#x}");
+    libc::WEXITSTATUS(status)
+}
+
+/// A subscriber announces its depth, and the publisher keeps that many frames. A forked child's
+/// copy of the subscriber takes no frame, so a depth set on it is announced to nobody.
+#[test]
+fn a_forked_childs_set_qos_leaves_the_depth_its_parent_announced() {
+    let n = name("fork_depth");
+    let p = publisher(&n, 8);
+    let mut s = subscriber(&n, QoS::new(2).unwrap());
+    let announced = || {
+        p.sh.seg
+            .ctrl()
+            .depth_high
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let before = announced();
+    // SAFETY: the child sets a depth and ends with _exit.
+    let pid = unsafe { crate::sys::test_fork() };
+    assert!(pid >= 0);
+    if pid == 0 {
+        child(std::panic::AssertUnwindSafe(|| {
+            i32::from(s.set_qos(QoS::new(before + 4).unwrap()).is_err())
+        }));
+    }
+    assert_eq!(exit_code(pid), 0);
+    assert_eq!(announced(), before, "the child raised it");
+}
+
+/// A callback that forks leaves its scope open in the parent only: the child may never return
+/// through that callback. A publisher the child makes publishes at its commit.
+#[test]
+fn a_child_forked_inside_a_callback_holds_no_commit_of_its_own() {
+    // The filler and the reaper, started before the fork as in the test above.
+    drop(slot_publisher(&name("before_scope"), 0, 0, true));
+    crate::sys::start_reaper();
+    super::hold::want();
+    let n = name("fork_scope");
+    assert!(super::hold::open());
+    // SAFETY: the child publishes once and ends with _exit.
+    let pid = unsafe { crate::sys::test_fork() };
+    if pid == 0 {
+        child(|| {
+            let mut p = publisher(&n, 2);
+            p.set_commit_after_callback(true);
+            let s = subscriber(&n, QoS::new(1).unwrap());
+            if p.publish(b"a") != Published::Ok {
+                return 2;
+            }
+            i32::from(!s.ready())
+        });
+    }
+    super::hold::close(true);
+    assert!(pid >= 0);
+    assert_eq!(exit_code(pid), 0, "1: the commit was held, 2: no publish");
+}

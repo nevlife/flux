@@ -1151,6 +1151,10 @@ impl Channel {
     /// Only a subscriber announces, with its own depth: a publisher's default would keep frames
     /// for nobody.
     fn announce_depth(&self) {
+        // A forked child's copy takes no frame, and the word is its parent's publisher's.
+        if self.sh.inherited() {
+            return;
+        }
         self.sh
             .seg
             .ctrl()

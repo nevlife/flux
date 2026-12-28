@@ -277,6 +277,10 @@ impl Loan {
 
     /// Shrinks a one-dimensional loan to `nbytes`. Any other rank would need the shape restated.
     pub fn commit_len(mut self, nbytes: usize) -> Published {
+        // A forked child's copy: `commit` refuses it, and no trailer goes into its parent's slot.
+        if self.sh.inherited() {
+            return self.commit();
+        }
         let mut nbytes = nbytes;
         // Claiming the slot freed what its last frame owned, so anything owned now is this one's.
         if self.sh.may_own() {

@@ -106,3 +106,44 @@ fn a_trailer_with_no_room_left_in_the_slot_is_refused_unwritten() {
         assert!(o.past_capacity_clean, "written past the slot at {nbytes}");
     }
 }
+
+/// A forked child's copy of a loan commits nothing. It writes no block list either: the slot is
+/// its parent's, which still commits the frame.
+#[test]
+fn a_forked_childs_commit_writes_no_list_into_its_parents_slot() {
+    let seg = Segment::create_heap(u32::try_from(CAP).unwrap(), 2, 0, 0).unwrap();
+    let sh = Arc::new(ChannelShared::new(Arc::new(seg), crate::trace::NO_STAMP));
+    let mut p = Channel::with_shared(Arc::clone(&sh), MemoryPolicy::default());
+    let w = p.loan().unwrap();
+    let slot = w.slot;
+    let heap = w.heap().expect("the arena is on");
+    // SAFETY: w is live.
+    unsafe { heap.alloc(16, 16) }.expect("arena memory");
+    let payload = || {
+        // SAFETY: the slot's payload, inside the segment, which nothing writes meanwhile.
+        unsafe { std::slice::from_raw_parts(sh.seg.payload(slot), CAP) }.to_vec()
+    };
+    let before = payload();
+    // SAFETY: the child commits once and ends with _exit.
+    let pid = unsafe { crate::sys::test_fork() };
+    assert!(pid >= 0);
+    if pid == 0 {
+        // SAFETY: plain syscall; a child stuck on a lock its parent held dies of SIGALRM.
+        unsafe { libc::alarm(60) };
+        let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let refused = w.commit_len(8) == Published::NotPublisher;
+            i32::from(!refused) + 2 * i32::from(payload() != before)
+        }))
+        .unwrap_or(101);
+        // SAFETY: ends the child without the parent's destructors.
+        unsafe { libc::_exit(code) };
+    }
+    let mut status = 0;
+    // SAFETY: reaps our own child.
+    assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, 0) }, pid);
+    assert!(
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        "the child's commit: {status:#x} (1: not refused, 2: the slot was written, 3: both, 101: a panic)"
+    );
+    assert_eq!(w.commit_len(8), Published::Ok);
+}
