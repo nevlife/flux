@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use flux_core::{
     Alloc, Channel, DType, Error, Frame, FrameMeta, Growth, ImageSlots, Loan, Mapped, MemoryPolicy,
-    Published, PublisherConfig, PublisherWatch, QoS, ReleaseMode, signpost_name,
+    PiGuard, PiMutex, Published, PublisherConfig, PublisherWatch, QoS, ReleaseMode, signpost_name,
 };
 
 use crate::gpu::{flux_stream, stream_of};
@@ -24,6 +24,12 @@ pub struct flux_channel {
     ch: UnsafeCell<Channel>,
     /// Set while a call holds the channel, so a second thread is refused instead of let in.
     busy: AtomicBool,
+    /// A publisher's concurrent publish: a second thread waits for `turn` instead.
+    wait: AtomicBool,
+    turn: PiMutex<()>,
+    /// The fork generation the handle was made in: a forked child's copy of `turn` may be held
+    /// by a thread that did not come along.
+    born: u32,
 }
 
 pub const FLUX_MEMORY_DEFAULT: i32 = 0;
@@ -174,6 +180,8 @@ const _: () = {
 struct Held<'a> {
     ch: &'a mut Channel,
     busy: &'a AtomicBool,
+    /// The turn, when the call waited for it and did not set `busy`.
+    turn: Option<PiGuard<'a, ()>>,
 }
 
 impl Deref for Held<'_> {
@@ -191,14 +199,27 @@ impl DerefMut for Held<'_> {
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
-        self.busy.store(false, Ordering::Release); // order: ffi_busy
+        match self.turn.take() {
+            None => self.busy.store(false, Ordering::Release), // order: ffi_busy
+            Some(turn) => {
+                drop(turn);
+                // After the turn: a release runs a binding's code, which may call this handle or
+                // wait for a lock (the GIL) that a thread waiting for the turn holds.
+                flux_core::release_kept();
+            }
+        }
     }
 }
 
-/// None while another thread is in a call on the same handle.
+/// None while another thread is in a call on the same handle, unless the handle waits for it.
 unsafe fn hold<'a>(p: *mut flux_channel) -> Option<Held<'a>> {
     // SAFETY: the caller passes a live handle.
     let h = unsafe { &*p };
+    if h.wait.load(Ordering::Relaxed)
+        && let Some(held) = wait_for(h)
+    {
+        return Some(held);
+    }
     // order: ffi_busy
     if h.busy.swap(true, Ordering::Acquire) {
         return None;
@@ -207,6 +228,49 @@ unsafe fn hold<'a>(p: *mut flux_channel) -> Option<Held<'a>> {
         // SAFETY: busy was clear, so no other call holds the channel.
         ch: unsafe { &mut *h.ch.get() },
         busy: &h.busy,
+        turn: None,
+    })
+}
+
+/// A getter's view of the channel: with the turn, when the handle's calls wait for it.
+struct Peek<'a> {
+    ch: &'a Channel,
+    _turn: Option<PiGuard<'a, ()>>,
+}
+
+impl Deref for Peek<'_> {
+    type Target = Channel;
+    fn deref(&self) -> &Channel {
+        self.ch
+    }
+}
+
+unsafe fn peek<'a>(p: *const flux_channel) -> Peek<'a> {
+    // SAFETY: the caller passes a live handle.
+    let h = unsafe { &*p };
+    let waits = h.wait.load(Ordering::Relaxed) && h.born == flux_core::fork_generation();
+    let turn = waits.then(|| h.turn.lock());
+    Peek {
+        // SAFETY: readers race a holder only on the counters, and none with the turn.
+        ch: unsafe { &*h.ch.get() },
+        _turn: turn,
+    }
+}
+
+/// Waits for the calls of other threads on the handle, with priority inheritance. None in a
+/// forked child, whose handle is refused as before.
+#[inline(never)]
+fn wait_for(h: &flux_channel) -> Option<Held<'_>> {
+    if h.born != flux_core::fork_generation() {
+        return None;
+    }
+    let turn = h.turn.lock();
+    flux_core::keep_releases();
+    Some(Held {
+        // SAFETY: the turn is held, so no other call holds the channel.
+        ch: unsafe { &mut *h.ch.get() },
+        busy: &h.busy,
+        turn: Some(turn),
     })
 }
 
@@ -287,6 +351,9 @@ fn boxed(ch: Channel) -> *mut flux_channel {
     Box::into_raw(Box::new(flux_channel {
         ch: UnsafeCell::new(ch),
         busy: AtomicBool::new(false),
+        wait: AtomicBool::new(false),
+        turn: PiMutex::new(()),
+        born: flux_core::fork_generation(),
     }))
 }
 
@@ -713,10 +780,25 @@ pub unsafe extern "C" fn flux_channel_loan(
     ch: *mut flux_channel,
     out: *mut flux_loan,
 ) -> flux_published {
+    // SAFETY: valid loan storage.
+    let slot = unsafe { loan(out) };
+    slot.put(None);
     // SAFETY: valid handle.
-    let size = u64::from(unsafe { chan_ref(ch) }.slot_size());
-    // SAFETY: valid handle and loan storage.
-    unsafe { flux_channel_loan_typed(ch, FLUX_DTYPE_U8, &raw const size, 1, out) }
+    let Some(mut ch) = (unsafe { hold(ch) }) else {
+        return flux_published::FLUX_PUBLISHED_IN_USE;
+    };
+    let size = u64::from(ch.slot_size());
+    lend(&mut ch, slot, DType::U8, &[size])
+}
+
+fn lend(ch: &mut Channel, slot: &mut LoanCell, dt: DType, shape: &[u64]) -> flux_published {
+    match ch.try_loan_typed(dt, shape) {
+        Ok(w) => {
+            slot.put(Some(w));
+            flux_published::FLUX_PUBLISHED_OK
+        }
+        Err(p) => p.into(),
+    }
 }
 
 /// The shape is checked at commit.
@@ -740,13 +822,7 @@ pub unsafe extern "C" fn flux_channel_loan_typed(
     };
     // SAFETY: ndim readable dims.
     let sh = unsafe { shape(shape_, ndim) };
-    match ch.try_loan_typed(dt, sh) {
-        Ok(w) => {
-            slot.put(Some(w));
-            flux_published::FLUX_PUBLISHED_OK
-        }
-        Err(p) => p.into(),
-    }
+    lend(&mut ch, slot, dt, sh)
 }
 
 #[unsafe(no_mangle)]
@@ -1059,13 +1135,14 @@ pub unsafe extern "C" fn flux_channel_set_qos(ch: *mut flux_channel, q: flux_qos
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_channel_qos(ch: *const flux_channel) -> flux_qos {
     // SAFETY: valid handle.
-    qos_to_c(*unsafe { chan_ref(ch) }.qos())
+    qos_to_c(*unsafe { peek(ch) }.qos())
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_channel_refused(ch: *const flux_channel) -> flux_refused {
     // SAFETY: valid handle.
-    let r = unsafe { chan_ref(ch) }.refused();
+    let ch = unsafe { peek(ch) };
+    let r = ch.refused();
     flux_refused {
         max_borrow: r.max_borrow,
         no_reader: r.no_reader,
@@ -1079,13 +1156,13 @@ pub unsafe extern "C" fn flux_channel_refused(ch: *const flux_channel) -> flux_r
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_channel_fence_failed(ch: *const flux_channel) -> u64 {
     // SAFETY: valid handle.
-    unsafe { chan_ref(ch) }.fence_failed()
+    unsafe { peek(ch) }.fence_failed()
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_channel_fence_wait(ch: *const flux_channel) -> flux_fence_wait {
     // SAFETY: valid handle.
-    let w = unsafe { chan_ref(ch) }.fence_wait();
+    let w = unsafe { peek(ch) }.fence_wait();
     flux_fence_wait {
         commit_ns: w.commit_ns,
         commit_waits: w.commit_waits,
@@ -1100,7 +1177,7 @@ pub unsafe extern "C" fn flux_channel_fence_wait(ch: *const flux_channel) -> flu
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_channel_set_fence_timeout(ch: *const flux_channel, ns: u64) {
     // SAFETY: valid handle.
-    unsafe { chan_ref(ch) }.set_fence_timeout(ns);
+    unsafe { peek(ch) }.set_fence_timeout(ns);
 }
 
 /// With `on`, a commit inside a flux executor's callback is published when the callback returns.
@@ -1115,6 +1192,29 @@ pub unsafe extern "C" fn flux_channel_set_commit_after_callback(
     };
     ch.set_commit_after_callback(on);
     flux_status::FLUX_OK
+}
+
+// With `on`, a call on this publisher that meets another thread's waits for it, with priority
+// inheritance, and loans may be committed on two threads at once. A publish holds the handle
+// while it copies, a blocking take while it waits. Set before another thread uses the handle.
+// Not a doc comment: flux.h is at its comment budget, and docs/api.md says this.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_channel_set_concurrent_publish(
+    ch: *mut flux_channel,
+    on: bool,
+) -> flux_status {
+    // SAFETY: valid handle.
+    let Some(mut held) = (unsafe { hold(ch) }) else {
+        return in_use();
+    };
+    let set = held.set_concurrent_publish(on);
+    // Before the flag: a call that reads it set must not find this one still in the channel.
+    drop(held);
+    if set.is_ok() {
+        // SAFETY: valid handle.
+        unsafe { &*ch }.wait.store(on, Ordering::Relaxed);
+    }
+    status(set)
 }
 
 pub const FLUX_RELEASE_WAIT: i32 = 0;
@@ -1136,7 +1236,7 @@ pub unsafe extern "C" fn flux_channel_set_release_mode(
         }
     };
     // SAFETY: valid handle.
-    unsafe { chan_ref(ch) }.set_release_mode(mode);
+    unsafe { peek(ch) }.set_release_mode(mode);
     flux_status::FLUX_OK
 }
 
@@ -1177,51 +1277,51 @@ pub unsafe extern "C" fn flux_frame_before(v: *const flux_frame, s: *const flux_
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_channel_device_backed(ch: *const flux_channel) -> bool {
     // SAFETY: valid handle.
-    unsafe { chan_ref(ch) }.device_backed()
+    unsafe { peek(ch) }.device_backed()
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_channel_ready(ch: *const flux_channel) -> bool {
     // SAFETY: valid handle.
-    unsafe { chan_ref(ch) }.ready()
+    unsafe { peek(ch) }.ready()
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_channel_can_borrow(ch: *const flux_channel) -> bool {
     // SAFETY: valid handle.
-    unsafe { chan_ref(ch) }.can_borrow()
+    unsafe { peek(ch) }.can_borrow()
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_channel_lost(ch: *const flux_channel) -> u64 {
     // SAFETY: valid handle.
-    unsafe { chan_ref(ch) }.lost()
+    unsafe { peek(ch) }.lost()
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_channel_dropped(ch: *const flux_channel) -> u64 {
     // SAFETY: valid handle.
-    unsafe { chan_ref(ch) }.dropped()
+    unsafe { peek(ch) }.dropped()
 }
 
 /// Live subscriber processes of a publisher's channel; 0 on a subscriber's channel.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_channel_subscriber_count(ch: *const flux_channel) -> u32 {
     // SAFETY: valid handle.
-    unsafe { chan_ref(ch) }.subscriber_count()
+    unsafe { peek(ch) }.subscriber_count()
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_channel_attach_generation(ch: *const flux_channel) -> u32 {
     // SAFETY: valid handle.
-    unsafe { chan_ref(ch) }.attach_generation()
+    unsafe { peek(ch) }.attach_generation()
 }
 
 /// How often a subscriber followed its publisher to larger slots; frames not taken count in lost.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_channel_resizes(ch: *const flux_channel) -> u64 {
     // SAFETY: valid handle.
-    unsafe { chan_ref(ch) }.resizes()
+    unsafe { peek(ch) }.resizes()
 }
 
 /// Why takes find nothing until the publisher restarts: it refused us, or a slot missed our policy.
@@ -1238,55 +1338,55 @@ pub unsafe extern "C" fn flux_channel_attach_status(ch: *mut flux_channel) -> fl
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_channel_refused_epoch(ch: *const flux_channel) -> u32 {
     // SAFETY: valid handle.
-    unsafe { chan_ref(ch) }.refused_epoch()
+    unsafe { peek(ch) }.refused_epoch()
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_channel_orphaned(ch: *const flux_channel) -> bool {
     // SAFETY: valid handle.
-    unsafe { chan_ref(ch) }.orphaned()
+    unsafe { peek(ch) }.orphaned()
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_channel_inherited(ch: *const flux_channel) -> bool {
     // SAFETY: valid handle.
-    unsafe { chan_ref(ch) }.inherited()
+    unsafe { peek(ch) }.inherited()
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_channel_slot_size(ch: *const flux_channel) -> u32 {
     // SAFETY: valid handle.
-    unsafe { chan_ref(ch) }.slot_size()
+    unsafe { peek(ch) }.slot_size()
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_channel_slot_count(ch: *const flux_channel) -> u32 {
     // SAFETY: valid handle.
-    unsafe { chan_ref(ch) }.slot_count()
+    unsafe { peek(ch) }.slot_count()
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_channel_aux_size(ch: *const flux_channel) -> u32 {
     // SAFETY: valid handle.
-    unsafe { chan_ref(ch) }.aux_size()
+    unsafe { peek(ch) }.aux_size()
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_channel_payload_readonly(ch: *const flux_channel) -> bool {
     // SAFETY: valid handle.
-    unsafe { chan_ref(ch) }.payload_readonly()
+    unsafe { peek(ch) }.payload_readonly()
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_channel_pages_committed(ch: *const flux_channel) -> bool {
     // SAFETY: valid handle.
-    unsafe { chan_ref(ch) }.pages_committed()
+    unsafe { peek(ch) }.pages_committed()
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_channel_pages_locked(ch: *const flux_channel) -> bool {
     // SAFETY: valid handle.
-    unsafe { chan_ref(ch) }.pages_locked()
+    unsafe { peek(ch) }.pages_locked()
 }
 
 /// Where each generated type's `header.stamp` sits, by fingerprint: the generated code registers

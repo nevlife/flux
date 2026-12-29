@@ -503,6 +503,53 @@ def test_take_blocking_is_none_at_once_while_max_borrow_views_are_held(node):
     del held
 
 
+def test_two_threads_publish_on_one_publisher_and_neither_is_refused(node):
+    """As C++ TwoThreadsPublishOnOnePublisherAndNeitherIsRefused: with concurrent_publish a call
+    that meets another thread's waits for it, and every frame arrives, each thread's in the order
+    it sent them. A publish copies without the GIL, which is where the other thread's call meets
+    it."""
+    each, size = 6, 1 << 18
+    pub = flux.Publisher(
+        node, topic("concurrent"), slot_size=size, slot_count=16, concurrent_publish=True
+    )
+    sub = flux.Subscription(node, topic("concurrent"), qos=flux.QoS(depth=16))
+    assert sub.take() is None
+    refused = []
+
+    def send(thread, start):
+        frame = np.zeros(size, np.uint8)
+        frame[0] = thread
+        start.wait()
+        for n in range(each):
+            if n % 2 == 0:
+                frame[1] = n
+                sent = pub.publish(frame)
+            else:
+                loan = pub.loan()
+                if loan is None:
+                    refused.append((thread, n, None))
+                    continue
+                loan.array[:2] = (thread, n)
+                sent = loan.commit(nbytes=2)
+            if sent != flux.Published.OK:
+                refused.append((thread, n, sent))
+
+    for _ in range(30):
+        start = threading.Barrier(2)
+        threads = [threading.Thread(target=send, args=(t, start)) for t in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        got = {0: [], 1: []}
+        while (frame := sub.take()) is not None:
+            got[int(frame.array[0])].append(int(frame.array[1]))
+            del frame
+        assert not refused
+        assert got == {0: list(range(each)), 1: list(range(each))}
+    assert sub.lost == 0
+
+
 def test_lost_counts_over_the_subscriptions_life(node):
     pub = flux.Publisher(node, topic("lost"), **SMALL)
     sub = flux.Subscription(node, topic("lost"), qos=flux.QoS(depth=1))

@@ -3,9 +3,9 @@
  * one's accessors give NULL/0. A frame keeps its mapping past the channel handle; a commit empties
  * its loan. timeout_ns < 0 waits forever. flux_last_error() is per thread. Callbacks must not
  * unwind. One call at a time per channel: others get *_IN_USE; getters are unchecked, must not
- * overlap; commits may. A struct with a `size` first is read up to that size. flux_watch_*,
- * _open_watched, _stamp_offset*, _layout_register, _arena_scope_*, flux_callback_*, flux_join_*,
- * _frame_trace_channel and _refused_epoch serve flux's own bindings, not a stable API. */
+ * overlap; a commit may, not another (all wait after _set_concurrent_publish). A struct with a
+ * `size` first is read up to it. flux_watch_*, _open_watched, _stamp_offset*, _layout_register,
+ * _arena_scope_*, flux_callback_*, flux_join_*, _frame_trace_channel, _refused_epoch: not stable. */
 
 #ifndef FLUX_H
 #define FLUX_H
@@ -580,6 +580,8 @@ void flux_channel_set_fence_timeout(const struct flux_channel *ch, uint64_t ns);
 
 // With `on`, a commit inside a flux executor's callback is published when the callback returns.
 flux_status flux_channel_set_commit_after_callback(struct flux_channel *ch, bool on);
+
+flux_status flux_channel_set_concurrent_publish(struct flux_channel *ch, bool on);
 
 // `FLUX_RELEASE_DEFERRED`: a release returns at once; its slot goes back once the device is done.
 flux_status flux_channel_set_release_mode(const struct flux_channel *ch, int32_t mode);

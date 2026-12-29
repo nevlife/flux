@@ -179,6 +179,8 @@ impl Channel {
             taken
         };
         let _ = sh.grow.set(Arc::clone(g));
+        let concurrent = self.sh.concurrent.load(Ordering::Relaxed);
+        sh.concurrent.store(concurrent, Ordering::Relaxed);
         // The new segment holds the signpost too; the old one lets go, or a loan still out on it
         // would keep the publisher lock after this publisher is gone.
         if let Some(map) = self.sh.seg.signpost.lock().take() {
@@ -241,6 +243,20 @@ mod tests {
     /// Publishes `frame` until the publisher has moved to slots it fits in.
     fn publish_soon(p: &mut Channel, frame: &[u8]) -> bool {
         soon(|| p.publish(frame) == Published::Ok)
+    }
+
+    /// The channel a publisher moves to takes turns at its commits as the one it left did.
+    #[test]
+    fn a_publisher_that_moved_to_larger_slots_keeps_its_concurrent_publish() {
+        let n = name("grow_concurrent");
+        let mut p = publisher(&n, 0, Growth::PowerOfTwo);
+        p.set_concurrent_publish(true).unwrap();
+        let old = Arc::clone(&p.sh);
+        let big = vec![7u8; 5 * MIB];
+        assert_eq!(p.publish(&big), Published::TooLarge);
+        assert!(publish_soon(&mut p, &big));
+        assert!(!Arc::ptr_eq(&old, &p.sh));
+        assert!(p.sh.concurrent.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     /// The frame past the slot is refused; the publisher then moves to the next power of two and

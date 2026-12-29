@@ -700,8 +700,9 @@ private:
 };
 
 // One call at a time: a publish, loan, take or qos() that meets another thread's call is refused
-// with Published::InUse, an empty result or Error. A moved-from channel is empty: publish gives
-// InvalidArgument, loan and take an empty result, the getters 0.
+// with Published::InUse, an empty result or Error, or waits after set_concurrent_publish(). A
+// moved-from channel is empty: publish gives InvalidArgument, loan and take an empty result, the
+// getters 0.
 class Channel
 {
 public:
@@ -918,6 +919,8 @@ public:
   {
     check(flux_channel_set_commit_after_callback(ch_, on));
   }
+  // A call that meets another thread's waits for it, and loans may be committed on two threads.
+  void set_concurrent_publish(bool on) { check(flux_channel_set_concurrent_publish(ch_, on)); }
   [[nodiscard]] auto device_backed() const noexcept -> bool
   {
     return ch_ && flux_channel_device_backed(ch_);

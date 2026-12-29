@@ -57,8 +57,9 @@ PYTHON=~/venvs/flux-docs/bin/python src/flux/scripts/build_docs.sh
 - `flux_watch_*`, `flux_channel_open_watched`, `flux_stamp_offset*`, `flux_layout_register`, `flux_arena_scope_*`, `flux_frame_trace_channel`, `flux_channel_refused_epoch`, `flux_callback_*`, `flux_join_*`은 flux의 바인딩과 생성 코드가 쓰는 함수다. 안정된 API로 약속하지 않는다.
 - `flux_executor_new`는 `futex_waitv`가 없는 Linux 5.16 미만 커널과, seccomp가 그 호출을 막은 곳에서 `FLUX_UNSUPPORTED`를 반환한다([concepts.md](concepts.md#메모리와-컨테이너)).
 - 오류는 `flux_status` 반환값과 스레드별 `flux_last_error()`로 알린다. 예외와 panic은 C ABI 경계를 넘지 않는다.
-- 채널 하나에서 발행, loan, take, QoS 설정은 한 번에 한 호출만 실행된다. 겹친 호출은 `*_IN_USE`를 받는다. commit은 겹쳐도 된다.
+- 채널 하나에서 발행, loan, take, QoS 설정은 한 번에 한 호출만 실행된다. 겹친 호출은 `*_IN_USE`를 받는다. commit은 이 호출들과 겹쳐도 되지만, 한 발행자의 commit 둘은 겹치지 않게 호출한다.
 - 접근자는 이 검사를 하지 않으므로, 같은 채널의 다른 호출과 겹치지 않게 호출한다.
+- `flux_channel_set_concurrent_publish(ch, true)`를 호출한 발행자에는 위의 세 제약이 없다. 겹친 호출과 접근자는 먼저 온 호출의 반환 시까지 기다리고, 겹친 commit은 차례로 발행된다([concepts.md](concepts.md#스레드)). 다른 스레드가 그 핸들을 사용하기 전에 호출한다. 구독자의 핸들에서는 `FLUX_INVALID_ARGUMENT`를 반환한다. `flux_channel_new`의 핸들처럼 take도 하는 핸들에서는 `flux_channel_take_blocking`이 기다리는 동안 다른 호출이 기다린다.
 
 ## trace
 

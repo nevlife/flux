@@ -43,7 +43,7 @@ flux.create_publisher(node, topic, *, fingerprint=flux.NO_SCHEMA, slot_size=0, s
                       max_slot_size=0, max_slot_count=0,
                       alloc_on_subscriber=False, image_slots="auto", image_encoding="",
                       image_width=0, image_height=0, growth="power_of_two",
-                      commit_after_callback=False)
+                      commit_after_callback=False, concurrent_publish=False)
 ```
 
 - `node`와 `topic`은 C++ `flux::create_publisher`의 앞 두 인자와 같다. 그 뒤의 인자는 이름으로만 받는다. `fence_timeout`, `mirror_to_ros`, `mirror_qos`는 C++에서 생성한 뒤 호출하는 `set_fence_timeout()`, `mirror_to_ros(qos)`에 해당하고, `fingerprint`와 이 셋 말고는 C++ `PublisherOptions`의 필드와 이름이 같다. C++가 enum으로 받는 값(`alloc`, `growth`, `device`, `memory`, `image_slots`, `image_encoding`)은 문자열로 받는다. `flux.Publisher(node, topic, ...)` 생성자도 같은 인자를 받는다.
@@ -56,6 +56,7 @@ flux.create_publisher(node, topic, *, fingerprint=flux.NO_SCHEMA, slot_size=0, s
 - `stream`은 직접 만든 CUDA 스트림을 담은 `flux.Stream`이고, `device`보다 우선한다. `None`이면 `device`를 따른다. 구독에서도 같다([gpu.md](gpu.md#python)).
 - `growth`는 `"power_of_two"`, `"best_fit"`, `"static"` 중 하나이고 뜻은 C++ `flux::Growth`와 같다([concepts.md](concepts.md#발행자와-슬롯)).
 - `commit_after_callback=True`이면 flux 구독과 `Join`의 콜백 안에서 한 발행을 그 콜백이 반환할 때 발행한다. 뜻은 C++와 같다([cpp.md](cpp.md#콜백이-끝난-뒤-발행)). rclpy가 실행하는 콜백(타이머, ROS 구독)은 flux가 범위를 열지 않으므로, `flux.callback_scope`로 연다.
+- `concurrent_publish=True`이면 여러 스레드가 한 발행자에서 동시에 발행 가능하다. 뜻은 C++와 같다([concepts.md](concepts.md#스레드)). `publish()`는 GIL 없이 복사하므로, 비활성화 상태에서는 그동안 다른 스레드가 한 `publish()`가 `Published.IN_USE`를, `loan()`이 `None`을 반환한다.
 
 ```python
 @flux.callback_scope

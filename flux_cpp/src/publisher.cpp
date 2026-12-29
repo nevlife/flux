@@ -161,6 +161,9 @@ Publisher::Publisher(
   if (options.commit_after_callback) {
     ch_.set_commit_after_callback(true);
   }
+  if (options.concurrent_publish) {
+    ch_.set_concurrent_publish(true);
+  }
   detail::trace_endpoint(this, node, topic_, signpost_, fingerprint, true);
 }
 

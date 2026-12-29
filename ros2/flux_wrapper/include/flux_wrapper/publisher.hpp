@@ -12,6 +12,7 @@
 #include <flux/publisher.hpp>
 #endif
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -118,9 +119,34 @@ struct PublisherOptions
   std::uint32_t decimation_stride = 10;  // Decimation::Stride keeps every n-th point
 };
 
+namespace detail
+{
+// Whether a failure was logged yet. Two threads may fail at once, and the publisher may be moved.
+class Once
+{
+public:
+  Once() = default;
+  Once(Once && o) noexcept : done_(o.done_.load()) {}
+  auto operator=(Once && o) noexcept -> Once &
+  {
+    done_.store(o.done_.load());
+    return *this;
+  }
+  Once(const Once &) = delete;
+  auto operator=(const Once &) -> Once & = delete;
+  ~Once() = default;
+  // True for the one caller that is first.
+  auto first() noexcept -> bool { return !done_.exchange(true); }
+
+private:
+  std::atomic<bool> done_{false};
+};
+}  // namespace detail
+
 // One topic over flux or over ROS, chosen once per process by use_flux(). Writing a message is
-// the same on both paths: loan(), fill the Loan, publish(). One thread at a time. A build with
-// flux needs the adapter of MsgT (detail::Adapter).
+// the same on both paths: loan(), fill the Loan, publish(). Threads may loan and publish at once,
+// as on an rclcpp publisher; a Device::Cuda publisher on the ROS path takes one thread at a time,
+// for its one staging buffer. A build with flux needs the adapter of MsgT (detail::Adapter).
 template <class MsgT>
 class Publisher
 {
@@ -158,14 +184,14 @@ public:
   }
 
   // Starts, changes or stops <topic>/compressed (PublisherOptions::compressed). One thread at a
-  // time, as publish().
+  // time.
   template <class M = MsgT, std::enable_if_t<std::is_same_v<M, sensor_msgs::msg::Image>, int> = 0>
   void set_compressed(Compressed mode);
   // From the next image on; 1 to 100.
   template <class M = MsgT, std::enable_if_t<std::is_same_v<M, sensor_msgs::msg::Image>, int> = 0>
   void set_jpeg_quality(int quality);
   // Starts, changes or stops <topic>/decimated (PublisherOptions::decimated), with the method and
-  // sizes the publisher was made with. One thread at a time, as publish().
+  // sizes the publisher was made with. One thread at a time.
   template <
     class M = MsgT, std::enable_if_t<std::is_same_v<M, sensor_msgs::msg::PointCloud2>, int> = 0>
   void set_decimated(Decimated mode);
@@ -200,6 +226,8 @@ private:
                  : options.growth == Growth::Static ? flux::Growth::Static
                                                     : flux::Growth::PowerOfTwo;
       o.alloc_on_subscriber = options.alloc_on_subscriber;
+      // As an rclcpp publisher: threads may loan and publish at once.
+      o.concurrent_publish = true;
       o.image_slots = options.image_slots == ImageSlots::On    ? flux::ImageSlots::On
                       : options.image_slots == ImageSlots::Off ? flux::ImageSlots::Off
                                                                : flux::ImageSlots::Auto;
@@ -382,8 +410,7 @@ private:
 #if defined(USE_FLUX_ENABLED) || defined(FLUX_WRAPPER_CUDA)
   void device_error(const char * what)
   {
-    if (!device_logged_) {
-      device_logged_ = true;
+    if (device_logged_.first()) {
       RCLCPP_ERROR(logger_, "Device::Cuda publish failed: %s; later failures are not logged", what);
     }
   }
@@ -424,10 +451,9 @@ private:
   void overflow(
     const detail::AuxOverflow & o, const char * on, const char * where, std::uint32_t size)
   {
-    if (over_logged_) {
+    if (!over_logged_.first()) {
       return;
     }
-    over_logged_ = true;
     std::string stamp;
     if constexpr (detail::kRootHeader<MsgT>) {
       const std::string ns = std::to_string(o.nanosec);
@@ -487,16 +513,14 @@ private:
 
   auto report(flux::Published p) -> PublishResult
   {
-    if (p == flux::Published::TooLarge && !fault_logged_) {
-      fault_logged_ = true;
+    if (p == flux::Published::TooLarge && fault_logged_.first()) {
       // TooLarge is also an arena that refused a block; flux core logs that cause on its own line.
       RCLCPP_ERROR(
         logger_,
         "flux publish on %s failed: too large for the slot (%u bytes) or the arena (a refused "
         "arena block is logged before this line); later failures are not logged",
         flux_->topic_name().c_str(), flux_->slot_size());
-    } else if (flux::faulted(p) && !fault_logged_) {
-      fault_logged_ = true;
+    } else if (flux::faulted(p) && fault_logged_.first()) {
       RCLCPP_ERROR(
         logger_, "flux publish on %s failed: %s (slot %u bytes); later failures are not logged",
         flux_->topic_name().c_str(), flux::to_string(p), flux_->slot_size());
@@ -523,15 +547,15 @@ private:
   }
 
   std::unique_ptr<flux::Publisher> flux_;
-  bool fault_logged_ = false;
-  bool over_logged_ = false;
+  detail::Once fault_logged_;
+  detail::Once over_logged_;
 #endif
 #ifdef FLUX_WRAPPER_CUDA
   std::unique_ptr<detail::DeviceStaging> staging_;
   bool requested_cuda_ = false;
 #endif
 #if defined(USE_FLUX_ENABLED) || defined(FLUX_WRAPPER_CUDA)
-  bool device_logged_ = false;
+  detail::Once device_logged_;
 #endif
   bool device_ = false;
   rclcpp::Logger logger_;

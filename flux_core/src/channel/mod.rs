@@ -48,6 +48,7 @@ use crate::trace::{self, event};
 pub use loan::{Heap, Loan};
 use loan::{fence_failed, fits, meta_from};
 pub(crate) use shared::{ChannelShared, Owned, Waiter};
+pub use shared::{keep_releases, release_kept};
 pub use view::{Frame, GpuBlock, GpuHeap};
 
 const MAX_RETRIES: u32 = 64;
@@ -683,6 +684,14 @@ impl Channel {
         self.after_callback = on;
     }
 
+    /// Commits of this publisher may come from two threads at once: a loan committed on one
+    /// while another loan is committed, or a frame published, on another. Each waits for the one
+    /// before it, with priority inheritance, and the frames go out in the order of their tickets.
+    /// Off, the default, such commits can leave a frame untaken. Set before the loans are shared.
+    pub fn set_concurrent_publish(&mut self, on: bool) -> Result<()> {
+        self.sh.set_concurrent(on)
+    }
+
     /// Publishes the claimed slot `s`, or holds it for the callback's end.
     #[allow(
         clippy::inline_always,
@@ -1078,9 +1087,9 @@ impl Channel {
 
     /// Nothing past `latest`: a ticket ahead of it is a commit in flight, and the one before it
     /// may not be visible yet.
-    // shortcut: two commits overlapping on two threads can move `latest` past a ticket not yet
-    // in its slot, and the take passes over that frame, counted in `lost`; until `finish_commit`
-    // keeps `latest` behind a pending ticket.
+    // Two commits overlapping on two threads can move `latest` past a ticket not yet in its
+    // slot, and the take passes over that frame, counted in `lost`: a publisher whose commits
+    // overlap sets `set_concurrent_publish`, which keeps `latest` behind a pending ticket.
     #[inline(never)]
     fn oldest_in_slots(&self, latest: u64) -> Option<(u32, u64)> {
         let seg = &self.sh.seg;

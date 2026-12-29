@@ -595,6 +595,58 @@ TEST_F(WrapperTest, ImageThroughALoan)
   EXPECT_EQ(got->data, (std::vector<std::uint8_t>{1, 2, 3, 4, 5, 6}));
 }
 
+// As on an rclcpp publisher, two threads loan and publish on one publisher at once and every
+// message goes out, on both paths. As Python's test_two_threads_publish_on_one_publisher.
+TEST_F(WrapperTest, TwoThreadsPublishOnOnePublisher)
+{
+  constexpr int kEach = 2000;
+  flux_wrapper::Publisher<Image> pub(*node_, "two_threads", rclcpp::QoS(4));
+  std::atomic<int> ready{0};
+  std::atomic<bool> go{false};
+  std::atomic<int> failed{0};
+  const auto send = [&](std::uint8_t thread) {
+    Image msg;
+    msg.height = 1;
+    msg.width = 2;
+    msg.step = 2;
+    msg.encoding = "mono8";
+    msg.data = {thread, 0};
+    ++ready;
+    while (!go) {
+      std::this_thread::yield();
+    }
+    for (int n = 0; n < kEach; ++n) {
+      if (n % 2 == 0) {
+        failed += !pub.publish(msg);
+        continue;
+      }
+      auto loan = pub.loan();
+      if (!loan) {
+        ++failed;
+        continue;
+      }
+      loan.set_height(1);
+      loan.set_width(2);
+      loan.set_step(2);
+      loan.set_encoding("mono8");
+      const auto data = loan.alloc_data(2);
+      if (data.size() == 2) {
+        data[0] = thread;
+      }
+      failed += !pub.publish(std::move(loan));
+    }
+  };
+  std::thread a(send, 0);
+  std::thread b(send, 1);
+  while (ready != 2) {
+    std::this_thread::yield();
+  }
+  go = true;
+  a.join();
+  b.join();
+  EXPECT_EQ(failed, 0);
+}
+
 TEST_F(WrapperTest, PointCloudFromARosMessage)
 {
   std::optional<PointCloud2> got;

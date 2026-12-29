@@ -109,7 +109,17 @@ arena는 발행 프로세스마다 하나 있는 공유 메모리다. 생성된 
 - 순차 사용은 호출마다 스레드가 달라도 가능하다(rclcpp, rclpy의 MultiThreadedExecutor).
 - executor가 처리하는 구독에서 직접 `take()`를 호출하면 같은 예외가 발생한다. executor와 사용자가 프레임을 나눠 받게 되기 때문이다.
 - 여러 스레드가 각자 모든 프레임을 받으려면 스레드마다 구독을 만든다.
-- commit은 동시 호출을 거절하지 않지만, 한 발행자의 loan 둘을 두 스레드에서 동시에 commit하지 않는다.
+- commit은 동시 호출을 거절하지 않는다. 한 발행자의 loan 둘을 두 스레드에서 동시에 commit하면 프레임 하나가 구독자에게 전달되지 않을 가능성이 있다. 그렇게 사용하는 발행자는 아래의 동시 발행을 활성화한다.
+
+발행자의 동시 발행(C++ `PublisherOptions::concurrent_publish`, Python `concurrent_publish=True`, C `flux_channel_set_concurrent_publish`)을 활성화하면 여러 스레드가 한 발행자에서 `publish()`, `loan()`, `commit()`을 동시에 호출 가능하다. 기본값은 비활성화다.
+
+- 다른 스레드의 호출과 겹친 호출은 `InUse`나 빈 loan을 반환하지 않고, 먼저 온 호출의 반환 시까지 기다린다. 기다리는 스레드의 우선순위는 먼저 온 스레드에 상속된다.
+- 프레임은 commit한 순서대로 발행된다.
+- `publish()`는 슬롯에 복사하는 동안 다른 스레드의 호출을 기다리게 한다. loan은 채우는 동안 기다리게 하지 않으므로, 큰 프레임을 여러 스레드에서 발행하는 경우 loan을 사용한다.
+- 발행자의 접근자(`slot_size()`, `subscriber_count()` 등)도 다른 스레드의 호출의 반환 시까지 기다린다.
+- 활성화한 발행자는 호출마다 lock을 획득한다. 스레드 하나로 발행하는 발행자는 활성화하지 않는다.
+- fork한 자식 프로세스에서는 활성화 여부와 관계없이 상속받은 발행자의 발행이 거절된다([fork](#fork)).
+- `flux_wrapper`의 발행자는 flux 경로에서 항상 활성화한다([ros2_tools.md](ros2_tools.md#발행)).
 
 ## fork
 

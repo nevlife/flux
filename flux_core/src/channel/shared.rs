@@ -6,6 +6,7 @@
     reason = "the slot, reader and wake words; orderings tagged `order:`"
 )]
 
+use std::cell::{Cell, RefCell};
 use std::ffi::{CString, c_void};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -68,6 +69,11 @@ pub struct ChannelShared {
     pub(super) seg: Arc<Segment>,
     pub(super) lease: OnceLock<Arc<ReaderLease>>,
     pub(super) next_ticket: AtomicU64,
+    /// Publisher only: commits may come from two threads at once, and take `commit_turn`.
+    pub(super) concurrent: AtomicBool,
+    /// Held from a commit's ticket to its `latest`, so `latest` never passes a ticket not yet
+    /// in its slot.
+    pub(super) commit_turn: PiMutex<()>,
     pub(super) dropped: AtomicU64,
     pub(super) outstanding: AtomicU32,
     /// An executor whose take was refused for `max_borrow`, poked by the release that unblocks it.
@@ -268,6 +274,8 @@ impl ChannelShared {
             seg,
             lease: OnceLock::new(),
             next_ticket: AtomicU64::new(1),
+            concurrent: AtomicBool::new(false),
+            commit_turn: PiMutex::new(()),
             dropped: AtomicU64::new(0),
             outstanding: AtomicU32::new(0),
             release_waker: PiMutex::new(Weak::new()),
@@ -1124,6 +1132,34 @@ impl ChannelShared {
         reclaimed
     }
 
+    /// A commit's ticket, its index entry and slot ticket, then `latest`: the ticket and the time
+    /// it was given. Under `commit_turn` when commits may overlap.
+    #[allow(
+        clippy::inline_always,
+        reason = "two callers in one function, one of them under the lock; a call would cost every commit"
+    )]
+    #[inline(always)]
+    fn put(&self, s: u32, sl: &SlotHeader) -> (u64, u64) {
+        let ticket = self.next_ticket.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        hook(&AFTER_TICKET);
+        let now = sys::monotonic_ns();
+        sl.publish_ns.store(now, Ordering::Relaxed);
+        self.seg.index_entry(ticket).store(s, Ordering::Relaxed);
+        sl.commit_ticket.store(ticket, Ordering::Release); // order: ticket
+        #[cfg(test)]
+        if let Some(f) = BEFORE_LATEST.take() {
+            f();
+        }
+        // Commits may overlap: a store from the older ticket landing last would hide the newer
+        // frame, since a take reads up to `latest`.
+        let before = self.seg.ctrl().latest.fetch_max(ticket, Ordering::Release); // order: latest
+        if before > ticket {
+            self.overtaken(ticket);
+        }
+        (ticket, now)
+    }
+
     pub(super) fn finish_commit(&self, s: u32, meta: &FrameMeta) {
         let sl = self.seg.slot(s);
         // SAFETY: the slot is claimed, so no reader holds or reads this meta.
@@ -1133,20 +1169,13 @@ impl ChannelShared {
         let stamp = self.stamp(s, meta.nbytes).unwrap_or(0);
         #[cfg(flux_trace_off)]
         let stamp = 0_i64;
-        let ticket = self.next_ticket.fetch_add(1, Ordering::Relaxed);
-        let now = sys::monotonic_ns();
-        sl.publish_ns.store(now, Ordering::Relaxed);
-        self.seg.index_entry(ticket).store(s, Ordering::Relaxed);
-        sl.commit_ticket.store(ticket, Ordering::Release); // order: ticket
-        #[cfg(test)]
-        if let Some(f) = BEFORE_LATEST.take() {
-            f();
-        }
-
+        let (ticket, now) = if self.concurrent.load(Ordering::Relaxed) {
+            let _turn = self.commit_turn.lock();
+            self.put(s, sl)
+        } else {
+            self.put(s, sl)
+        };
         let ctrl = self.seg.ctrl();
-        // Commits may overlap: a store from the older ticket landing last would hide the newer
-        // frame, since a take reads up to `latest`.
-        ctrl.latest.fetch_max(ticket, Ordering::Release); // order: latest
         // Dekkers with wait(): bump, then read waiters; wait announces, then reads the word.
         ctrl.wakeup.fetch_add(1, Ordering::SeqCst); // order: wakeup
         let woke = ctrl.waiters.load(Ordering::SeqCst) > 0 // order: waiters
@@ -1241,6 +1270,31 @@ impl ChannelShared {
     pub(super) fn publish_failed(&self, why: super::Published) {
         crate::dev::failed(format_args!(
             "a publish, loan or commit on '{}' gave {why:?}",
+            self.named()
+        ));
+    }
+
+    /// A publisher's option: a subscriber commits nothing.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn set_concurrent(&self, on: bool) -> Result<()> {
+        if !(self.seg.is_publisher() || self.seg.is_heap()) {
+            return Err(Error::InvalidArgument(
+                "concurrent publish is set on a publisher".into(),
+            ));
+        }
+        self.concurrent.store(on, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Development mode's line for a commit a later one finished before: `latest` was past its
+    /// ticket before the frame was in its slot, and a take in between passed over the frame.
+    #[cold]
+    fn overtaken(&self, ticket: u64) {
+        crate::dev::failed(format_args!(
+            "the commit of ticket {ticket} on '{}' finished after a later one, so a subscriber \
+             may have skipped its frame: two threads commit this publisher's loans at once, \
+             which needs its concurrent publish option",
             self.named()
         ));
     }
@@ -1426,6 +1480,66 @@ pub(crate) fn sweep_orphans() -> bool {
     !freed.is_empty()
 }
 
+type Release = unsafe extern "C" fn(*mut c_void);
+
+thread_local! {
+    /// This thread keeps the releases of adopted memory back, and has some kept.
+    static KEEPING: Cell<bool> = const { Cell::new(false) };
+    static ANY_KEPT: Cell<bool> = const { Cell::new(false) };
+    static KEPT: RefCell<Vec<(Release, *mut c_void)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// From here on this thread, the releases of adopted memory wait for `release_kept`. For a
+/// binding that holds a lock over its call: a release runs a binding's code, which may wait for
+/// that lock, or for one a thread waiting for that lock holds.
+pub fn keep_releases() {
+    KEEPING.set(true);
+}
+
+/// Runs the releases kept back since `keep_releases`; from here on they run at once again.
+pub fn release_kept() {
+    KEEPING.set(false);
+    if ANY_KEPT.replace(false) {
+        run_kept();
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn run_kept() {
+    // Taken out: a release may publish, and keep releases of its own.
+    let Ok(mut kept) = KEPT.try_with(|k| std::mem::take(&mut *k.borrow_mut())) else {
+        return;
+    };
+    for (release, ctx) in kept.drain(..) {
+        // SAFETY: the adopter's contract.
+        unsafe { release(ctx) };
+    }
+    // Back with its room, unless a release kept some meanwhile.
+    let _ = KEPT.try_with(|k| {
+        let mut k = k.borrow_mut();
+        if k.capacity() == 0 {
+            *k = kept;
+        }
+    });
+}
+
+/// Runs a release of adopted memory, or keeps it back for `release_kept`.
+#[cold]
+#[inline(never)]
+fn release_adopted(release: Release, ctx: *mut c_void) {
+    if KEEPING.get()
+        && KEPT
+            .try_with(|k| k.borrow_mut().push((release, ctx)))
+            .is_ok()
+    {
+        ANY_KEPT.set(true);
+        return;
+    }
+    // SAFETY: the adopter's contract.
+    unsafe { release(ctx) };
+}
+
 fn free_all(list: &mut Vec<Owned>) {
     let a = arena::existing();
     for o in list.drain(..) {
@@ -1435,8 +1549,7 @@ fn free_all(list: &mut Vec<Owned>) {
                     a.free(off);
                 }
             }
-            // SAFETY: the adopter's contract.
-            Owned::Adopted(release, ctx, ..) => unsafe { release(ctx) },
+            Owned::Adopted(release, ctx, ..) => release_adopted(release, ctx),
             Owned::Gpu(a, off, _) => a.free(off),
         }
     }
@@ -1481,6 +1594,8 @@ thread_local! {
     /// Runs once on this thread between a commit's ticket and its `latest`, to order two commits.
     pub(super) static BEFORE_LATEST: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
+    /// Runs once on this thread between a commit's ticket and the frame's entry and slot ticket.
+    pub(super) static AFTER_TICKET: Hook = const { std::cell::Cell::new(None) };
     /// Runs once on this thread when a claim first finds a slot held, to let go of one under it.
     pub(super) static CLAIM_HELD: Hook = const { std::cell::Cell::new(None) };
     /// Runs once on this thread between a claim's CAS and its re-check, to borrow under it.

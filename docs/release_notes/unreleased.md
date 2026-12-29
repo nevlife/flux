@@ -67,6 +67,7 @@
 * `flux_bridge`의 relay가 DDS 발행자의 QoS를 그 토픽의 ROS 2 구독자에 맞춘다. 구독자 중 하나라도 reliable을 요청하면 reliable로, transient_local을 요청하면 transient_local로 발행한다. 그래서 기본 QoS(reliable)로 만든 ROS 2 노드도 옵션 없이 받는다. 전에는 언제나 best-effort, volatile이라 Fast DDS와 CycloneDDS에서 그런 노드가 받지 못했다. 더 강한 QoS를 요청하는 구독자가 나타나면 다음 poll에서 relay를 다시 만들고, 구독자가 남아 있는 동안에는 QoS를 낮추지 않는다. transient_local relay는 flux 발행자의 링에 남은 최근 프레임부터 중계하므로, relay가 생기기 전에 한 번 발행한 프레임(지도 등)도 나중에 들어온 transient_local 구독자가 받는다. QoS는 `--qos-reliability {auto,best_effort,reliable}`, `--qos-durability {auto,volatile,transient_local}`(기본 `auto`), `--qos-depth N`(1부터 1000, 기본 1)으로 정한다([ros2_tools.md](../ros2_tools.md#dds-qos))
 * 일이 없는 executor 스레드가 100 ms마다 깨지 않는다. C++ `flux::Executor`와 `PartitionedExecutor`의 그룹 스레드는 spin 중에 더한 노드, 그룹, 엔티티를 rclcpp가 알릴 때 바로 찾는다(전에는 100 ms 안). 취소했다가 `reset()`한 ROS timer도 바로 실행된다. 붙은 flux 구독이 있는 스레드는 발행자 재시작을 보려고 여전히 100 ms마다 깬다. Python `PartitionedExecutor`의 노드 스레드와 flux 스레드도 깨지 않고, rclpy 노드를 넣은 `flux.Executor`는 1초마다 깬다. 발행자가 한 번도 없었던 구독이 다른 layout의 발행자를 찾는 간격은 1초다(전에는 100 ms)
 * 생성된 Python `frame_to_msg()`가 숫자 배열 필드를 한 번만 복사한다. 전에는 세 번 복사했다. 9.2 MB `sensor_msgs/Image`의 변환 시간이 약 1/3이 되었다
+* 발행자의 동시 발행: C++ `PublisherOptions::concurrent_publish`, Python `Publisher(concurrent_publish=True)`, C `flux_channel_set_concurrent_publish`를 활성화하면 여러 스레드가 한 발행자에서 동시에 발행, loan, commit한다. 겹친 호출은 `InUse` 대신 우선순위 상속으로 기다리고, 프레임은 commit한 순서대로 발행된다. 비활성화한 발행자에서 나중에 시작한 commit이 먼저 끝나면 개발 모드가 알린다([concepts.md](../concepts.md#스레드))
 
 ### 버그 수정
 
@@ -433,4 +434,16 @@
     options.stream = flux::gpu::Stream::from_native(cudaStreamPerThread);
     // 후
     options.stream = flux::gpu::Stream::create();
+    ```
+
+30. `flux_wrapper`의 flux 경로 발행자가 다른 스레드의 호출과 겹친 `loan()`과 `publish()`를 거절하지 않고, 먼저 온 호출의 반환 시까지 기다린다. 전에는 loan이 `false`였고 `publish()`가 `Published::InUse`를 반환했다. `InUse`를 확인하고 다시 호출하던 코드는 그 분기가 실행되지 않는다.
+
+    ```cpp
+    // 전
+    while (pub.publish(msg).status() == flux_wrapper::Published::InUse) {
+    }
+    // 후
+    if (!pub.publish(msg)) {
+      // 발행되지 않았다. status()가 이유다
+    }
     ```

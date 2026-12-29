@@ -55,7 +55,7 @@ auto flux::create_publisher(node, topic, const PublisherOptions & options = {},
 ```
 
 - rclcpp `create_publisher`처럼 `shared_ptr`를 반환한다. `flux::Publisher(node, topic, options, fingerprint)` 생성자도 같은 인자를 받는다. 생성자에서는 `options`를 생략할 수 없다.
-- `PublisherOptions`의 필드는 `alloc`, `slot_size`, `slot_count`, `max_slot_size`, `max_slot_count`, `growth`(`flux::Growth`, 기본 `PowerOfTwo`), `device`, `stream`, `memory`, `max_subscribers`(기본 16), `aux_size`, `alloc_on_subscriber`, `image_slots`, `image_encoding`, `image_width`, `image_height`, `commit_after_callback`([콜백이 끝난 뒤 발행](#콜백이-끝난-뒤-발행))이다. 선언한 `stream`이 `device`보다 우선한다.
+- `PublisherOptions`의 필드는 `alloc`, `slot_size`, `slot_count`, `max_slot_size`, `max_slot_count`, `growth`(`flux::Growth`, 기본 `PowerOfTwo`), `device`, `stream`, `memory`, `max_subscribers`(기본 16), `aux_size`, `alloc_on_subscriber`, `image_slots`, `image_encoding`, `image_width`, `image_height`, `commit_after_callback`([콜백이 끝난 뒤 발행](#콜백이-끝난-뒤-발행)), `concurrent_publish`([동시 발행](concepts.md#스레드))이다. 선언한 `stream`이 `device`보다 우선한다.
 - 기본값은 `flux.h`의 `FLUX_DEFAULT_SLOT_SIZE`, `FLUX_DEFAULT_SLOT_COUNT`, `FLUX_DEFAULT_MAX_SUBSCRIBERS`이고, Python과 같다. `slot_size`와 `slot_count` 0의 뜻은 [concepts.md](concepts.md#발행자와-슬롯)에 있다. 타입이 없는 발행자의 크기는 `FLUX_UNTYPED_SLOT_SIZE`(8 MiB, `Alloc::Slot` 발행자와 GPU 메모리 채널은 4 MiB), 문자열 자리는 `FLUX_SLOT_STRING_BYTES`(4096 B)다.
 - `publish(data, dtype, shape)`는 배열을 슬롯에 한 번 복사한다. `publish(data, nbytes)`는 `u8[nbytes]`로 발행한다.
 - 같은 채널에 살아 있는 발행자가 있으면 생성자가 `flux::Error`(`Status::PublisherExists`)를 던진다.
@@ -78,7 +78,7 @@ auto flux::create_publisher(node, topic, const PublisherOptions & options = {},
 | `TooLarge` | 슬롯보다 크거나, 8차원을 넘거나, aux 길이가 `aux_size`보다 크다. 생성된 어댑터의 가변 필드는 arena가 비활성화되었거나 가득 찬 경우다. 1차원이 아닌 loan의 `commit(nbytes)`와 loan보다 큰 `nbytes`도 해당한다 |
 | `NotPublisher` | 발행 불가능한 채널이다 |
 | `InvalidArgument` | 정의되지 않은 dtype이거나, 슬롯이 없는 loan(이미 commit했거나 빈 loan)의 commit이다 |
-| `InUse` | 다른 스레드가 같은 발행자를 사용 중이다 |
+| `InUse` | 다른 스레드가 같은 발행자를 사용 중이다. `concurrent_publish`를 활성화한 발행자는 반환하지 않는다 |
 | `FenceFailed` | CUDA 스트림을 기다리지 못했다. 완료 신호 상한이 없으면 그 슬롯은 다시 사용되지 않고, 있으면 작업이 끝난 뒤 반납된다 |
 | `GpuWedged` | 프로세스의 GPU가 복구 불가능한 CUDA 오류로 멈췄다. 프로세스를 다시 시작한다 |
 

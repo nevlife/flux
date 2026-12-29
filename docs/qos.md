@@ -91,6 +91,7 @@ Python에서는 배열에 대한 참조가 모두 사라져야 view가 반납된
 | 받은 프레임의 메타데이터가 슬롯 범위를 벗어났다(`bad_frame`) | 한 줄을 출력하고 `abort()`한다 |
 | 프로세스의 GPU가 멈췄다([gpu.md](gpu.md)) | 한 줄을 출력하고 `abort()`한다 |
 | publish, loan, commit이 `TooLarge`, `NotPublisher`, `FenceFailed`로 실패했다 | 발생마다 한 줄을 출력한다 |
+| 동시 발행을 활성화하지 않은 발행자에서 나중에 시작한 commit이 먼저 끝났다([concepts.md](concepts.md#스레드)) | 발생마다 한 줄을 출력한다 |
 | take가 `no_reader`나 `fence`로 거절됐다 | 발생마다 한 줄을 출력한다 |
 | 구독의 재연결이 거절됐다 | 발생마다 한 줄을 출력한다 |
 | GPU 해제의 완료 신호가 실패해 view가 반납되지 않았다 | 발생마다 한 줄을 출력한다 |

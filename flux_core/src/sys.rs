@@ -547,7 +547,7 @@ fn tid() -> u32 {
 /// which `std::sync::Mutex` and a default pthread mutex never do. The word is a PI futex: 0, or the
 /// holder's thread id, plus `FUTEX_WAITERS` once someone sleeps in the kernel. Uncontended, lock
 /// and unlock are one compare-exchange each.
-pub(crate) struct PiMutex<T> {
+pub struct PiMutex<T> {
     word: AtomicU32,
     data: UnsafeCell<T>,
 }
@@ -556,17 +556,17 @@ pub(crate) struct PiMutex<T> {
 unsafe impl<T: Send> Sync for PiMutex<T> {}
 
 /// Not `Send`: the unlock must come from the thread the kernel recorded as the owner.
-pub(crate) struct PiGuard<'a, T>(&'a PiMutex<T>, std::marker::PhantomData<*const ()>);
+pub struct PiGuard<'a, T>(&'a PiMutex<T>, std::marker::PhantomData<*const ()>);
 
 impl<T> PiMutex<T> {
-    pub(crate) const fn new(data: T) -> PiMutex<T> {
+    pub const fn new(data: T) -> PiMutex<T> {
         PiMutex {
             word: AtomicU32::new(0),
             data: UnsafeCell::new(data),
         }
     }
 
-    pub(crate) fn lock(&self) -> PiGuard<'_, T> {
+    pub fn lock(&self) -> PiGuard<'_, T> {
         self.lock_raw();
         PiGuard(self, std::marker::PhantomData)
     }

@@ -508,3 +508,94 @@ fn a_scan_for_the_next_frame_leaves_a_commit_in_flight_alone() {
     assert_eq!(early, None);
     assert_eq!(sub.take().map(|v| v.data()[0]), Some(3));
 }
+
+/// Two loans of a publisher that said its commits may overlap. The second commit sleeps until the
+/// first is out, so `latest` never passes the first one's ticket before its frame is in its slot.
+#[test]
+#[cfg_attr(miri, ignore = "Miri's stand-in for the PI futex sets no waiters bit")]
+fn a_commit_waits_for_the_one_before_it_when_the_two_may_overlap() {
+    let publisher_side = heap();
+    let sh = subscriber(&publisher_side.seg, 1);
+    sh.seg.raise_readers(1);
+    let mut publisher = channel(&publisher_side);
+    publisher.set_concurrent_publish(true).unwrap();
+    let mut sub = channel(&sh);
+    let mut first = publisher.loan().unwrap();
+    first.data_mut().fill(1);
+    let mut second = publisher.loan().unwrap();
+    second.data_mut().fill(2);
+    let (at_tx, at_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let a = std::thread::spawn(move || {
+        super::shared::AFTER_TICKET.set(Some(Box::new(move || {
+            at_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+        })));
+        assert_eq!(first.commit_len(SLOT), Published::Ok);
+    });
+    // The first commit has its ticket, and its frame is in no slot yet.
+    at_rx.recv().unwrap();
+    let b = std::thread::spawn(move || assert_eq!(second.commit_len(SLOT), Published::Ok));
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while publisher_side.commit_turn.word() & libc::FUTEX_WAITERS == 0 {
+        assert!(
+            std::time::Instant::now() < limit,
+            "the second commit did not wait for the first"
+        );
+        std::thread::yield_now();
+    }
+    let early = sub.take().map(|v| v.data()[0]);
+    go_tx.send(()).unwrap();
+    a.join().unwrap();
+    b.join().unwrap();
+    assert_eq!(early, None);
+    let got: Vec<u8> = std::iter::from_fn(|| sub.take().map(|v| v.data()[0])).collect();
+    assert_eq!((got, sub.lost()), (vec![1, 2], 0));
+}
+
+/// As above with nothing held back, and a subscriber that takes while the two commits run:
+/// without the turn, a take between them passes over the frame of the smaller ticket.
+#[test]
+fn a_take_between_two_commits_that_take_turns_passes_over_no_frame() {
+    let publisher_side = heap();
+    let sh = subscriber(&publisher_side.seg, 1);
+    sh.seg.raise_readers(1);
+    let mut publisher = channel(&publisher_side);
+    publisher.set_concurrent_publish(true).unwrap();
+    let mut sub = channel(&sh);
+    let rounds: u64 = if cfg!(miri) { 3 } else { 20_000 };
+    let seen = std::sync::atomic::AtomicU64::new(0);
+    let done = AtomicBool::new(false);
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let counted = std::thread::scope(|s| {
+        let (seen, done) = (&seen, &done);
+        let taker = s.spawn(move || {
+            let mut taken = 0u64;
+            while !done.load(Ordering::Acquire) {
+                taken += u64::from(sub.take().is_some());
+                seen.store(taken + sub.lost(), Ordering::Release);
+                std::thread::yield_now();
+            }
+            (taken, sub.lost())
+        });
+        for round in 0..rounds {
+            let loans = [publisher.loan().unwrap(), publisher.loan().unwrap()];
+            std::thread::scope(|c| {
+                for loan in loans {
+                    c.spawn(move || assert_eq!(loan.commit_len(SLOT), Published::Ok));
+                }
+            });
+            // Both frames are taken, or counted lost, before their slots are loaned again.
+            while seen.load(Ordering::Acquire) < 2 * (round + 1) {
+                if std::time::Instant::now() > limit {
+                    done.store(true, Ordering::Release);
+                    panic!("round {round}: a frame was neither taken nor counted lost");
+                }
+                std::thread::yield_now();
+            }
+        }
+        done.store(true, Ordering::Release);
+        taker.join().unwrap()
+    });
+    assert_eq!(counted, (2 * rounds, 0));
+}

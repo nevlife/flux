@@ -307,6 +307,40 @@ def test_image_through_a_loan(node):
     }
 
 
+def test_two_threads_publish_on_one_publisher(node):
+    """As C++ TwoThreadsPublishOnOnePublisher, on both paths: two threads loan and publish on
+    one publisher at once and every message goes out, as on an rclpy publisher."""
+    each = 300
+    pub = flux_wrapper.Publisher(node, Image, "two_threads", 4)
+    start = threading.Barrier(2)
+    failed = []
+
+    def send(thread):
+        msg = Image(height=1, width=2, step=2, encoding="mono8", data=[thread, 0])
+        start.wait()
+        for n in range(each):
+            if n % 2 == 0:
+                sent = pub.publish(msg)
+            else:
+                loan = pub.loan()
+                if not loan:
+                    failed.append((thread, n, "loan"))
+                    continue
+                loan.height, loan.width, loan.step = 1, 2, 2
+                loan.encoding = "mono8"
+                loan.alloc_data(2)[:] = (thread, 0)
+                sent = pub.publish(loan)
+            if not sent:
+                failed.append((thread, n, sent))
+
+    threads = [threading.Thread(target=send, args=(t,)) for t in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not failed
+
+
 def test_point_cloud_from_a_ros_message(node):
     got, done = [], threading.Event()
 

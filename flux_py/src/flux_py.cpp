@@ -2346,6 +2346,9 @@ NB_MODULE(_flux, m)
       "_set_commit_after_callback",
       [](Publisher & p, bool on) { p.channel().set_commit_after_callback(on); }, "on"_a)
     .def(
+      "_set_concurrent_publish",
+      [](Publisher & p, bool on) { p.channel().set_concurrent_publish(on); }, "on"_a)
+    .def(
       "_set_fence_timeout",
       [](Publisher & p, std::int64_t ns) {
         p.channel().set_fence_timeout(std::chrono::nanoseconds(ns));

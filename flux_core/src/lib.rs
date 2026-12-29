@@ -28,6 +28,7 @@ pub use channel::{
     Alloc, Channel, Frame, GpuBlock, GpuHeap, Growth, Heap, ImageSlots, Loan, Published,
     PublisherConfig, PublisherWatch, Refused, ReleaseMode,
 };
+pub use channel::{keep_releases, release_kept};
 pub use discovery::{flatten_key, signpost_name};
 pub use error::{Error, Result};
 pub use executor::{DEFAULT_TICK_NS, DEFAULT_TURN_NS, Executor, ExecutorHandle, MAX_DRAIN, Source};
@@ -49,3 +50,9 @@ pub use sizing::{
     START_SLOTS, UNTYPED_SLOT_SIZE, max_slots, plan, slot_count, slot_size, start_slots,
     typed_slot_size,
 };
+pub use sys::{PiGuard, PiMutex};
+
+/// Changes in every forked child: what was made under another value is the parent's.
+pub fn fork_generation() -> u32 {
+    sys::fork_gen()
+}

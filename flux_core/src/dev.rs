@@ -206,6 +206,15 @@ mod tests {
     }
 
     #[test]
+    fn a_commit_a_later_one_finished_before_is_printed_in_development_mode() {
+        says(
+            "channel::race::a_commit_overtaken_at_the_sweep_gate_leaves_the_gate_where_it_was_put",
+            "which needs its concurrent publish option",
+            &[],
+        );
+    }
+
+    #[test]
     fn a_forked_childs_commit_is_printed_in_development_mode() {
         says(
             "channel::trailer::a_forked_childs_commit_writes_no_list_into_its_parents_slot",

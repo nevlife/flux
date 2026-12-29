@@ -494,6 +494,7 @@ class Publisher:
                 image_encoding=image_encoding,
                 image_width=image_width,
                 image_height=image_height,
+                concurrent_publish=True,  # as an rclpy publisher's
             )
         else:
             self._ros = node.create_publisher(msg_type, topic, qos)

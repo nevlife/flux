@@ -366,6 +366,65 @@ TEST_F(Ros, ACancelFromARosCallbackEndsTheSpinAfterThatCallback)
   }
 }
 
+// PublisherOptions::concurrent_publish: two threads publish and loan on one publisher at once,
+// neither is refused, and every frame arrives, each thread's in the order it sent them. As
+// Python's test_two_threads_publish_on_one_publisher_and_neither_is_refused.
+TEST_F(Ros, TwoThreadsPublishOnOnePublisherAndNeitherIsRefused)
+{
+  constexpr std::uint8_t kEach = 12;
+  flux::PublisherOptions po = slots(kSlot, 32);
+  po.concurrent_publish = true;
+  auto pub = flux::create_publisher(*node_, topic("concurrent"), po);
+  flux::Subscription sub(*node_, topic("concurrent"), flux::QoS(32), {}, {});
+  ASSERT_FALSE(sub.take());
+  std::vector<std::uint8_t> in_order(kEach);
+  for (std::uint8_t n = 0; n < kEach; ++n) {
+    in_order[n] = n;
+  }
+  for (int round = 0; round < 100; ++round) {
+    std::atomic<int> ready{0};
+    std::atomic<bool> go{false};
+    std::atomic<int> refused{0};
+    const auto send = [&](std::uint8_t thread) {
+      ++ready;
+      while (!go) {
+        std::this_thread::yield();
+      }
+      for (std::uint8_t n = 0; n < kEach; ++n) {
+        const std::array<std::uint8_t, 2> frame{thread, n};
+        if (n % 2 == 0) {
+          refused += pub->publish(frame.data(), frame.size()) != flux::Published::Ok;
+          continue;
+        }
+        flux::Loan loan = pub->loan();
+        if (!loan) {
+          ++refused;
+          continue;
+        }
+        std::memcpy(loan.data(), frame.data(), frame.size());
+        refused += loan.commit(frame.size()) != flux::Published::Ok;
+      }
+    };
+    std::thread a(send, 0);
+    std::thread b(send, 1);
+    while (ready != 2) {
+      std::this_thread::yield();
+    }
+    go = true;
+    a.join();
+    b.join();
+    std::array<std::vector<std::uint8_t>, 2> got;
+    for (flux::Frame f = sub.take(); f; f = sub.take()) {
+      const auto * bytes = static_cast<const std::uint8_t *>(f.data());
+      got.at(bytes[0]).push_back(bytes[1]);
+    }
+    ASSERT_EQ(refused, 0) << "round " << round;
+    ASSERT_EQ(got[0], in_order) << "round " << round;
+    ASSERT_EQ(got[1], in_order) << "round " << round;
+  }
+  EXPECT_EQ(sub.lost(), 0U);
+}
+
 TEST_F(Ros, ASlotPublisherThatAllocsOnSubscriberPublishesOnceOneAttaches)
 {
   flux::PublisherOptions po;
