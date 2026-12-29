@@ -85,6 +85,8 @@ pub struct JoinSets {
     due: i64,
     /// The set `ready` found runs because its timeout is over.
     timed_out: bool,
+    /// A late frame's key was below the one before it on its input, since `ready` last asked.
+    went_back: bool,
 }
 
 impl JoinSets {
@@ -126,6 +128,7 @@ impl JoinSets {
             ran: None,
             due: -1,
             timed_out: false,
+            went_back: false,
         })
     }
 
@@ -136,13 +139,14 @@ impl JoinSets {
 
     /// False for a late frame, to be dropped: its set, or a later one, has run.
     pub fn offer(&mut self, counts: &JoinCounts, i: usize, key: u64, publish_ns: u64) -> bool {
+        let back = key < self.inputs[i].newest;
         self.inputs[i].newest = key;
-        // Every input is behind the last set: the numbers started over, as a replayed bag's do.
-        self.ran = self
-            .ran
-            .filter(|&ran| self.inputs.iter().any(|x| x.newest >= ran));
+        self.forget_a_set_all_are_behind();
         if self.ran.is_some_and(|ran| self.within(key, ran)) {
             add(&counts.late, 1);
+            // Keys grow on an input, so its numbers started over: with a new publisher, while
+            // those ahead of the last set may have none left. `ready` asks.
+            self.went_back |= back;
             return false;
         }
         let input = &mut self.inputs[i];
@@ -158,6 +162,9 @@ impl JoinSets {
     pub fn ready(&mut self, now_ns: u64, mut up: impl FnMut(usize, bool) -> bool) -> bool {
         self.due = -1;
         self.timed_out = false;
+        if std::mem::take(&mut self.went_back) {
+            self.forget_the_gone(&mut up);
+        }
         let held = self.inputs.iter().filter(|x| x.held);
         let Some(next) = held.map(|x| x.newest).min() else {
             return false;
@@ -220,6 +227,32 @@ impl JoinSets {
     /// As `Source::due`.
     pub fn due(&self) -> i64 {
         self.due
+    }
+
+    /// Every input is behind the last set: the numbers started over, as a replayed bag's do.
+    fn forget_a_set_all_are_behind(&mut self) {
+        self.ran = self
+            .ran
+            .filter(|&ran| self.inputs.iter().any(|x| x.newest >= ran));
+    }
+
+    /// An input ahead of the last set that has no publisher holds no numbers back: the ones that
+    /// started over on another input are not late for it. Asked as `ready` asks, once per set.
+    fn forget_the_gone(&mut self, up: &mut impl FnMut(usize, bool) -> bool) {
+        let Some(ran) = self.ran else {
+            return;
+        };
+        for (i, input) in self.inputs.iter_mut().enumerate() {
+            if input.held || input.newest < ran {
+                continue;
+            }
+            input.gone = !up(i, !input.asked);
+            input.asked = true;
+            if input.gone {
+                input.newest = 0;
+            }
+        }
+        self.forget_a_set_all_are_behind();
     }
 
     fn forget_answers(&mut self) {
@@ -287,6 +320,49 @@ mod tests {
                 "{each} {latest} {key} {tolerance} {timeout}"
             );
         }
+    }
+
+    /// Both publishers ended after set 3 and only input 0's came back, its numbers from 1 again.
+    /// The first of them is late for set 3; then the join finds input 1 without a publisher.
+    #[test]
+    fn numbers_one_input_starts_over_run_when_the_other_has_no_publisher() {
+        let c = JoinCounts::default();
+        let mut j = by_key(2, 0, NONE);
+        for key in 1..=3 {
+            assert!(j.offer(&c, 0, key, key) && j.offer(&c, 1, key, key));
+            assert!(j.ready(key, up));
+            j.ran(&c);
+        }
+        let only_0 = |i: usize, _: bool| i == 0;
+        assert!(!j.offer(&c, 0, 1, 10), "behind the last set, until asked");
+        assert!(!j.ready(10, only_0));
+        for key in 2..=3 {
+            assert!(j.offer(&c, 0, key, 10 + key));
+            assert!(j.ready(10 + key, only_0));
+            assert_eq!(in_set(&j), [true, false]);
+            j.ran(&c);
+        }
+        assert_eq!(c.late.load(Relaxed), 1);
+    }
+
+    /// A frame that is late, its key above the one before it on its input, is its publisher's
+    /// own delayed frame: the set it is late for is not forgotten, whoever has no publisher.
+    #[test]
+    fn a_delayed_frame_stays_late_while_another_input_has_no_publisher() {
+        let c = JoinCounts::default();
+        let mut j = by_key(2, 0, 0);
+        assert!(j.offer(&c, 0, 1, 1) && j.offer(&c, 1, 1, 1));
+        assert!(j.ready(1, up));
+        j.ran(&c);
+        // Set 3 runs at its timeout with input 0 alone; input 1's frame 2 then comes late.
+        assert!(j.offer(&c, 0, 3, 3));
+        assert!(j.ready(3, up));
+        j.ran(&c);
+        let only_1 = |i: usize, _: bool| i == 1;
+        assert!(!j.offer(&c, 1, 2, 4));
+        assert!(!j.ready(4, only_1));
+        assert!(!j.offer(&c, 1, 3, 5), "set 3 ran");
+        assert_eq!(c.late.load(Relaxed), 2);
     }
 
     #[test]

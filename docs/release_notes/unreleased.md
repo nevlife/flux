@@ -71,6 +71,7 @@
 
 ### 버그 수정
 
+* 번호로 짝짓는 `Join`에서 발행자가 모두 종료된 뒤 한 입력의 발행자만 번호를 처음부터 다시 발행하면, 그 번호가 마지막 세트의 번호를 넘기 전까지 프레임이 모두 늦은 프레임으로 버려졌다. 이제 자기 입력의 이전 번호보다 작은 번호가 오면 나머지 입력의 발행자를 확인하고, 발행자가 없으면 새 번호로 짝을 짓는다
 * Python `Executor.spin_until_future_complete(future, timeout_sec=0)`이 노드가 있으면 준비된 콜백을 하나도 실행하지 않았다. 이제 C++와 rclpy처럼 준비된 일을 한 번 처리한 뒤에 시간 제한을 본다
 * Python `Executor.spin_until_future_complete()`에 이미 완료된 future를 주면, 노드가 있을 때 그 전에 호출한 `cancel()`을 지웠다. 이제 C++처럼 spin하지 않고 반환하고, `cancel()`은 다음 spin을 끝낸다
 * Python `flux_wrapper.Executor.cancel()`이 ROS 경로에서 rclpy executor를 shutdown해서, 그 뒤의 `spin()`은 노드 없이 바로 끝났고 노드를 추가하기 전에 부르면 `AttributeError`였다. 이제 flux 경로처럼 지금의 spin만 끝내고, spin 전에 호출하면 다음 spin을 끝낸다
