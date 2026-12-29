@@ -386,7 +386,7 @@ class Publisher(_flux._Publisher):
         image_height=0,
         growth="power_of_two",
         commit_after_callback=False,
-        concurrent_publish=False,
+        concurrent_publish=True,
     ):
         """alloc="slot" keeps every variable-length field of a frame in its slot, where an
         integrated GPU reads it in place; a frame that does not fit is refused. "arena" puts them
@@ -409,7 +409,7 @@ class Publisher(_flux._Publisher):
         returns, then publishes them in the order made; a callback that raises publishes none of
         them. Meanwhile each keeps its slot, as a loan does. Elsewhere, such as in an rclpy
         callback or on another thread, it is published at once. concurrent_publish lets threads
-        publish, loan and commit at once: a call that meets another's waits, not IN_USE or None."""
+        publish, loan and commit at once; False, for one thread, gives IN_USE or None instead."""
         bound = _timeout_ns(fence_timeout)
         slot = _slot(alloc)
         self.topic_name = node.resolve_topic_name(topic)

@@ -366,15 +366,13 @@ TEST_F(Ros, ACancelFromARosCallbackEndsTheSpinAfterThatCallback)
   }
 }
 
-// PublisherOptions::concurrent_publish: two threads publish and loan on one publisher at once,
-// neither is refused, and every frame arrives, each thread's in the order it sent them. As
-// Python's test_two_threads_publish_on_one_publisher_and_neither_is_refused.
+// Two threads publish and loan on one publisher at once, neither is refused, and every frame
+// arrives, each thread's in the order it sent them: PublisherOptions::concurrent_publish, the
+// default. As Python's test_two_threads_publish_on_one_publisher_and_neither_is_refused.
 TEST_F(Ros, TwoThreadsPublishOnOnePublisherAndNeitherIsRefused)
 {
   constexpr std::uint8_t kEach = 12;
-  flux::PublisherOptions po = slots(kSlot, 32);
-  po.concurrent_publish = true;
-  auto pub = flux::create_publisher(*node_, topic("concurrent"), po);
+  auto pub = flux::create_publisher(*node_, topic("concurrent"), slots(kSlot, 32));
   flux::Subscription sub(*node_, topic("concurrent"), flux::QoS(32), {}, {});
   ASSERT_FALSE(sub.take());
   std::vector<std::uint8_t> in_order(kEach);

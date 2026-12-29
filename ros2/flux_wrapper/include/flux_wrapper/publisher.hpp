@@ -226,8 +226,6 @@ private:
                  : options.growth == Growth::Static ? flux::Growth::Static
                                                     : flux::Growth::PowerOfTwo;
       o.alloc_on_subscriber = options.alloc_on_subscriber;
-      // As an rclcpp publisher: threads may loan and publish at once.
-      o.concurrent_publish = true;
       o.image_slots = options.image_slots == ImageSlots::On    ? flux::ImageSlots::On
                       : options.image_slots == ImageSlots::Off ? flux::ImageSlots::Off
                                                                : flux::ImageSlots::Auto;

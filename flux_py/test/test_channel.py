@@ -504,14 +504,12 @@ def test_take_blocking_is_none_at_once_while_max_borrow_views_are_held(node):
 
 
 def test_two_threads_publish_on_one_publisher_and_neither_is_refused(node):
-    """As C++ TwoThreadsPublishOnOnePublisherAndNeitherIsRefused: with concurrent_publish a call
-    that meets another thread's waits for it, and every frame arrives, each thread's in the order
-    it sent them. A publish copies without the GIL, which is where the other thread's call meets
-    it."""
+    """As C++ TwoThreadsPublishOnOnePublisherAndNeitherIsRefused: with concurrent_publish, the
+    default, a call that meets another thread's waits for it, and every frame arrives, each
+    thread's in the order it sent them. A publish copies without the GIL, which is where the
+    other thread's call meets it."""
     each, size = 6, 1 << 18
-    pub = flux.Publisher(
-        node, topic("concurrent"), slot_size=size, slot_count=16, concurrent_publish=True
-    )
+    pub = flux.Publisher(node, topic("concurrent"), slot_size=size, slot_count=16)
     sub = flux.Subscription(node, topic("concurrent"), qos=flux.QoS(depth=16))
     assert sub.take() is None
     refused = []

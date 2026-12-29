@@ -46,11 +46,11 @@ struct PublisherOptions
   std::uint32_t image_height = 0;
   bool commit_after_callback = false;
   // Threads may publish, loan and commit at once: a call that meets another's waits for it.
-  bool concurrent_publish = false;
+  // Off, for one thread, such a call gives Published::InUse or an empty Loan instead.
+  bool concurrent_publish = true;
 };
 
-// One per topic on the host: Error with Status::PublisherExists while another is live. A publish
-// or loan that meets another thread's call gives Published::InUse or an empty Loan.
+// One per topic on the host: Error with Status::PublisherExists while another is live.
 class Publisher
 {
 public:
