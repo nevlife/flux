@@ -404,6 +404,24 @@ fn a_waiter_without_a_number_is_woken_by_a_commit() {
     assert!(woken);
 }
 
+/// A wait registered before the channel had a subscriber number is counted under the header, and
+/// leaves from there once the number is taken: the sum the manifest reads hides a count taken
+/// from the wrong cell.
+#[test]
+fn a_waiter_registered_without_a_number_leaves_the_header_cell_after_one_is_taken() {
+    let (sh, _p, mut s) = pair();
+    let w = sh.add_waiter();
+    assert_eq!(sh.seg.ctrl().waiters.load(Ordering::SeqCst), 1);
+    assert!(s.take().is_none());
+    let number = sh.lease.get().expect("the take got no number").index;
+    sh.remove_waiter(w);
+    let cells = (
+        sh.seg.ctrl().waiters.load(Ordering::SeqCst),
+        sh.seg.waiter(number).load(Ordering::SeqCst),
+    );
+    assert_eq!(cells, (0, 0), "(header cell, number cell)");
+}
+
 fn shm_pair(what: &str) -> (Channel, Channel) {
     let name = crate::discovery::signpost_name(
         &format!("/hdr{}_{what}", std::process::id()),
