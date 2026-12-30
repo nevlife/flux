@@ -164,6 +164,23 @@ fn live_subscriber_views_are_not_reclaimed() {
     assert_eq!(p.publish(b"c"), Published::Ok);
 }
 
+/// A publisher that reads its own segment holds its number on a description of its own: the
+/// reclaim of a starved claim, which locks through the publisher's, finds the number taken.
+#[test]
+fn a_publisher_reading_its_own_segment_keeps_its_views_from_its_reclaim() {
+    let _g = shared();
+    let t = Topic::new("ownviews");
+    let mut p = publisher(&t, 2);
+    assert_eq!(p.publish(b"a"), Published::Ok);
+    assert_eq!(p.publish(b"b"), Published::Ok);
+    let v = take_both(&mut p);
+    assert_eq!(p.subscriber_count(), 1);
+    assert_eq!(p.publish(b"c"), Published::Backpressure);
+    assert_eq!((v.0.data(), v.1.data()), (&b"a"[..], &b"b"[..]));
+    drop(v);
+    assert_eq!(p.publish(b"c"), Published::Ok);
+}
+
 /// The park is bounded (100 ms), so only the latency tells a futex wake from a poll.
 #[test]
 fn blocking_take_wakes_on_publish() {
