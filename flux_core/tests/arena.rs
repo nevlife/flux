@@ -380,6 +380,50 @@ fn a_forked_child_dropping_an_inherited_publisher_leaves_its_frames_and_blocks()
     });
 }
 
+/// A forked child's sweep leaves the orphans its parent made: it claims no slot of theirs and
+/// runs no release of the memory their frames adopted.
+#[test]
+fn a_forked_childs_sweep_leaves_its_parents_orphans() {
+    thread_local! {
+        static RELEASED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    extern "C" fn released(_: *mut std::ffi::c_void) {
+        RELEASED.set(true);
+    }
+    let test = "a_forked_childs_sweep_leaves_its_parents_orphans";
+    in_child(test, 64 << 20, || {
+        let (mut p, mut s) = channel("fork_orphan", 2);
+        let mut w = p.loan().unwrap();
+        let heap = w.heap().unwrap();
+        // SAFETY: w is live.
+        let (run, off) = unsafe { heap.alloc(1 << 16, 64) }.unwrap();
+        // SAFETY: w is live, and the release only sets a flag.
+        let adopted = unsafe { heap.adopt(run, 1 << 16, released, std::ptr::null_mut()) };
+        assert_eq!(adopted, Some(off));
+        w.data_mut()[..8].fill(0);
+        assert_eq!(w.commit_len(8), Published::Ok);
+        let held = s.take().unwrap();
+        // Orphaned while read, and free to claim from here on.
+        drop(p);
+        drop(held);
+        // SAFETY: fork; the child drops a publisher of its own, which sweeps, and exits.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            let swept = std::panic::catch_unwind(|| drop(channel("fork_orphan_child", 2)));
+            let code = swept.map_or(101, |()| i32::from(RELEASED.get()));
+            // SAFETY: ends the child without running the parent's destructors.
+            unsafe { libc::_exit(code) };
+        }
+        let mut status = 0;
+        // SAFETY: reaps our own child.
+        unsafe { libc::waitpid(pid, &raw mut status, 0) };
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "the child released what its parent's orphan owns ({status:#x})"
+        );
+    });
+}
+
 /// Runs only as the child of `a_process_that_exits_normally_leaves_none_of_its_names`: makes a
 /// channel whose frame needs the arena, names what it made, and exits normally.
 #[test]
