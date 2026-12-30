@@ -190,6 +190,9 @@ fn held_views_cause_backpressure() {
     let b = ch.take().unwrap();
     assert_eq!(ch.publish(b"c"), Published::Backpressure);
     assert_eq!(ch.dropped(), 1);
+    let loan = ch.try_loan_typed(DType::U8, &[8]);
+    assert_eq!(loan.err(), Some(Published::Backpressure));
+    assert_eq!(ch.dropped(), 2);
     drop((a, b));
     assert_eq!(ch.publish(b"c"), Published::Ok);
 }
