@@ -944,6 +944,27 @@ mod tests {
         assert!(!st.ours());
     }
 
+    /// What another user owns is refused before it is mapped: the signpost, its read-only view
+    /// and the segment.
+    #[test]
+    fn another_users_signpost_and_segment_are_not_mapped() {
+        let name = signpost_name(&format!("/d{}_theirmap", std::process::id()), NO_SCHEMA).unwrap();
+        let _p =
+            open_publisher_segment(&name, 64, 1, DEFAULT_MAX_SUBSCRIBERS, 0, NO_SCHEMA, None, 1)
+                .unwrap();
+        let map = SignpostMap::open(&name).unwrap();
+        let (fd, segment, _) = open_subscriber_fd(&map).unwrap();
+        assert!(super::map_subscriber(fd.raw(), &segment, NO_SCHEMA).is_ok());
+        crate::sys::AS_ANOTHER_USER.set(true);
+        let signpost = SignpostMap::open(&name).map(drop);
+        let view = super::SignpostView::open(&name).is_some();
+        let mapped = super::map_subscriber(fd.raw(), &segment, NO_SCHEMA).map(drop);
+        crate::sys::AS_ANOTHER_USER.set(false);
+        assert!(matches!(signpost, Err(Error::Mismatch(_))), "{signpost:?}");
+        assert!(!view, "the view mapped another user's signpost");
+        assert!(matches!(mapped, Err(Error::Mismatch(_))), "{mapped:?}");
+    }
+
     /// An open refused for permission names the owner of the name, here the root directory's;
     /// any other failure stays the system's error.
     #[test]
