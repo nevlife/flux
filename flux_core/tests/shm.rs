@@ -810,6 +810,35 @@ fn a_new_process_sweeps_an_unused_signpost() {
     assert!(!exists(&t.0));
 }
 
+/// A forked child sweeps again on its first publisher: its parent's sweep was before what the
+/// child finds dead.
+#[test]
+fn a_forked_child_sweeps_again_on_its_first_publisher() {
+    let _g = alone();
+    // This process has swept from here on.
+    drop(publisher(&Topic::new("sweptonce"), 2));
+    let t = Topic::new("childsweep");
+    let c = std::ffi::CString::new(t.0.clone()).unwrap();
+    // SAFETY: c is a valid C string.
+    let fd = unsafe { libc::shm_open(c.as_ptr(), libc::O_CREAT | libc::O_RDWR, 0o600) };
+    assert!(fd >= 0);
+    // SAFETY: fd was just opened here.
+    unsafe { libc::close(fd) };
+    // SAFETY: fork; the child makes a publisher and exits without unwinding.
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        child_exit(|| {
+            drop(publisher(&Topic::new("childpub"), 2));
+            0
+        });
+    }
+    assert_eq!(wait_child(pid), 0);
+    let left = exists(&t.0);
+    // SAFETY: c is a valid C string.
+    unsafe { libc::shm_unlink(c.as_ptr()) };
+    assert!(!left, "the child did not sweep");
+}
+
 /// A read lock on `name`'s publisher byte, as a live publisher holds: a sweep keeps the object
 /// while it is held. None once the name is gone or no longer names the file locked.
 fn hold_as_publisher(name: &str) -> Option<std::fs::File> {
