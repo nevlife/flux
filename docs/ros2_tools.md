@@ -286,6 +286,7 @@ sync.registerCallback(std::bind(on_pair, std::placeholders::_1, std::placeholder
 
 - `"cuda"`를 사용 불가능하면 경고를 한 번 남기고 `"cpu"`로 바뀐다(발행자와 구독의 `uses_device`로 안다).
 - ROS 경로의 `device="cuda"`는 C++와 같은 방식이다. 발행자는 GPU 버퍼 하나를 생성하고 publish 시 호스트로 복사해 ROS 메시지로 보낸다. 구독은 GPU 버퍼를 `max_borrow`개 생성하고 메시지 수신마다 빈 버퍼로 복사하며, View가 사라질 때까지 그 버퍼를 점유한다. 버퍼가 모두 점유되어 있으면 그 메시지를 건너뛰고 오류 로그를 한 번 남긴다.
+- ROS 경로의 publish는 `alloc_buffer(n)`이 반환한 객체의 `stream`에 올린 작업만 기다린다. 다른 스트림에서 쓴 경우에는 그 작업이 완료된 뒤에 publish를 호출한다. 완료되기 전에 호출하면 쓰기 전의 내용이 발행될 가능성이 있다. 호스트 배열은 `copy_from()`이 그 스트림에서 복사한다.
 - ROS 경로의 GPU 버퍼는 CUDA Python으로 할당한다. rosdep 키가 없으므로 `pip install cuda-bindings`로 설치한다.
 
 - `device="cuda"` 발행자의 `publish(msg)`는 메시지의 `data`를 슬롯으로 복사해 보낸다. GPU 메모리에 있는 프레임의 `to_msg()`는 `data`를 호스트로 복사하고, 그 복사가 끝날 때까지 기다린다.

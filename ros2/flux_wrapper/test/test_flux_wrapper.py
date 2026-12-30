@@ -76,9 +76,11 @@ needs_cuda = pytest.mark.skipif(NO_CUDA != "", reason=NO_CUDA)
 
 
 def to_device(obj, data):
-    """Writes bytes to what obj's __cuda_array_interface__ points at."""
+    """Writes bytes to what obj's __cuda_array_interface__ points at. Waits: the copy is on the
+    default stream, may return before it is done, and a publish waits for obj's stream only."""
     ptr = obj.__cuda_array_interface__["data"][0]
     assert CUDART.cudaMemcpy(ctypes.c_void_p(ptr), data, ctypes.c_size_t(len(data)), 1) == 0
+    assert CUDART.cudaStreamSynchronize(None) == 0
 
 
 def from_device(frame):
