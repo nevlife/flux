@@ -421,6 +421,11 @@ fn child_publisher_short_of_locked_memory() {
     let mut p =
         Channel::create(&n, SLOT, 0, DEFAULT_MAX_SUBSCRIBERS, 0, NO_SCHEMA, LOCKED).unwrap();
     let mut s = subscriber(&n, QoS::new(1).unwrap().max_borrow(12).unwrap());
+    // Locked before the limit is set and let go below, which leaves room to lock a slot.
+    let spare = vec![0u8; 2 * SLOT as usize];
+    // SAFETY: locks memory this test owns for the rest of it.
+    let locked = unsafe { libc::mlock(spare.as_ptr().cast(), spare.len()) };
+    assert_eq!(locked, 0);
     if !crate::sys::lock_no_more() {
         println!("skipped: the memlock limit does not bind");
         return;
@@ -436,6 +441,12 @@ fn child_publisher_short_of_locked_memory() {
         assert_eq!(p.publish(&[0]), Published::Backpressure);
         assert_eq!(p.slots_ready(), START_SLOTS);
     }
+    // A slot could be locked now, and none is added: the publisher stopped at the first failure.
+    // SAFETY: unlocks what was locked above.
+    let unlocked = unsafe { libc::munlock(spare.as_ptr().cast(), spare.len()) };
+    assert_eq!(unlocked, 0);
+    assert_eq!(p.publish(&[0]), Published::Backpressure);
+    assert_eq!(p.slots_ready(), START_SLOTS);
 }
 
 /// A child forked after the filler started has none: the filler's thread stayed in the parent. A
