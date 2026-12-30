@@ -1369,6 +1369,54 @@ mod tests {
         assert!(still, "the live publisher's segment was removed");
     }
 
+    /// A sweep that opened a dead object and took its lock must not unlink the name once another
+    /// object holds it: the dead one was replaced, and the new one is live. Tries the window
+    /// many times, with four sweeps at once: it is a few system calls wide, and a sweep is in it
+    /// that long only when another holds it up.
+    #[test]
+    fn a_sweep_does_not_remove_a_name_rebound_to_a_live_object() {
+        use std::sync::atomic::AtomicBool;
+        let byte = crate::layout::SIGNPOST_USER_BYTE;
+        let name = signpost_name(&format!("/d{}_rebound", std::process::id()), NO_SCHEMA).unwrap();
+        let stop = AtomicBool::new(false);
+        let tries = 2_000;
+        let mut removed = 0;
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        remove_if_dead(&name, byte);
+                    }
+                });
+            }
+            for _ in 0..tries {
+                // Over a dead object, as its successor: removed, made anew, locked, checked.
+                let live = loop {
+                    remove_if_dead(&name, byte);
+                    let flags = libc::O_CREAT | libc::O_EXCL | libc::O_RDWR;
+                    let Ok(fd) = crate::sys::shm_open(&name, flags) else {
+                        continue;
+                    };
+                    let raw = fd.as_raw_fd();
+                    if crate::sys::lock_read(raw, byte) && super::name_still_bound(&name, raw) {
+                        break fd;
+                    }
+                };
+                std::thread::yield_now();
+                if !super::name_still_bound(&name, live.as_raw_fd()) {
+                    removed += 1;
+                }
+                // Closed still bound: the dead object of the next try.
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        crate::sys::shm_unlink(&name);
+        assert_eq!(
+            removed, 0,
+            "a sweep removed the live object {removed} times in {tries}"
+        );
+    }
+
     /// An object of another user is left alone, dead or not: root would otherwise remove it, and
     /// any user could on a /dev/shm without the sticky bit.
     #[test]
