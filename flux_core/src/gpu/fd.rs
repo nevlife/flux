@@ -897,6 +897,28 @@ mod tests {
         assert_eq!(leftovers(), 0);
     }
 
+    /// A live endpoint whose name was taken while a sweep held it aside is exchanged with what
+    /// took the name, and that one is judged in turn: here it is dead and goes.
+    #[test]
+    fn a_sweep_exchanges_a_live_endpoint_with_a_dead_one_that_took_its_name() {
+        let path = endpoint("exchange");
+        let aside = format!("{path}{}1.0", super::SWEEPING);
+        let live = socket(0).unwrap();
+        let ino = bind_listening(live.as_raw_fd(), &path).unwrap();
+        std::fs::rename(&path, &aside).unwrap();
+        // Bound and never listening, as in the test above.
+        let dead = socket(0).unwrap();
+        let (addr, len) = super::path_addr(&path).unwrap();
+        // SAFETY: addr and len describe a sockaddr_un.
+        let rc = unsafe { libc::bind(dead.as_raw_fd(), (&raw const addr).cast(), len) };
+        assert_eq!(rc, 0);
+        super::remove_if_dead(&aside, &path);
+        let back = comes_back(&path, ino);
+        unlink(&path);
+        assert!(back, "the live endpoint is not back at its name");
+        assert_eq!(super::file_ino(&aside), None);
+    }
+
     /// A sweep holds an endpoint under a name of its own while it judges it. Another sweep that
     /// meets that name meanwhile leaves it: its owner puts a live endpoint back. The endpoint's
     /// own age says nothing here, a live one being as old as its server.
