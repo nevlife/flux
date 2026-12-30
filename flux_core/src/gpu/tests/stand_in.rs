@@ -666,12 +666,14 @@ fn a_forked_child_makes_no_driver_call() {
     if pid == 0 {
         let refused = matches!(Stream::create(), Err(Error::Unsupported(m)) if m.contains("fork"));
         drop(v);
+        // Skipped, not failed: the release asked nothing of a stream the child does not have.
+        let skipped = s.fence_failed() == 0;
         drop(s);
         drop(p);
         drop(stream);
         let quiet = fake::calls() == before;
         // SAFETY: ends the child without running the parent's exit handlers.
-        unsafe { libc::_exit(i32::from(!(refused && quiet))) };
+        unsafe { libc::_exit(i32::from(!(refused && quiet && skipped))) };
     }
     let mut status = 0;
     // SAFETY: waits for the child forked above.
