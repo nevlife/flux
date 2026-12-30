@@ -49,6 +49,24 @@ impl Default for GpuHeap {
     }
 }
 
+/// Where a slot's bytes are, for a consumer that takes a buffer. Good while its frame or loan lives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Memory {
+    pub device_type: i32,
+    pub device_id: i32,
+    /// Null when the host cannot address the bytes. Beside `CUDA`, the host's own copy of them.
+    pub host_ptr: *mut u8,
+    pub device_ptr: u64,
+    pub size: usize,
+}
+
+/// `DLPack`'s `DLDeviceType`; `CUDA_HOST` is host memory the device reads in place.
+impl Memory {
+    pub const CPU: i32 = 1;
+    pub const CUDA: i32 = 2;
+    pub const CUDA_HOST: i32 = 3;
+}
+
 /// A block of a frame and this subscriber's copy of it: its descriptor offset, its length, and
 /// the copy's address, in host memory or (for a GPU subscriber) device memory.
 #[repr(C)]
@@ -164,6 +182,11 @@ impl Frame {
     /// subscriber's mapping.
     pub fn device_ptr(&self) -> u64 {
         self.sh.device_ptr(self.slot)
+    }
+
+    pub fn memory(&self) -> Memory {
+        #[allow(clippy::cast_possible_truncation)]
+        self.sh.memory(self.slot, self.meta.nbytes as usize)
     }
 
     /// The image layout of the slot, None but in an image slot with a declared format.

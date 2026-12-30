@@ -24,7 +24,7 @@ use crate::segment::{ControlArea, Segment};
 use crate::sys::{self, PiMutex};
 use crate::trace::event;
 
-use super::view::{GpuBlock, GpuHeap};
+use super::view::{GpuBlock, GpuHeap, Memory};
 use super::{COUNT_CORRUPT, SWEEP_NS};
 
 /// Where each block's copy starts in a subscriber's buffer, as the device's blocks do.
@@ -846,6 +846,30 @@ impl ChannelShared {
                 Some(unsafe { buf.base().add(self.slot_offset(slot)) })
             }
             _ => None,
+        }
+    }
+
+    pub(super) fn memory(&self, slot: u32, size: usize) -> Memory {
+        let host_ptr = self.host_slot(slot).unwrap_or(std::ptr::null_mut());
+        let device_ptr = self.device_ptr(slot);
+        // A discrete GPU's subscriber of a host payload reads its own device copy.
+        let device_type = if device_ptr == 0 {
+            Memory::CPU
+        } else if host_ptr.is_null() || self.stages_to_device() {
+            Memory::CUDA
+        } else {
+            Memory::CUDA_HOST
+        };
+        let device_id = match &self.gpu {
+            Some(g) if device_ptr != 0 => g.stream.device(),
+            _ => 0,
+        };
+        Memory {
+            device_type,
+            device_id,
+            host_ptr,
+            device_ptr,
+            size,
         }
     }
 

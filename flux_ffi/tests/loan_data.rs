@@ -27,10 +27,22 @@ fn a_second_loan_data_keeps_the_first_pointer_valid() {
     // SAFETY: bytes 1..64 of the loan.
     unsafe { rest.write_bytes(7, 63) };
     // SAFETY: as above.
+    let m = unsafe { flux_loan_memory(l) };
+    assert_eq!((m.device_type, m.device_id, m.device_ptr), (1, 0, 0));
+    assert_eq!((m.host_ptr, m.size), (p, 64));
+    // SAFETY: the first byte of the loan.
+    unsafe { m.host_ptr.write(2) };
+    // SAFETY: as above.
+    unsafe { p.write(1) };
+    // SAFETY: as above.
     let sent = unsafe { flux_loan_commit(l) };
     assert_eq!(sent, flux_published::FLUX_PUBLISHED_OK);
     // SAFETY: as above.
     assert!(unsafe { flux_loan_data(l, cap) }.is_null());
+    // SAFETY: as above.
+    let ended = unsafe { flux_loan_memory(l) };
+    assert_eq!((ended.device_type, ended.size), (0, 0));
+    assert!(ended.host_ptr.is_null());
     // SAFETY: as above.
     unsafe { flux_loan_abort(l) };
     // SAFETY: as above.

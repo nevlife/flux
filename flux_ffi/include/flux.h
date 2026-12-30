@@ -289,6 +289,16 @@ typedef struct flux_qos {
   uint32_t max_borrow;
 } flux_qos;
 
+// Good while its frame (read-only) or loan lives, all 0 without one. `device_type` is `DLPack`'s:
+// CPU 1, CUDA 2 (a `host_ptr` is then another copy), CUDA host 3 (the device reads it in place).
+typedef struct flux_memory {
+  int32_t device_type;
+  int32_t device_id;
+  uint8_t *host_ptr;
+  uint64_t device_ptr;
+  size_t size;
+} flux_memory;
+
 // A frame's planes in an image slot. `pitch` is the row length, the `step` a message carries.
 typedef struct flux_image_layout {
   uint32_t encoding;
@@ -505,6 +515,8 @@ void *flux_loan_stream(const struct flux_loan *l);
 
 uint64_t flux_loan_device_ptr(const struct flux_loan *l);
 
+struct flux_memory flux_loan_memory(const struct flux_loan *l);
+
 // False but in an image slot with a declared format.
 bool flux_loan_image_layout(const struct flux_loan *l, struct flux_image_layout *out);
 
@@ -541,6 +553,8 @@ void *flux_frame_stream(const struct flux_frame *v);
 
 // The frame's device address, 0 when the channel declared no stream.
 uint64_t flux_frame_device_ptr(const struct flux_frame *v);
+
+struct flux_memory flux_frame_memory(const struct flux_frame *v);
 
 bool flux_frame_image_layout(const struct flux_frame *v, struct flux_image_layout *out);
 

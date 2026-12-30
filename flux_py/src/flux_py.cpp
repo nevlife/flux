@@ -654,6 +654,13 @@ public:
     return flux_py::numpy_view(a.data(), a.size(), flux_py::as_descr(descr), hold(), false);
   }
 
+  // Addresses alone hold nothing, so a CUDA frame's are given as its arrays are, in its scope.
+  [[nodiscard]] auto memory() const -> flux::Memory
+  {
+    in_scope();
+    return held_->v.memory();
+  }
+
   [[nodiscard]] auto valid() const noexcept -> bool { return held_ && held_->v.valid(); }
   [[nodiscard]] auto stamp_ns() const noexcept -> std::optional<std::uint64_t>
   {
@@ -978,6 +985,15 @@ public:
     idle();
     end();
     seal();
+  }
+
+  [[nodiscard]] auto memory() const -> flux::Memory
+  {
+    idle();
+    if (!w_) {
+      throw flux_py::UsageError("flux: the loan is already committed or aborted");
+    }
+    return w_.memory();
   }
 
   [[nodiscard]] auto valid() const noexcept -> bool { return !busy_ && w_.valid(); }
@@ -2256,6 +2272,16 @@ NB_MODULE(_flux, m)
       },
       "Until the work queued on it so far has run; False when it could not wait.");
 
+  nb::class_<flux::Memory>(
+    m, "Memory",
+    "Where a frame's or loan's bytes are; it does not hold the slot. Pointers are ints, 0 for "
+    "none.")
+    .def_ro("device_type", &flux::Memory::device_type)
+    .def_ro("device_id", &flux::Memory::device_id)
+    .def_prop_ro("host_ptr", [](const flux::Memory & a) { return addr_of(a.host_ptr); })
+    .def_prop_ro("device_ptr", [](const flux::Memory & a) { return addr_of(a.device_ptr); })
+    .def_ro("size", &flux::Memory::size);
+
   nb::class_<DeviceSpan>(m, "DeviceSpan")
     .def_prop_ro("__cuda_array_interface__", &DeviceSpan::cai)
     .def("__dlpack__", &DeviceSpan::dlpack)
@@ -2300,6 +2326,7 @@ NB_MODULE(_flux, m)
     .def("__bytes__", [](const Frame & f) { return f.host_array().attr("tobytes")(); })
     .def_prop_ro("aux", &Frame::aux)
     .def_prop_ro("on_device", &Frame::on_device)
+    .def_prop_ro("memory", &Frame::memory)
     .def_prop_ro("valid", &Frame::valid)
     .def("__bool__", &Frame::valid)
     .def_prop_ro("stamp_ns", &Frame::stamp_ns)
@@ -2319,6 +2346,7 @@ NB_MODULE(_flux, m)
     .def_prop_ro("valid", &Loan::valid)
     .def("__bool__", &Loan::valid)
     .def_prop_ro("capacity", &Loan::capacity)
+    .def_prop_ro("memory", &Loan::memory)
     .def_prop_ro("aux", [](nb::handle self) { return nb::inst_ptr<Loan>(self)->aux(self); })
     .def_prop_rw("aux_len", &Loan::aux_len, &Loan::set_aux_len)
     .def_prop_ro("_heap", &Loan::heap)

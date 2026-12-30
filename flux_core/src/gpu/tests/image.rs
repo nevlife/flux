@@ -5,7 +5,7 @@ use crate::channel::{Alloc, PublisherConfig, soon};
 use crate::gpu::{Stream, probe};
 use crate::layout::NO_SCHEMA;
 use crate::qos::{MemoryPolicy, QoS};
-use crate::{Channel, Error, ImageSlots, Published};
+use crate::{Channel, Error, ImageSlots, Memory, Published};
 
 fn integrated() -> bool {
     let p = probe(0);
@@ -131,6 +131,8 @@ fn a_publisher_with_a_stream_reaches_its_image_slots_on_the_device() {
         slot.data_mut()[..4096].fill(k + 10);
         let at = slot.device_ptr();
         assert_ne!(at, 0, "slot {k}");
+        let m = slot.memory();
+        assert_eq!((m.device_type, m.device_ptr), (Memory::CUDA_HOST, at));
         assert_eq!(read_back(copy, at, 4096), vec![k + 10; 4096], "slot {k}");
         fill(memset, at, k + 20, 4096, &stream);
         assert!(stream.wait());

@@ -118,6 +118,35 @@ TEST(Channel, ALoanPublishesOnlyOnCommit)
   EXPECT_EQ(text(ch.take()), "hello");
 }
 
+// As Python's test_a_host_loan_and_frame_give_their_memory_in_one_call.
+TEST(Channel, AHostLoanAndFrameGiveTheirMemoryInOneCall)
+{
+  flux::detail::Channel ch(4096, 4);
+  flux::Loan w = ch.loan();
+  ASSERT_TRUE(w);
+  const flux::Memory m = w.memory();
+  EXPECT_EQ(m.device_type, 1);
+  EXPECT_EQ(m.device_id, 0);
+  EXPECT_EQ(m.host_ptr, w.data());
+  EXPECT_EQ(m.device_ptr, nullptr);
+  EXPECT_EQ(m.size, w.capacity());
+  std::memcpy(m.host_ptr, "abc", 3);
+  ASSERT_EQ(w.commit(3), flux::Published::Ok);
+  EXPECT_EQ(w.memory().device_type, 0);
+
+  flux::Frame v = ch.take();
+  ASSERT_TRUE(v);
+  const flux::Memory f = v.memory();
+  EXPECT_EQ(f.device_type, 1);
+  EXPECT_EQ(f.host_ptr, v.data());
+  EXPECT_EQ(f.device_ptr, nullptr);
+  ASSERT_EQ(f.size, 3U);
+  EXPECT_EQ(std::memcmp(f.host_ptr, "abc", 3), 0);
+  v.release();
+  EXPECT_EQ(v.memory().device_type, 0);
+  EXPECT_EQ(v.memory().host_ptr, nullptr);
+}
+
 TEST(Channel, ATypedFrameCarriesItsShape)
 {
   flux::detail::Channel ch(64, 2);

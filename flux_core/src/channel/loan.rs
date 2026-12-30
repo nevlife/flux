@@ -11,7 +11,7 @@ use crate::trace::{self, event};
 
 use super::hold;
 use super::shared::sweep_orphans;
-use super::{ChannelShared, Owned, Published};
+use super::{ChannelShared, Memory, Owned, Published};
 
 /// A claimed slot. Dropped without commit, it is aborted, and the frame the slot held before is
 /// gone either way, since `data_mut` aliased it. It may be committed or dropped on another thread:
@@ -159,6 +159,11 @@ impl Loan {
     /// The slot's device address, 0 when the channel declared no stream.
     pub fn device_ptr(&self) -> u64 {
         self.sh.device_ptr(self.slot)
+    }
+
+    /// `size` is the slot's capacity.
+    pub fn memory(&self) -> Memory {
+        self.sh.memory(self.slot, self.capacity())
     }
 
     /// The image layout of the slot, None but in an image slot with a declared format.

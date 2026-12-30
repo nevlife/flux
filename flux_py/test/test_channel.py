@@ -641,6 +641,28 @@ def test_an_int_where_a_qos_goes_is_its_depth(node):
         flux.Subscription(node, topic("depth"), qos="3")
 
 
+def test_a_host_loan_and_frame_give_their_memory_in_one_call(node):
+    """As C++'s AHostLoanAndFrameGiveTheirMemoryInOneCall."""
+    pub = flux.Publisher(node, topic("memory"), **SMALL)
+    sub = flux.Subscription(node, topic("memory"))
+    loan = pub.loan()
+    m = loan.memory
+    assert (m.device_type, m.device_id, m.device_ptr) == (1, 0, 0)
+    assert (m.host_ptr, m.size) == (loan.array.ctypes.data, loan.capacity)
+    loan.array[:3] = list(b"abc")
+    assert loan.commit(3)
+    with pytest.raises(flux.UsageError, match="already committed"):
+        _ = loan.memory
+
+    frame = sub.take()
+    m = frame.memory
+    assert (m.device_type, m.device_id, m.device_ptr) == (1, 0, 0)
+    assert (m.host_ptr, m.size) == (frame.array.ctypes.data, 3)
+    frame.release()
+    with pytest.raises(flux.UsageError, match="already released"):
+        _ = frame.memory
+
+
 def test_a_frame_copies_its_bytes_from_at_into_a_buffer_as_cpp_does(node):
     """Frame::copy_to(at, dst, n), with the buffer giving n."""
     pub = flux.Publisher(node, topic("copy_to"), **SMALL)

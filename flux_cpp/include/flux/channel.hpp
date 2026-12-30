@@ -218,6 +218,32 @@ enum class ImageEncoding : std::uint32_t {
 };
 using ImageLayout = flux_image_layout;
 
+// Where a frame's or loan's bytes are, for a consumer that takes a buffer. Good while that Frame or
+// Loan holds the slot; a frame's are read-only. All 0 for an empty one.
+struct Memory
+{
+  // DLPack's DLDeviceType: 1 CPU, 2 CUDA, 3 CUDA host, which the device reads in place.
+  int device_type = 0;
+  int device_id = 0;
+  // Null when the host cannot address the bytes. With type 2, the host's own copy of them.
+  void * host_ptr = nullptr;
+  // Null with type 1.
+  void * device_ptr = nullptr;
+  std::size_t size = 0;
+};
+
+namespace detail
+{
+inline auto memory_of(const flux_memory & m) noexcept -> Memory
+{
+  return {
+    m.device_type, m.device_id, m.host_ptr,
+    reinterpret_cast<void *>(  // NOLINT(*-reinterpret-cast,performance-no-int-to-ptr)
+      static_cast<std::uintptr_t>(m.device_ptr)),
+    m.size};
+}
+}  // namespace detail
+
 class Frame;
 
 namespace gpu
@@ -480,6 +506,11 @@ public:
     return reinterpret_cast<const void *>(  // NOLINT(*-reinterpret-cast,performance-no-int-to-ptr)
       static_cast<std::uintptr_t>(flux_frame_device_ptr(raw())));
   }
+  // size() bytes, and both addresses at once.
+  [[nodiscard]] auto memory() const noexcept -> Memory
+  {
+    return detail::memory_of(flux_frame_memory(raw()));
+  }
   // An image slot's planes, if its publisher declared a format.
   [[nodiscard]] auto image_layout() const noexcept -> std::optional<ImageLayout>
   {
@@ -610,6 +641,11 @@ public:
   {
     return reinterpret_cast<void *>(  // NOLINT(*-reinterpret-cast,performance-no-int-to-ptr)
       static_cast<std::uintptr_t>(flux_loan_device_ptr(raw())));
+  }
+  // capacity() bytes, and both addresses at once.
+  [[nodiscard]] auto memory() const noexcept -> Memory
+  {
+    return detail::memory_of(flux_loan_memory(raw()));
   }
   [[nodiscard]] auto image_layout() const noexcept -> std::optional<ImageLayout>
   {

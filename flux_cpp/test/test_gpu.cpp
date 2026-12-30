@@ -291,6 +291,43 @@ TEST_F(Gpu, AFrameWrittenOnTheDeviceReachesHostAndDeviceSubscribers)
   EXPECT_EQ(dev.fence_failed(), 0U);
 }
 
+// An integrated GPU's slot has both addresses, a discrete one's only the device's. As Python's
+// test_a_cuda_loan_and_frame_give_their_memory_in_one_call.
+TEST_F(Gpu, ACudaLoanAndFrameGiveTheirMemoryInOneCall)
+{
+  const std::string name = unique_name("memory");
+  auto pub = flux::detail::Channel::create(
+    name, 1 << 16, 4, flux::kNoSchema, {}, FLUX_DEFAULT_MAX_SUBSCRIBERS,
+    flux::gpu::Stream::create());
+  flux::Loan w = pub.loan();
+  ASSERT_TRUE(w);
+  const int type = pub.device_backed() ? 2 : 3;
+  const flux::Memory m = w.memory();
+  EXPECT_EQ(m.device_type, type);
+  EXPECT_EQ(m.device_id, 0);
+  EXPECT_EQ(m.host_ptr, w.data());
+  EXPECT_EQ(m.device_ptr, w.device_ptr());
+  EXPECT_NE(m.device_ptr, nullptr);
+  EXPECT_EQ(m.size, w.capacity());
+  ASSERT_EQ(driver()->memset(addr(m.device_ptr), 0x6b, 4096, w.stream()), 0);
+  ASSERT_EQ(w.commit(4096), flux::Published::Ok);
+
+  flux::QoS q(4);
+  q.transient_local(4);
+  flux::detail::Watch watch(name);
+  for (const bool device : {false, true}) {
+    auto sub = flux::detail::Channel::open(
+      watch, flux::kNoSchema, q, {}, device ? flux::gpu::Stream::create() : flux::gpu::Stream{});
+    flux::Frame v = sub.take();
+    ASSERT_TRUE(v);
+    const flux::Memory f = v.memory();
+    EXPECT_EQ(f.device_type, device ? type : 1);
+    EXPECT_EQ(f.host_ptr, v.data());
+    EXPECT_EQ(f.device_ptr, v.device_ptr());
+    EXPECT_EQ(f.size, 4096U);
+  }
+}
+
 // Host bytes copied into a loan reach both kinds of subscriber, and a device subscriber copies
 // them back to the host; the host route has a host payload, the device-handle route a device one.
 TEST_F(Gpu, HostBytesCopiedIntoALoanAreCopiedBackByBothKindsOfSubscriber)

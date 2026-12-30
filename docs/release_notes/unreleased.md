@@ -70,6 +70,7 @@
 * 발행자의 동시 발행: 여러 스레드가 한 발행자에서 동시에 발행, loan, commit한다. C++ `PublisherOptions::concurrent_publish`와 Python `concurrent_publish`는 기본으로 활성화되어 있고, C ABI는 `flux_channel_set_concurrent_publish`로 활성화한다. 겹친 호출은 `InUse` 대신 우선순위 상속으로 기다리고, 프레임은 commit한 순서대로 발행된다. 비활성화한 발행자에서 나중에 시작한 commit이 먼저 끝나면 개발 모드가 알린다([concepts.md](../concepts.md#스레드))
 * 이벤트 루프가 executor를 실행한다: Python `flux.Executor.fileno()`와 `spin_some()`으로 asyncio 루프가 flux 콜백을 실행한다(`loop.add_reader(ex, ex.spin_some)`). C는 `flux_executor_fd`와 `flux_executor_dispatch`다 (#2)
 * Python `flux_wrapper`의 ROS 경로가 `device="cuda"`를 지원한다. CUDA Python(`cuda.bindings`)을 import 가능한 경우 발행자의 `alloc_buffer(n)`이 GPU 버퍼를 제공하고, 구독의 `device_data`가 수신한 `data`의 GPU 복사본이다. 전에는 경고를 남기고 `"cpu"`로 바뀌었다 (#3)
+* 프레임과 loan의 메모리 종류, GPU 번호, CPU 주소, GPU 주소, 크기를 한 번에 얻는다(C++ `Frame::memory()`, `Loan::memory()`, Python 속성 `Frame.memory`, `Loan.memory`, C `flux_frame_memory`, `flux_loan_memory`). 종류는 DLPack의 번호이고, 통합 GPU의 슬롯은 CUDA host(3)다([gpu.md](../gpu.md#메모리-정보)) (#15)
 
 ### 버그 수정
 

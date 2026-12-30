@@ -147,6 +147,7 @@ auto flux::create_subscription(node, topic, const QoS & qos, Callback callback,
 | 멤버 | 뜻 |
 | --- | --- |
 | `data()`, `size()` | 슬롯 안 프레임의 주소와 크기(bytes). 읽기 전용이다 |
+| `memory()` | 메모리 종류, CPU 주소, GPU 주소, 크기를 한 번에 담은 `flux::Memory`([gpu.md](gpu.md#메모리-정보)) |
 | `meta()` | `ndim`, `dtype`(`FLUX_DTYPE_*`), `itemsize`, `nbytes`, `shape[]` |
 | `ticket()` | 채널 안의 프레임 번호. 발행 순서대로 증가한다 |
 | `publish_ns()` | commit 시각(`CLOCK_MONOTONIC`) |

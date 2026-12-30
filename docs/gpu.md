@@ -109,6 +109,32 @@ if frame is not None:
 | `__dlpack__` | 범위가 끝나고 그 캡슐로 만든 텐서가 모두 사라진 시점 |
 | `__cuda_array_interface__` | `Frame` 객체가 사라진 시점. 이 속성을 읽기만 해도(`hasattr` 포함) 그렇다. 받는 쪽이 `Frame` 객체를 쥐고 그 메모리를 읽기 때문이다 |
 
+## 메모리 정보
+
+버퍼의 주소와 종류를 받는 라이브러리에 프레임이나 loan을 넘기는 경우 `memory()`(Python 속성 `memory`)를 사용한다. CPU 채널에서도 동작한다. C는 `flux_frame_memory()`와 `flux_loan_memory()`이고 `flux_memory`를 반환한다.
+
+| `flux::Memory`의 필드 | 뜻 |
+| --- | --- |
+| `device_type` | DLPack의 `DLDeviceType` 번호(아래 표) |
+| `device_id` | `device_ptr`이 속한 GPU의 번호이고, `device_type`이 1이면 `0` |
+| `host_ptr` | CPU에서 접근하는 주소이고, CPU에서 접근 불가능하면 `nullptr` |
+| `device_ptr` | GPU에서 접근하는 주소이고, `device_type`이 1이면 `nullptr` |
+| `size` | 프레임은 `size()`, loan은 `capacity()`와 같은 bytes 수 |
+
+| `device_type` | 뜻 | 해당하는 경우 |
+| --- | --- | --- |
+| 1 (CPU) | 호스트 메모리 | 스트림을 선언하지 않은 발행자와 구독, 외장 GPU에서 슬롯이 호스트 메모리인 발행자의 loan |
+| 2 (CUDA) | GPU 메모리 | 외장 GPU의 GPU 메모리 채널, 외장 GPU의 GPU 구독 |
+| 3 (CUDA host) | CPU와 GPU가 복사 없이 함께 접근하는 호스트 메모리 | 통합 GPU에서 스트림을 선언한 발행자와 구독 |
+
+- 주소는 그 `Frame`이나 `Loan`이 슬롯을 점유하는 동안만 유효하다. `Memory`는 슬롯을 점유하지 않는다.
+- 프레임의 메모리는 읽기 전용이다. `host_ptr`과 `device_ptr`의 타입이 `void *`이어도 쓰지 않는다.
+- `device_type`이 2인데 `host_ptr`도 있으면 두 주소는 같은 내용의 서로 다른 메모리다. 외장 GPU의 GPU 구독이 슬롯이 호스트 메모리인 채널의 프레임을 받은 경우다.
+- 통합 GPU에서 Python `__dlpack_device__()`는 같은 메모리의 종류를 2로 반환한다. GPU 주소를 제공하는 프로토콜이기 때문이다.
+- GPU 작업은 `device_ptr()`과 마찬가지로 `stream()`에 올린다.
+- Python의 `host_ptr`과 `device_ptr`은 정수이고, 없으면 0이다. GPU 구독의 `frame.memory`는 `with frame:` 블록이나 콜백 안에서만 읽기 가능하다.
+- 빈 `Frame`이나 끝난 `Loan`은 C++와 C에서 모든 필드가 0이고, Python에서 `flux.UsageError`다.
+
 ## 생성 메시지의 GPU 필드
 
 생성된 어댑터 메시지의 숫자 배열 필드는 GPU에서 쓰고 읽는다. 나머지 필드(헤더, 문자열, 작은 값)는 호스트 슬롯에 저장한다.

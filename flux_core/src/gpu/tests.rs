@@ -691,7 +691,7 @@ mod channel {
     use crate::gpu::{Stream, probe};
     use crate::layout::{DEFAULT_MAX_SUBSCRIBERS, NO_SCHEMA};
     use crate::qos::{MemoryPolicy, QoS};
-    use crate::{Channel, Error, Published, signpost_name};
+    use crate::{Channel, Error, Frame, Memory, Published, signpost_name};
 
     pub(super) fn topic(what: &str) -> String {
         static N: AtomicU32 = AtomicU32::new(0);
@@ -756,6 +756,10 @@ mod channel {
         let w = p.loan().unwrap();
         assert_ne!(w.device_ptr(), 0);
         fill(memset, w.device_ptr(), 0x7e, 4096, &w.stream());
+        let m = w.memory();
+        assert_eq!((m.device_type, m.device_id), (Memory::CUDA_HOST, 0));
+        assert_eq!((m.device_ptr, m.size), (w.device_ptr(), w.capacity()));
+        assert!(!m.host_ptr.is_null());
         assert_eq!(w.commit_len(4096), Published::Ok);
         assert_eq!(p.fence_wait().commit_waits, 1);
 
@@ -763,11 +767,13 @@ mod channel {
         let v = cpu.take().unwrap();
         assert_eq!(v.device_ptr(), 0);
         assert!(v.data().iter().all(|&b| b == 0x7e));
+        assert_eq!(v.memory(), memory_of(&v, Memory::CPU));
         drop(v);
 
         let mut dev = subscriber(&name, Stream::create().unwrap()).unwrap();
         let v = dev.take().unwrap();
         assert_ne!(v.device_ptr(), 0);
+        assert_eq!(v.memory(), memory_of(&v, Memory::CUDA_HOST));
         assert!(
             read_back(copy, v.device_ptr(), 4096)
                 .iter()
@@ -840,6 +846,17 @@ mod channel {
         (0..4096u32).map(|i| (i * 7) as u8).collect()
     }
 
+    /// What `memory` says of a host-readable frame of `device_type`.
+    fn memory_of(v: &Frame, device_type: i32) -> Memory {
+        Memory {
+            device_type,
+            device_id: 0,
+            host_ptr: v.data().as_ptr().cast_mut(),
+            device_ptr: v.device_ptr(),
+            size: v.data().len(),
+        }
+    }
+
     #[test]
     fn a_device_payload_reaches_both_kinds_of_subscriber() {
         let Some((memset, copy)) = gpu() else { return };
@@ -851,11 +868,22 @@ mod channel {
         let mut dev = subscriber(&name, Stream::create().unwrap()).unwrap();
         let mut w = p.loan().unwrap();
         assert!(w.data_mut().is_empty());
+        let m = w.memory();
+        assert_eq!((m.device_type, m.device_id), (Memory::CUDA, 0));
+        assert_eq!((m.device_ptr, m.size), (w.device_ptr(), w.capacity()));
+        assert!(m.host_ptr.is_null());
         fill(memset, w.device_ptr(), 0x21, 4096, &w.stream());
         assert_eq!(w.commit_len(4096), Published::Ok);
 
         let v = dev.take().unwrap();
         assert!(v.data().is_empty() && !v.host_addressable());
+        let m = v.memory();
+        assert!(m.host_ptr.is_null());
+        assert_eq!(
+            (m.device_type, m.device_ptr),
+            (Memory::CUDA, v.device_ptr())
+        );
+        assert_eq!((m.device_id, m.size), (0, 4096));
         assert_eq!(v.meta().nbytes, 4096);
         assert!(
             read_back(copy, v.device_ptr(), 4096)
@@ -867,6 +895,7 @@ mod channel {
         let v = cpu.take().unwrap();
         assert!(v.host_addressable());
         assert_eq!((v.device_ptr(), v.stream().declared()), (0, false));
+        assert_eq!(v.memory(), memory_of(&v, Memory::CPU));
         assert_eq!(v.data().len(), 4096);
         assert!(v.data().iter().all(|&b| b == 0x21));
     }
@@ -999,6 +1028,7 @@ mod channel {
         let first = dev.take().unwrap();
         let second = dev.take().unwrap();
         assert!(first.host_addressable() && first.data() == &bytes[..]);
+        assert_eq!(first.memory(), memory_of(&first, Memory::CUDA));
         assert_ne!(first.device_ptr(), second.device_ptr());
         assert!(first.stream().wait());
         assert_eq!(read_back(copy, first.device_ptr(), bytes.len()), bytes);
@@ -1327,6 +1357,42 @@ mod channel {
         let mut p = publisher(&name, Stream::create().unwrap());
         let mut w = p.loan().unwrap();
         assert_eq!(w.device_ptr(), w.data_mut().as_ptr() as u64);
+        let m = w.memory();
+        assert_eq!(m.device_type, Memory::CUDA_HOST);
+        assert_eq!(m.host_ptr as u64, m.device_ptr);
+    }
+
+    /// A generated type's publisher keeps host slots on a discrete GPU, which does not read them;
+    /// its GPU subscriber reads a copy on the device.
+    #[test]
+    fn host_slots_of_a_stream_publisher_are_cpu_memory_on_a_discrete_gpu() {
+        const TYPED: u64 = 0x15;
+        if gpu().is_none() {
+            return;
+        }
+        let Some(_route) = discrete() else { return };
+        let name = signpost_name(&format!("/hs{}", std::process::id()), TYPED).unwrap();
+        let mem = MemoryPolicy::default();
+        let (stream, no) = (Stream::create().unwrap(), crate::trace::NO_STAMP);
+        let subs = DEFAULT_MAX_SUBSCRIBERS;
+        let made = Channel::create_on(&name, 4096, 4, subs, 0, TYPED, mem, stream, no, Some(0));
+        let mut p = made.unwrap();
+        assert!(!p.device_backed());
+        let mut dev = Channel::open_on(&name, TYPED, mem, Stream::create().unwrap(), no).unwrap();
+        let mut w = p.loan().unwrap();
+        let host_ptr = w.data_mut().as_mut_ptr();
+        let want = Memory {
+            device_type: Memory::CPU,
+            device_id: 0,
+            host_ptr,
+            device_ptr: 0,
+            size: w.capacity(),
+        };
+        assert_eq!(w.memory(), want);
+        assert_eq!(w.commit_len(64), Published::Ok);
+        let v = dev.take().unwrap();
+        assert_ne!(v.device_ptr(), 0);
+        assert_eq!(v.memory(), memory_of(&v, Memory::CUDA));
     }
 
     #[test]

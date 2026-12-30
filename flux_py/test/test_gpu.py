@@ -109,6 +109,32 @@ def test_a_frame_written_on_the_device_reaches_host_and_device_subscribers(node)
     assert dev.fence_wait.release_waits == 1 and dev.fence_failed == 0
 
 
+def test_a_cuda_loan_and_frame_give_their_memory_in_one_call(node):
+    """As C++'s ACudaLoanAndFrameGiveTheirMemoryInOneCall; a frame's only in its scope."""
+    pub = flux.Publisher(node, topic("memory"), device="cuda", **SMALL)
+    cpu = flux.Subscription(node, topic("memory"), qos=flux.QoS(depth=4))
+    dev = flux.Subscription(node, topic("memory"), qos=flux.QoS(depth=4), device="cuda")
+    kind = 2 if pub.device_backed else 3
+    loan = pub.loan((256,), "float32")
+    m = loan.memory
+    assert (m.device_type, m.device_id, m.size) == (kind, 0, loan.capacity)
+    assert m.device_ptr == loan.__cuda_array_interface__["data"][0] != 0
+    assert (m.host_ptr == 0) == pub.device_backed
+    write_on_device(loan, 1.5)
+    assert loan.commit() == flux.Published.OK
+
+    m = cpu.take().memory
+    assert (m.device_type, m.device_ptr, m.size) == (1, 0, 1024) and m.host_ptr != 0
+    frame = dev.take()
+    with pytest.raises(flux.UsageError, match="with frame"):
+        _ = frame.memory
+    with frame as f:
+        m = f.memory
+        assert (m.device_type, m.device_id, m.size) == (kind, 0, 1024)
+        assert m.device_ptr == f.__cuda_array_interface__["data"][0]
+        assert (m.host_ptr == 0) == pub.device_backed
+
+
 def test_host_bytes_copied_into_a_loan_are_copied_back_to_the_host(node):
     """Into a slot of device or host memory alike; the frame's copy keeps its dtype and shape and
     needs no `with` block, as does its copy into a host buffer from a byte offset."""
@@ -977,6 +1003,8 @@ CHILD = textwrap.dedent(
         raise SystemExit("a device loan handed out a host array")
     except RuntimeError:
         pass
+    m = loan.memory
+    assert (m.device_type, m.host_ptr) == (2, 0) and m.device_ptr != 0
     with torch.cuda.stream(torch.cuda.ExternalStream(loan.stream)):
         torch.as_tensor(loan, device="cuda").fill_(1.25)
     assert loan.commit() == flux.Published.OK

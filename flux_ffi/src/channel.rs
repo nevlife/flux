@@ -433,6 +433,37 @@ fn image_layout_out(l: Option<flux_core::ImageLayout>, out: *mut flux_image_layo
     true
 }
 
+/// Good while its frame (read-only) or loan lives, all 0 without one. `device_type` is `DLPack`'s:
+/// CPU 1, CUDA 2 (a `host_ptr` is then another copy), CUDA host 3 (the device reads it in place).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct flux_memory {
+    pub device_type: i32,
+    pub device_id: i32,
+    pub host_ptr: *mut u8,
+    pub device_ptr: u64,
+    pub size: usize,
+}
+
+fn memory_out(m: Option<flux_core::Memory>) -> flux_memory {
+    m.map_or(
+        flux_memory {
+            device_type: 0,
+            device_id: 0,
+            host_ptr: std::ptr::null_mut(),
+            device_ptr: 0,
+            size: 0,
+        },
+        |m| flux_memory {
+            device_type: m.device_type,
+            device_id: m.device_id,
+            host_ptr: m.host_ptr,
+            device_ptr: m.device_ptr,
+            size: m.size,
+        },
+    )
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn flux_publisher_config_default() -> flux_publisher_config {
     let d = PublisherConfig::default();
@@ -876,6 +907,17 @@ pub unsafe extern "C" fn flux_loan_device_ptr(l: *const flux_loan) -> u64 {
         .map_or(0, Loan::device_ptr)
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_loan_memory(l: *const flux_loan) -> flux_memory {
+    // SAFETY: flux_loan is sized and aligned for LoanCell (asserted above).
+    let cell = unsafe { &*l.cast::<LoanCell>() };
+    // The pointer flux_loan_data hands out, which a write through another one would invalidate.
+    memory_out(cell.slot.get().map(|w| flux_core::Memory {
+        host_ptr: cell.payload,
+        ..w.memory()
+    }))
+}
+
 /// False but in an image slot with a declared format.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_loan_image_layout(
@@ -1048,6 +1090,12 @@ pub unsafe extern "C" fn flux_frame_stream(v: *const flux_frame) -> *mut c_void 
 pub unsafe extern "C" fn flux_frame_device_ptr(v: *const flux_frame) -> u64 {
     // SAFETY: valid view storage.
     unsafe { view_ref(v) }.get().map_or(0, Frame::device_ptr)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_frame_memory(v: *const flux_frame) -> flux_memory {
+    // SAFETY: valid view storage.
+    memory_out(unsafe { view_ref(v) }.get().map(Frame::memory))
 }
 
 #[unsafe(no_mangle)]

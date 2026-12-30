@@ -25,7 +25,7 @@ pub mod trace;
 
 pub use channel::hold;
 pub use channel::{
-    Alloc, Channel, Frame, GpuBlock, GpuHeap, Growth, Heap, ImageSlots, Loan, Published,
+    Alloc, Channel, Frame, GpuBlock, GpuHeap, Growth, Heap, ImageSlots, Loan, Memory, Published,
     PublisherConfig, PublisherWatch, Refused, ReleaseMode,
 };
 pub use channel::{keep_releases, release_kept};

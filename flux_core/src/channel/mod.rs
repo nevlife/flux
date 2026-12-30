@@ -50,7 +50,7 @@ pub use loan::{Heap, Loan};
 use loan::{fence_failed, fits, meta_from};
 pub(crate) use shared::{ChannelShared, Owned, Waiter};
 pub use shared::{keep_releases, release_kept};
-pub use view::{Frame, GpuBlock, GpuHeap};
+pub use view::{Frame, GpuBlock, GpuHeap, Memory};
 
 const MAX_RETRIES: u32 = 64;
 // A claim re-reads the slots ahead of a free one at most this often, and starts over at most as
