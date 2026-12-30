@@ -1462,6 +1462,27 @@ mod wakes {
         assert_eq!(ex.dispatch().unwrap(), 1);
     }
 
+    /// The same on the parked wait: the parker starts from the value the pass sampled, so the
+    /// frame rings it at once.
+    #[test]
+    fn a_frame_after_the_pass_sampled_ends_the_next_parked_wait_at_once() {
+        let (mut publisher, ch) = topic("sampled_parked");
+        let mut ex = Executor::new().unwrap();
+        ex.parked = true;
+        let held = Arc::new(Mutex::new(Vec::new()));
+        ex.add(Keeping { ch, held }, 0).unwrap();
+        assert_eq!(ex.dispatch().unwrap(), 0);
+        assert_eq!(publisher.publish(b"a"), Published::Ok);
+        trace::drain();
+        ex.wait_for_work(-1).unwrap();
+        assert_ne!(
+            woke(),
+            trace::WAKE_TIMEOUT.word(),
+            "slept on a frame that came after the sample"
+        );
+        assert_eq!(ex.dispatch().unwrap(), 1);
+    }
+
     /// Takes nothing, however ready its channel: as a source whose takes its channel refuses.
     struct Declining(Channel);
 
