@@ -1295,6 +1295,26 @@ mod tests {
         assert!(epoch != 0 && epoch != 1, "epoch {epoch}");
     }
 
+    /// A dead object under the next epoch's name, as a publisher that died before it advertised
+    /// leaves, is removed and its name taken: no random epoch is drawn for it.
+    #[test]
+    fn a_publisher_removes_a_dead_object_under_its_next_name_and_takes_the_name() {
+        let key = format!("/d{}_dead_next", std::process::id());
+        let name = signpost_name(&key, NO_SCHEMA).unwrap();
+        // The first sweep of the process would remove the planted object itself.
+        super::sweep_dead_once();
+        let next = super::segment_name(&name, 1);
+        drop(crate::sys::shm_open(&next, libc::O_CREAT | libc::O_RDWR).unwrap());
+        let p =
+            open_publisher_segment(&name, 64, 1, DEFAULT_MAX_SUBSCRIBERS, 0, NO_SCHEMA, None, 1);
+        let epoch = read_channel_stats(&name).epoch;
+        if epoch != 1 {
+            crate::sys::shm_unlink(&next);
+        }
+        assert!(p.is_ok(), "{:?}", p.err());
+        assert_eq!(epoch, 1, "the dead object was left under its name");
+    }
+
     /// A segment whose publisher died with it still named is removed by the sweep, and so is its
     /// signpost that nobody uses; a live publisher's segment is kept.
     #[test]
