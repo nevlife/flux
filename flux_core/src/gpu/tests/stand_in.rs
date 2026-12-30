@@ -75,6 +75,43 @@ fn a_commit_publishes_once_the_work_on_its_stream_is_done() {
     assert_eq!(r, Published::Ok);
 }
 
+/// A copying publish reads its source only once the work on its stream is done: that work may be
+/// what fills the source. The source is mapped twice, and the second mapping is the work's.
+#[test]
+fn a_copying_publish_reads_its_source_once_the_work_on_its_stream_is_done() {
+    if !stand_in("a_copying_publish_reads_its_source_once_the_work_on_its_stream_is_done") {
+        return;
+    }
+    let stream = Stream::create().unwrap();
+    let name = topic("copysrc");
+    let mut p = publisher(&name, stream.clone());
+    let mut s = subscriber(&name, Stream::default()).unwrap();
+    let n = 1 << 12;
+    let shm = format!("/flux.gputest.src.{}", std::process::id());
+    let fd = sys::shm_open(&shm, libc::O_CREAT | libc::O_RDWR).unwrap();
+    sys::shm_unlink(&shm);
+    sys::allocate(fd.as_raw_fd(), n).unwrap();
+    let read = sys::map_shared(fd.as_raw_fd(), n).unwrap();
+    let written = sys::map_shared(fd.as_raw_fd(), n).unwrap();
+    // SAFETY: mapped above with n bytes, and unmapped only after the publish returned.
+    let source = unsafe { std::slice::from_raw_parts(read.as_ptr().cast_const(), 8) };
+    fake::submit(&stream);
+    let r = returns_within(
+        move || p.publish(source),
+        || {
+            // SAFETY: the other mapping of the same n bytes.
+            unsafe { written.as_ptr().write_bytes(7, 8) };
+            fake::finish(&stream);
+        },
+    );
+    assert_eq!(r, Published::Ok);
+    assert_eq!(s.take().unwrap().data(), &[7; 8], "read before the work");
+    for base in [read, written] {
+        // SAFETY: mapped above with n bytes; the publish returned and nothing else refers to it.
+        unsafe { sys::munmap(base, n) };
+    }
+}
+
 #[test]
 fn a_release_gives_its_slot_back_once_the_work_on_its_stream_is_done() {
     if !stand_in("a_release_gives_its_slot_back_once_the_work_on_its_stream_is_done") {
