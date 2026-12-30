@@ -281,6 +281,26 @@ fn a_scope_inside_a_scope_is_not_opened() {
     hold::close(true);
 }
 
+/// An executor that runs a callback inside a scope its caller opened leaves that scope open: a
+/// commit the callback made stays held until the caller closes it.
+#[test]
+fn an_executor_inside_a_scope_leaves_its_callers_scope_open() {
+    let name = topic("nested");
+    let out = Arc::new(Mutex::new(publisher(&name, true)));
+    let mut seen = subscriber(&name, 8);
+    let o = Arc::clone(&out);
+    assert!(hold::open());
+    let delivered = run_once(move || {
+        assert_eq!(lock(&o).publish(&[1]), Published::Ok);
+        Ok(())
+    });
+    let early = seen.ready();
+    hold::close(true);
+    assert_eq!(delivered.unwrap(), 1);
+    assert!(!early, "the executor closed its caller's scope");
+    assert_eq!(taken(&mut seen), [1]);
+}
+
 /// A held frame released at the end of one callback reaches the next stage on the same executor in
 /// the same pass, also when that stage was visited first and found nothing.
 #[test]
