@@ -10,8 +10,9 @@
 
 use std::cmp::Reverse;
 use std::ffi::c_void;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering, fence};
 use std::thread::{self, JoinHandle};
 use std::{mem, ptr};
 
@@ -348,6 +349,133 @@ impl Drop for Parker {
     }
 }
 
+/// The wait the notifier thread makes next, posted after a pass.
+struct Post {
+    set: Vec<sys::Waitv>,
+    /// Keep the words of `set` mapped.
+    owners: Vec<Arc<dyn Parked>>,
+    timeout_ns: i64,
+    fresh: bool,
+}
+
+struct Watched {
+    /// Bumped under `post` by every post, and by the pass that outdates the one before.
+    turn: AtomicU32,
+    post: sys::PiMutex<Post>,
+    stop: AtomicBool,
+    /// The errno of a wait the kernel refused, for the next pass to report; 0 for none.
+    failed: AtomicI32,
+    fd: OwnedFd,
+}
+
+impl Watched {
+    /// Waits where `wait_for_work` would, and makes the descriptor readable where it would return.
+    fn watch(&self) {
+        let (mut set, mut owners) = (Vec::new(), Vec::new());
+        loop {
+            let mut post = self.post.lock();
+            let turn = self.turn.load(Ordering::Relaxed);
+            // Read under the lock: the stop is stored before the bump that would end the sleep.
+            // order: notifier_stop
+            if self.stop.load(Ordering::Acquire) {
+                return;
+            }
+            if !post.fresh {
+                drop(post);
+                sys::futex_wait_private(&self.turn, turn, -1);
+                continue;
+            }
+            post.fresh = false;
+            mem::swap(&mut set, &mut post.set);
+            mem::swap(&mut owners, &mut post.owners);
+            let timeout_ns = post.timeout_ns;
+            drop(post);
+            // An error ends the wait as a wake does, and the pass it asks for reports it.
+            if let Err(e) = sys::futex_waitv(&set, timeout_ns) {
+                self.failed
+                    .store(e.raw_os_error().unwrap_or(libc::EIO), Ordering::Relaxed);
+            }
+            // order: notifier_turn
+            if self.turn.load(Ordering::Acquire) == turn {
+                sys::eventfd_signal(&self.fd);
+            }
+            set.clear();
+            owners.clear();
+        }
+    }
+
+    /// Ends the wait of the last post without a signal from it, and takes back a post the thread
+    /// has not read. `spare` comes back empty: what it held is let go outside the lock.
+    fn outdate(&self, ctl: &Control, spare: &mut Vec<Arc<dyn Parked>>) {
+        let mut post = self.post.lock();
+        self.turn.fetch_add(1, Ordering::Release); // order: notifier_turn
+        post.fresh = false;
+        mem::swap(&mut post.owners, spare);
+        drop(post);
+        spare.drain(..).for_each(sys::retire);
+        sys::futex_wake_private(&self.turn);
+        ctl.poke();
+    }
+}
+
+/// The thread behind `Executor::fd`, made by its first call.
+struct Notifier {
+    watched: Arc<Watched>,
+    ctl: Arc<Control>,
+    thread: Option<JoinHandle<()>>,
+    born: u32,
+}
+
+impl Notifier {
+    fn spawn(ctl: &Arc<Control>) -> Result<Notifier> {
+        sys::watch_fork();
+        let watched = Arc::new(Watched {
+            turn: AtomicU32::new(0),
+            post: sys::PiMutex::new(Post {
+                set: Vec::new(),
+                owners: Vec::new(),
+                timeout_ns: 0,
+                fresh: false,
+            }),
+            stop: AtomicBool::new(false),
+            failed: AtomicI32::new(0),
+            fd: sys::eventfd().map_err(|e| Error::io("eventfd", "executor", e))?,
+        });
+        // The control word is in every set, so the thread keeps it too.
+        let (w, c) = (Arc::clone(&watched), Arc::clone(ctl));
+        let thread = sys::spawn_helper(
+            thread::Builder::new().name("flux-notifier".into()),
+            move || {
+                w.watch();
+                drop(c);
+            },
+        )
+        .map_err(|e| Error::io("spawn", "flux-notifier", e))?;
+        // The first pass attaches and samples, which the first wait relies on.
+        sys::eventfd_signal(&watched.fd);
+        Ok(Notifier {
+            watched,
+            ctl: Arc::clone(ctl),
+            thread: Some(thread),
+            born: sys::fork_gen(),
+        })
+    }
+}
+
+impl Drop for Notifier {
+    fn drop(&mut self) {
+        // A forked child has no copy of the thread, and the lock may be held by it for good.
+        if sys::fork_gen() != self.born {
+            return;
+        }
+        self.watched.stop.store(true, Ordering::Release); // order: notifier_stop
+        self.watched.outdate(&self.ctl, &mut Vec::new());
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 struct Entry<'a> {
     src: Box<dyn Source + 'a>,
     priority: i32,
@@ -384,6 +512,9 @@ pub struct Executor<'a> {
     pass_budget: u32,
     more: bool,
     on_pass: Option<Box<dyn FnMut() -> Result<()> + Send + 'a>>,
+    notifier: Option<Notifier>,
+    /// Kept for `Watched::outdate`, so a pass allocates nothing for it.
+    spare: Vec<Arc<dyn Parked>>,
 }
 
 /// False below Linux 5.16, or when forced by `DISABLE_FUTEX_WAITV_ENV`; refused there while the
@@ -473,6 +604,8 @@ impl<'a> Executor<'a> {
             pass_budget: MAX_DRAIN,
             more: false,
             on_pass: None,
+            notifier: None,
+            spare: Vec::new(),
         })
     }
 
@@ -506,6 +639,10 @@ impl<'a> Executor<'a> {
         self.order = (0..self.entries.len()).collect();
         let entries = &self.entries;
         self.order.sort_by_key(|&i| Reverse(entries[i].priority));
+        // The wait posted before knows nothing of this source: a pass attaches it and posts anew.
+        if let Some(n) = self.notifier.as_ref().filter(|n| n.born == sys::fork_gen()) {
+            sys::eventfd_signal(&n.watched.fd);
+        }
         Ok(())
     }
 
@@ -567,7 +704,75 @@ impl<'a> Executor<'a> {
     /// `yield_now` is asked between callbacks, never before the first: the frame that woke the
     /// wait is always delivered.
     pub fn dispatch_yielding(&mut self, yield_now: impl FnMut() -> bool) -> Result<usize> {
-        self.pass(false, yield_now)
+        // A forked child shares the parent's descriptor and has no thread: it only passes.
+        let Some(watched) = self
+            .notifier
+            .as_ref()
+            .filter(|n| n.born == sys::fork_gen())
+            .map(|n| Arc::clone(&n.watched))
+        else {
+            return self.pass(false, yield_now);
+        };
+        watched.outdate(&self.ctl, &mut self.spare);
+        sys::eventfd_drain(&watched.fd);
+        self.ctl.drain();
+        let delivered = self.pass(false, yield_now);
+        // After a callback that failed too, at once: the pass left its frames without a look at
+        // them, and the loop that reads the descriptor goes on.
+        self.post_wait(&watched, delivered.is_err())?;
+        let failed = watched.failed.swap(0, Ordering::Relaxed);
+        if failed != 0 {
+            let e = std::io::Error::from_raw_os_error(failed);
+            return delivered.and(Err(Error::io("futex_waitv", "executor", e)));
+        }
+        delivered
+    }
+
+    /// A descriptor that is readable while a `dispatch` has something to do: a frame, a wake, a
+    /// source's time, or a look that is due. An event loop polls it and calls `dispatch`, which
+    /// ends by handing the next wait to a thread made here; `wait_for_work` and `spin` are then
+    /// not needed. Closed with the executor. Refused in a forked child of the process that asked
+    /// first.
+    pub fn fd(&mut self) -> Result<RawFd> {
+        let n = match &self.notifier {
+            Some(n) => n,
+            None => self.notifier.insert(Notifier::spawn(&self.ctl)?),
+        };
+        if n.born != sys::fork_gen() {
+            return Err(Error::Unsupported(
+                "the executor's descriptor was made before a fork; make the executor in the child"
+                    .into(),
+            ));
+        }
+        Ok(n.watched.fd.as_raw_fd())
+    }
+
+    /// Posts what `wait_for_work(-1)` would wait on.
+    fn post_wait(&mut self, watched: &Watched, now: bool) -> Result<()> {
+        let timeout_ns = if now || self.more || self.a_source_moved() {
+            0
+        } else {
+            self.until_due(-1)
+        };
+        if self.parked {
+            self.park()?;
+        }
+        // `outdate` left no owners here, and the thread hands its own back cleared.
+        let mut post = watched.post.lock();
+        post.set.clear();
+        post.set.push(self.ctl.waitv());
+        if !self.parked {
+            for (owner, seen) in self.entries.iter().filter_map(park_target) {
+                post.set.push(sys::Waitv::shared(owner.word(), seen));
+                post.owners.push(owner);
+            }
+        }
+        post.timeout_ns = timeout_ns;
+        post.fresh = true;
+        watched.turn.fetch_add(1, Ordering::Release); // order: notifier_turn
+        drop(post);
+        sys::futex_wake_private(&watched.turn);
+        Ok(())
     }
 
     /// `spinning`: a stop ends the pass between callbacks too, as a yield does.

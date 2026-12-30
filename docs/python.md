@@ -146,6 +146,8 @@ flux.create_subscription(node, topic, qos, callback, *, fingerprint=flux.NO_SCHE
 | `spin_until_future_complete(future, timeout_sec=None)` | rclpy와 같은 이름과 인자다. `spin()`이 끝나는 경우와, rclpy `Future`가 완료되거나 취소된 때, `timeout_sec`초가 지난 때 끝난다. `None`이나 음수는 제한이 없다. 시간 제한은 준비된 일을 한 번 처리한 뒤에 보므로, `timeout_sec=0`도 준비된 콜백을 실행한다. 이미 완료되거나 취소된 `future`면 spin하지 않고 바로 반환하고, 그 전에 호출한 `cancel()`은 다음 spin까지 남는다. 셋 다 C++와 같다 |
 | `cancel()` | 어느 스레드, 콜백, signal handler에서든 spin을 끝낸다. 실행 중인 콜백이 반환하면 spin이 끝나고, 그 뒤에 밀려 있던 프레임은 다음 spin이 처리한다. spin 전에 호출하면 다음 `spin()`이 바로 끝난다. C++와 rclcpp의 `cancel()`과 같은 이름이다 |
 | `on_callback(hook)` | flux 콜백마다 콜백 대신 `hook(frames, latest, run)`을 부른다([아래](#콜백-감싸기)) |
+| `fileno()` | `spin_some()`이 할 일이 있는 동안 읽기 가능한 파일 디스크립터를 반환한다([아래](#이벤트-루프에서-실행)) |
+| `spin_some(max_duration_sec=0.0)` | 준비된 flux 콜백을 기다리지 않고 실행하고, 실행한 수를 반환한다([아래](#이벤트-루프에서-실행)) |
 
 - flux 구독만 있으면 executor는 rclpy executor 없이 실행된다. 대기 중에는 GIL을 해제하고, 콜백을 호출할 때와 100 ms마다 GIL을 획득한다.
 - 노드가 있으면 helper 스레드가 GIL 없이 프레임을 기다렸다가 rclpy executor에 task를 넣는다.
@@ -154,6 +156,34 @@ flux.create_subscription(node, topic, qos, callback, *, fingerprint=flux.NO_SCHE
 - flux 처리가 한 번에 1 ms를 넘으면 ROS 콜백에 차례를 넘긴다. 우선순위 규칙은 C++와 같다(값이 큰 구독이 먼저, 같으면 한 프레임씩 번갈아).
 - 연결할 때 거절된 구독은 로그를 한 번 남기고, 발행자가 재시작할 때까지 executor에서 제외된다. 나머지 구독은 계속 실행된다.
 - 커널이 Linux 5.16 미만이거나 seccomp가 `futex_waitv`를 막으면 `flux.Executor()`와 `flux.PartitionedExecutor()` 생성이 `flux.Error`(`Status.UNSUPPORTED`)를 던진다([concepts.md](concepts.md#메모리와-컨테이너)).
+
+### 이벤트 루프에서 실행
+
+asyncio 같은 이벤트 루프가 `spin()` 대신 flux 콜백을 실행하게 한다. 콜백은 루프의 스레드에서 실행된다.
+
+```python
+ex = flux.Executor()
+ex.add(sub)
+
+loop = asyncio.get_running_loop()
+loop.add_reader(ex, ex.spin_some)
+```
+
+| 항목 | 동작 |
+| --- | --- |
+| `fileno()` | 첫 호출이 helper 스레드 하나를 시작하고, 같은 executor는 같은 값을 반환한다 |
+| 읽기 가능한 시점 | 프레임이 도착한 경우, `spin_some()`이 프레임을 남기고 끝난 경우, 기다리던 발행자가 시작된 경우다 |
+| 프레임이 없는 동안 | 연결된 구독이 있으면 100 ms마다 한 번 읽기 가능해지고, 그 `spin_some()`은 0을 반환한다 |
+| `spin_some()` 한 번 | pass 예산(64개)까지 실행한다 |
+| `max_duration_sec` | 콜백을 하나 이상 실행한 뒤 이 시간이 지나면 끝난다. `0`은 제한이 없다 |
+| 콜백의 예외 | `spin_some()`이 그 예외를 던지고, 다음 프레임은 계속 도착한다 |
+| 디스크립터의 수명 | executor가 소멸할 때 닫힌다. 그 전에 `loop.remove_reader(ex)`를 호출한다 |
+
+- rclpy executor나 노드가 있는 `flux.Executor`에서는 `fileno()`와 `spin_some()`이 `flux.UsageError`를 던진다. 디스크립터는 flux 구독의 일만 알린다.
+- `spin()` 중에 호출한 `fileno()`와 `spin_some()`은 `flux.UsageError`를 던진다.
+- `fileno()`를 호출한 executor의 `add_node()`는 `flux.UsageError`를 던진다.
+- fork한 자식 프로세스에서는 executor를 새로 생성한다.
+- C++ `flux::Executor`는 디스크립터를 제공하지 않고, `spin_some()`은 예외를 던진다.
 
 ## executor 없이 읽기
 

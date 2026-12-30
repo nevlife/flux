@@ -1982,6 +1982,19 @@ public:
 
   [[nodiscard]] auto size() const noexcept -> std::size_t { return sources_.size(); }
 
+  // flux.Executor.fileno() and spin_some(): the Python side keeps them off a spin.
+  [[nodiscard]] auto fileno() -> int { return core_->fd(); }
+  // Ends once max_ns has gone by, after at least one callback; 0 for no such limit.
+  auto spin_some(std::int64_t max_ns) -> std::size_t
+  {
+    if (max_ns <= 0) {
+      return core_->dispatch();
+    }
+    const auto end = std::chrono::steady_clock::now() + std::chrono::nanoseconds(max_ns);
+    auto over = [&]() noexcept { return std::chrono::steady_clock::now() >= end; };
+    return core_->dispatch(over);
+  }
+
   // A callback that closes over its executor is the usual case, so the cycle must be
   // collectable.
   auto traverse(visitproc visit, void * arg) const -> int
@@ -2447,6 +2460,8 @@ NB_MODULE(_flux, m)
     .def("poster", &Executor::poster, "post"_a)
     .def("dispatch_pending", &Executor::dispatch_pending, "budget_ns"_a)
     .def("dispatch_posted", &Executor::dispatch_posted, "budget_ns"_a, "generation"_a)
+    .def("fileno", &Executor::fileno)
+    .def("spin_some", &Executor::spin_some, "max_ns"_a)
     .def("__len__", &Executor::size);
 
   m.def("_step_aside", [] { turnstile().step_aside(); });

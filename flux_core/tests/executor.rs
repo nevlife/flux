@@ -1591,3 +1591,196 @@ fn a_time_still_past_after_a_call_does_not_hold_the_pass() {
     assert_eq!(calls.load(Ordering::Relaxed), 1);
     assert!(ex.ready());
 }
+
+/// Whether `fd` turns readable within `ms`.
+fn readable(fd: i32, ms: i32) -> bool {
+    let mut p = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd.
+    let n = unsafe { libc::poll(&raw mut p, 1, ms) };
+    n == 1 && p.revents & libc::POLLIN != 0
+}
+
+/// Passes until the descriptor stays quiet, as an event loop's reader does; the frames delivered.
+/// Quiet for less than the 100 ms after which an attached source asks for a look.
+fn settle(ex: &mut Executor<'_>, fd: i32) -> usize {
+    let mut n = 0;
+    while readable(fd, 30) {
+        n += ex.dispatch().unwrap();
+    }
+    n
+}
+
+/// Well under the 100 ms look, which makes the descriptor readable whatever the wake path does:
+/// ten rounds within this each do not pass on the look alone.
+const SOON_MS: i32 = 20;
+const ROUNDS: u8 = 10;
+
+#[test]
+fn the_descriptor_is_readable_once_a_frame_came_and_quiet_after_its_pass() {
+    let feed = Feed::new("fd_frame");
+    let (src, st) = feed.source(0);
+    let mut ex = executor();
+    ex.add(src, 0).unwrap();
+    let fd = ex.fd().unwrap();
+    assert!(readable(fd, 2000), "the first pass is asked for");
+    assert_eq!(settle(&mut ex, fd), 0);
+    for id in 0..ROUNDS {
+        feed.publish(id);
+        assert!(readable(fd, SOON_MS), "frame {id} came");
+        assert_eq!(ex.dispatch().unwrap(), 1);
+        assert_eq!(st.last_id(), id);
+        assert_eq!(settle(&mut ex, fd), 0);
+    }
+    assert_eq!(ex.fd().unwrap(), fd, "one descriptor an executor");
+}
+
+#[test]
+fn a_pass_that_left_frames_keeps_the_descriptor_readable() {
+    let feed = Feed::new("fd_more");
+    let (src, st) = feed.source(0);
+    let mut ex = executor();
+    ex.add(src, 0).unwrap();
+    ex.set_pass_budget(1).unwrap();
+    let fd = ex.fd().unwrap();
+    assert_eq!(settle(&mut ex, fd), 0);
+    for id in 0..ROUNDS {
+        feed.publish(id);
+        feed.publish(id + 100);
+        assert!(readable(fd, SOON_MS));
+        assert_eq!(ex.dispatch().unwrap(), 1);
+        assert!(ex.has_more());
+        assert!(readable(fd, SOON_MS), "a frame is left in round {id}");
+        assert_eq!(ex.dispatch().unwrap(), 1);
+        assert_eq!(st.last_id(), id + 100);
+        assert_eq!(settle(&mut ex, fd), 0);
+    }
+}
+
+#[test]
+fn a_wake_from_another_thread_makes_the_descriptor_readable() {
+    // No source, so no look: nothing but the wake ends the notifier's wait.
+    let mut ex = executor();
+    let fd = ex.fd().unwrap();
+    assert!(readable(fd, 2000));
+    assert_eq!(ex.dispatch().unwrap(), 0);
+    assert!(!readable(fd, 300), "nothing to do and no look");
+    let handle = ex.handle();
+    thread::spawn(move || handle.wake()).join().unwrap();
+    assert!(readable(fd, 2000));
+    assert_eq!(ex.dispatch().unwrap(), 0);
+    assert!(!readable(fd, 300));
+}
+
+#[test]
+fn a_source_added_after_the_first_pass_is_served_through_the_descriptor() {
+    let feed = Feed::new("fd_added");
+    let mut ex = executor();
+    let fd = ex.fd().unwrap();
+    assert!(readable(fd, 2000));
+    assert_eq!(ex.dispatch().unwrap(), 0);
+    assert!(!readable(fd, 300));
+    let (src, st) = feed.source(0);
+    ex.add(src, 0).unwrap();
+    assert!(readable(fd, SOON_MS), "the new source asks for a pass");
+    assert_eq!(ex.dispatch().unwrap(), 0);
+    feed.publish(4);
+    assert!(readable(fd, SOON_MS));
+    assert_eq!(ex.dispatch().unwrap(), 1);
+    assert_eq!(st.last_id(), 4);
+}
+
+#[test]
+fn frames_left_by_a_callback_that_failed_keep_the_descriptor_readable() {
+    let feed = Feed::new("fd_failed");
+    let (src, st) = feed.source(0);
+    let mut ex = executor();
+    ex.add(src, 0).unwrap();
+    let fd = ex.fd().unwrap();
+    assert_eq!(settle(&mut ex, fd), 0);
+    for id in 0..ROUNDS {
+        feed.publish(id);
+        st.fail_next.store(true, Ordering::Relaxed);
+        assert!(readable(fd, SOON_MS));
+        ex.dispatch().unwrap_err();
+        assert!(
+            readable(fd, SOON_MS),
+            "the frame is still there in round {id}"
+        );
+        assert_eq!(ex.dispatch().unwrap(), 1);
+        assert_eq!(settle(&mut ex, fd), 0);
+    }
+}
+
+#[test]
+fn a_publisher_that_comes_up_later_is_served_at_the_next_look() {
+    let feed = Feed::new("fd_late");
+    *lock(&feed.publisher) = None;
+    let src = feed.lazy_source(0);
+    let st = Arc::clone(&src.st);
+    st.attachable.store(true, Ordering::Relaxed);
+    let mut ex = executor();
+    ex.add(src, 0).unwrap();
+    let fd = ex.fd().unwrap();
+    assert_eq!(settle(&mut ex, fd), 0);
+    feed.restart();
+    // A frame from before the attach is not this subscriber's, so one follows each pass.
+    let t0 = Instant::now();
+    let mut n = 0;
+    while n == 0 && ms_since(t0) < 5000 {
+        assert!(readable(fd, 1000), "a look is due every 100 ms");
+        n += ex.dispatch().unwrap();
+        feed.publish(9);
+    }
+    assert_eq!((n, st.last_id()), (1, 9));
+}
+
+#[test]
+fn a_frame_published_before_the_pass_ends_is_not_missed() {
+    let feed = Feed::new("fd_race");
+    let publish = feed.publisher();
+    let (src, st) = feed.source(0);
+    // The callback publishes the next frame: it lands after the pass sampled and before it arms.
+    let mut left = 50u8;
+    let src = src.on_deliver(move || {
+        if left > 0 {
+            left -= 1;
+            publish(left);
+        }
+    });
+    let mut ex = executor();
+    ex.add(src, 0).unwrap();
+    ex.set_pass_budget(1).unwrap();
+    let fd = ex.fd().unwrap();
+    assert_eq!(settle(&mut ex, fd), 0);
+    feed.publish(100);
+    // Each of the 51 within the time one look takes.
+    for _ in 0..51 {
+        assert!(readable(fd, SOON_MS), "after {} frames", st.delivered());
+        assert_eq!(ex.dispatch().unwrap(), 1);
+    }
+    assert_eq!((st.delivered(), st.last_id()), (51, 0));
+}
+
+#[test]
+fn a_forked_childs_pass_leaves_the_parents_descriptor_as_it_is() {
+    let mut ex = executor();
+    let fd = ex.fd().unwrap();
+    assert!(readable(fd, 2000));
+    // SAFETY: the child only passes, drops and exits.
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        let ok = ex.dispatch().is_ok() && ex.fd().is_err();
+        drop(ex);
+        // SAFETY: ends the child without the harness's exit handlers.
+        unsafe { libc::_exit(i32::from(!ok)) };
+    }
+    let mut status = 0;
+    // SAFETY: the child just forked.
+    unsafe { libc::waitpid(pid, &raw mut status, 0) };
+    assert_eq!(status, 0, "the child's pass, refusal and drop");
+    assert!(readable(fd, 0), "the child took the parent's readiness");
+}

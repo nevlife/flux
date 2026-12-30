@@ -201,6 +201,16 @@ public:
     run(flux_executor_dispatch_yielding(ex_, ask, &yield_now, &n));
     return n;
   }
+  // Readable while dispatch() has something to do: an event loop polls it and calls dispatch(),
+  // and wait_for_work() and spin() are then not needed. Closed with the executor. Its first call
+  // starts a thread.
+  [[nodiscard]] auto fd() -> int
+  {
+    std::int32_t fd = -1;
+    check(flux_executor_fd(ex_, &fd));
+    return fd;
+  }
+
   // Never overlapping a dispatch. A negative timeout waits forever.
   void wait_for_work(std::int64_t timeout_ns) { run(flux_executor_wait_for_work(ex_, timeout_ns)); }
   void spin(std::int64_t tick_ns = FLUX_DEFAULT_TICK_NS) { run(flux_executor_spin(ex_, tick_ns)); }

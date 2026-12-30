@@ -273,6 +273,12 @@ pub unsafe extern "C" fn flux_executor_on_pass(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_executor_fd(ex: *mut flux_executor, out: *mut i32) -> flux_status {
+    // SAFETY: valid handle and a pointer valid for a write.
+    status(unsafe { exec(ex) }.fd().map(|fd| unsafe { write(out, fd) }))
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_executor_dispatch(
     ex: *mut flux_executor,
     delivered: *mut usize,

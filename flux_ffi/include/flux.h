@@ -671,6 +671,8 @@ bool flux_executor_has_more(struct flux_executor *ex);
 
 flux_status flux_executor_on_pass(struct flux_executor *ex, flux_hook f, void *ctx);
 
+flux_status flux_executor_fd(struct flux_executor *ex, int32_t *out);
+
 flux_status flux_executor_dispatch(struct flux_executor *ex, size_t *delivered);
 
 // `yield_now` is asked between callbacks, never before the first.

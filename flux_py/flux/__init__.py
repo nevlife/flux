@@ -646,6 +646,7 @@ class Executor:
         self._stop = False
         self._error = None
         self._ended = threading.Event()
+        self._has_fd = False
 
     def add(self, source, priority=0):
         """A Subscription with a callback, a flux.message_filters.Subscriber, or a Join."""
@@ -679,6 +680,10 @@ class Executor:
         with self._lock:
             if node in self._nodes:
                 return
+            if self._has_fd:
+                raise UsageError(
+                    "flux: add_node() on an executor that gave its descriptor (fileno())"
+                )
             made = self._ros is None
             if made:
                 self._ros = SingleThreadedExecutor(context=node.context)
@@ -710,6 +715,31 @@ class Executor:
             return
         end = None if timeout_sec is None or timeout_sec < 0 else time.monotonic() + timeout_sec
         self._spin(future, end)
+
+    def fileno(self):
+        """A descriptor readable while spin_some() has something to do, for an event loop:
+        loop.add_reader(ex, ex.spin_some). For flux sources only; see docs/python.md."""
+        with self._lock:
+            if self._spinning:
+                raise UsageError("flux: fileno() while spinning")
+            if self._ros is not None:
+                raise UsageError("flux: fileno() on an executor that serves rclpy nodes")
+            self._has_fd = True
+            return self._flux.fileno()
+
+    def spin_some(self, max_duration_sec=0.0):
+        """Runs the ready callbacks without waiting, at most the pass budget; how many ran. As
+        rclcpp's, max_duration_sec ends it once one ran; 0 is no such limit."""
+        with self._lock:
+            if self._spinning:
+                raise UsageError("flux: spin_some() while spinning")
+            if self._ros is not None:
+                raise UsageError("flux: spin_some() on an executor that serves rclpy nodes")
+            self._spinning = True
+        try:
+            return self._flux.spin_some(int(max_duration_sec * 1e9))
+        finally:
+            self._spinning = False
 
     def _spin(self, future, end):
         with self._lock:

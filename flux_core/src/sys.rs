@@ -523,6 +523,31 @@ pub(crate) fn retire<T: Send + 'static>(x: T) {
     drop(x);
 }
 
+/// A counter descriptor a poll reads as readable while it is not 0: non-blocking, closed on exec.
+pub(crate) fn eventfd() -> io::Result<OwnedFd> {
+    // SAFETY: no pointers.
+    let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: just made, owned by no one else.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Makes an eventfd readable. A counter at its limit is readable already.
+pub(crate) fn eventfd_signal(fd: &OwnedFd) {
+    let one = 1u64;
+    // SAFETY: an eventfd takes an 8-byte count.
+    unsafe { libc::write(fd.as_raw_fd(), (&raw const one).cast(), 8) };
+}
+
+/// Makes an eventfd not readable.
+pub(crate) fn eventfd_drain(fd: &OwnedFd) {
+    let mut count = 0u64;
+    // SAFETY: an eventfd gives an 8-byte count; empty, it fails with EAGAIN.
+    unsafe { libc::read(fd.as_raw_fd(), (&raw mut count).cast(), 8) };
+}
+
 pub(crate) fn getpid() -> libc::pid_t {
     // SAFETY: no preconditions.
     unsafe { libc::getpid() }

@@ -1,5 +1,7 @@
+import asyncio
 import gc
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -1341,3 +1343,138 @@ def test_an_idle_flux_only_spin_still_ticks_for_signals_and_its_context(node):
         s.stop()
     print(f"idle flux-only flux.Executor, (seconds, wake-ups): {windows}")
     assert fewest(windows, "spin", lambda s: s / TICK_S + 3), windows
+
+
+def _readable(ex, seconds):
+    return bool(select.select([ex], [], [], seconds)[0])
+
+
+def _settle(ex):
+    while _readable(ex, 0.03):
+        assert ex.spin_some() == 0
+
+
+# The 100 ms look alone makes the descriptor readable: a frame is asked to do it within this, ten
+# times over.
+SOON = 0.02
+
+
+# As C++'s TheDescriptorIsReadableOnceAFrameCame.
+def test_the_descriptor_is_readable_once_a_frame_came(node):
+    pub = flux.Publisher(node, topic("fd"), **SMALL)
+    got = []
+    ex = flux.Executor()
+    assert ex.fileno() == ex.fileno()
+    assert _readable(ex, 2.0)
+    assert ex.spin_some() == 0
+    # Added after the first pass, it asks for one.
+    ex.add(flux.Subscription(node, topic("fd"), callback=lambda v: got.append(bytes(v))))
+    assert _readable(ex, SOON)
+    _settle(ex)
+    for i in range(10):
+        pub.publish(bytes([i]))
+        assert _readable(ex, SOON), i
+        assert ex.spin_some() == 1
+        _settle(ex)
+    assert got == [bytes([i]) for i in range(10)]
+
+
+def test_an_asyncio_loop_runs_the_callbacks_through_the_descriptor(node):
+    pub = flux.Publisher(node, topic("aio"), **SMALL)
+    got = []
+    ex = flux.Executor()
+    ex.add(flux.Subscription(node, topic("aio"), callback=lambda v: got.append(time.monotonic())))
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        loop.add_reader(ex, ex.spin_some)
+        sent = []
+        try:
+            await asyncio.sleep(0.05)
+            for i in range(20):
+                sent.append(time.monotonic())
+                pub.publish(bytes([i]))
+                await asyncio.sleep(0.005)
+            end = loop.time() + 3.0
+            while len(got) < 20 and loop.time() < end:
+                await asyncio.sleep(0.005)
+        finally:
+            loop.remove_reader(ex)
+        return sent
+
+    sent = asyncio.run(run())
+    assert len(got) == 20
+    # Each within the sleep after its publish, not at a 100 ms look.
+    assert max(g - s for g, s in zip(got, sent)) < SOON
+
+
+def test_spin_some_ends_after_its_duration_and_the_descriptor_stays_readable(node):
+    pub = flux.Publisher(node, topic("fd_long"), **SMALL)
+    got = []
+
+    def cb(v):
+        got.append(bytes(v))
+        time.sleep(0.02)
+
+    ex = flux.Executor()
+    ex.add(flux.Subscription(node, topic("fd_long"), callback=cb, qos=3))
+    ex.fileno()
+    ex.spin_some()
+    for i in range(3):
+        pub.publish(bytes([i]))
+    assert ex.spin_some(max_duration_sec=0.001) == 1
+    assert _readable(ex, SOON)
+    assert ex.spin_some() == 2
+    assert got == [b"\x00", b"\x01", b"\x02"]
+
+
+def test_a_callback_that_raises_leaves_spin_some_and_the_frames_behind_it_still_come(node):
+    pub = flux.Publisher(node, topic("fd_raise"), **SMALL)
+    got = []
+
+    def cb(v):
+        got.append(bytes(v))
+        if len(got) % 2 == 1:
+            raise RuntimeError("odd")
+
+    ex = flux.Executor()
+    ex.add(flux.Subscription(node, topic("fd_raise"), callback=cb, qos=2))
+    ex.fileno()
+    _settle(ex)
+    for _ in range(10):
+        pub.publish(b"a")
+        pub.publish(b"b")
+        assert _readable(ex, SOON)
+        with pytest.raises(RuntimeError, match="odd"):
+            ex.spin_some()
+        assert _readable(ex, SOON), "the frame behind the one that raised"
+        assert ex.spin_some() == 1
+        _settle(ex)
+    assert got == [b"a", b"b"] * 10
+
+
+def test_spin_some_and_fileno_are_refused_where_they_cannot_serve(node):
+    ex = flux.Executor(SingleThreadedExecutor())
+    with pytest.raises(flux.UsageError, match="rclpy"):
+        ex.fileno()
+    with pytest.raises(flux.UsageError, match="rclpy"):
+        ex.spin_some()
+    gave = flux.Executor()
+    gave.fileno()
+    with pytest.raises(flux.UsageError, match="descriptor"):
+        gave.add_node(node)
+    alone = flux.Executor()
+    started = threading.Event()
+    alone.add(flux.Subscription(node, topic("fd_busy"), callback=lambda v: None))
+    t = threading.Thread(target=lambda: (started.set(), alone.spin()))
+    t.start()
+    started.wait()
+    time.sleep(0.05)
+    try:
+        with pytest.raises(flux.UsageError, match="spinning"):
+            alone.spin_some()
+        with pytest.raises(flux.UsageError, match="spinning"):
+            alone.fileno()
+    finally:
+        alone.cancel()
+        t.join()

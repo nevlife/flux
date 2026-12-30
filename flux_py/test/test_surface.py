@@ -104,7 +104,6 @@ ALLOWED = {
     ("params", "Executor.__init__"): f"{FORCED}: Python wraps an rclpy executor",
     ("member", "Executor.spin_all"): f"{FORCED}: inherited from rclcpp::Executor, refused",
     ("member", "Executor.spin_once"): f"{FORCED}: inherited from rclcpp::Executor, refused",
-    ("member", "Executor.spin_some"): f"{FORCED}: inherited from rclcpp::Executor, refused",
     ("overloads", "Executor.add"): f"{FORCED}: no overloads in Python",
     ("overloads", "Executor.add_node"): f"{FORCED}: rclcpp::Executor's, for each node type",
     ("overloads", "Executor.remove_node"): f"{FORCED}: rclcpp::Executor's, for each node type",
@@ -220,6 +219,7 @@ ALLOWED = {
 
 # Differences not aligned yet: "pending <n>", <n> numbering the change that is to align it.
 PENDING = {
+    ("member", "Executor.fileno"): "pending 32: C++ has no descriptor and refuses spin_some()",
     ("name", "DEFAULT_MAX_SUBSCRIBERS"): "pending 24: C++ uses the FLUX_ macro",
     ("name", "DEFAULT_SLOT_COUNT"): "pending 24: C++ uses the FLUX_ macro",
     ("name", "DEFAULT_SLOT_SIZE"): "pending 24: C++ uses the FLUX_ macro",

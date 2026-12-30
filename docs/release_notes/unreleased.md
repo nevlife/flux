@@ -68,6 +68,7 @@
 * 일이 없는 executor 스레드가 100 ms마다 깨지 않는다. C++ `flux::Executor`와 `PartitionedExecutor`의 그룹 스레드는 spin 중에 더한 노드, 그룹, 엔티티를 rclcpp가 알릴 때 바로 찾는다(전에는 100 ms 안). 취소했다가 `reset()`한 ROS timer도 바로 실행된다. 붙은 flux 구독이 있는 스레드는 발행자 재시작을 보려고 여전히 100 ms마다 깬다. Python `PartitionedExecutor`의 노드 스레드와 flux 스레드도 깨지 않고, rclpy 노드를 넣은 `flux.Executor`는 1초마다 깬다. 발행자가 한 번도 없었던 구독이 다른 layout의 발행자를 찾는 간격은 1초다(전에는 100 ms)
 * 생성된 Python `frame_to_msg()`가 숫자 배열 필드를 한 번만 복사한다. 전에는 세 번 복사했다. 9.2 MB `sensor_msgs/Image`의 변환 시간이 약 1/3이 되었다
 * 발행자의 동시 발행: 여러 스레드가 한 발행자에서 동시에 발행, loan, commit한다. C++ `PublisherOptions::concurrent_publish`와 Python `concurrent_publish`는 기본으로 활성화되어 있고, C ABI는 `flux_channel_set_concurrent_publish`로 활성화한다. 겹친 호출은 `InUse` 대신 우선순위 상속으로 기다리고, 프레임은 commit한 순서대로 발행된다. 비활성화한 발행자에서 나중에 시작한 commit이 먼저 끝나면 개발 모드가 알린다([concepts.md](../concepts.md#스레드))
+* 이벤트 루프가 executor를 실행한다: Python `flux.Executor.fileno()`와 `spin_some()`으로 asyncio 루프가 flux 콜백을 실행한다(`loop.add_reader(ex, ex.spin_some)`). C는 `flux_executor_fd`와 `flux_executor_dispatch`다 (#2)
 
 ### 버그 수정
 
@@ -186,6 +187,7 @@
 * C++와 같은 Python API(`flux_wrapper`): `Executor.remove_node()`, `Executor.spin_until_future_complete(future, timeout_sec=None)`, `Executor.on_callback(hook)`. Python과 같은 C++ API: `flux_wrapper::Publisher::compressor()`
 * 콜백이 끝난 뒤 발행: C++ `PublisherOptions::commit_after_callback`, Python `Publisher(commit_after_callback=...)`, C `flux_channel_set_commit_after_callback`. C++ `flux::CallbackScope`, Python `flux.callback_scope`. Join: C++ `flux::Join`, `flux::Executor::add(Join &)`, `flux::PartitionedExecutor::add(Join &, group)`, Python `flux.Join`. 번호로 짝짓기: C++ `flux::JoinOptions`, `flux::stamp_of`, Python `flux.stamp_of`. C `flux_join_*`(바인딩용). C `flux_source.due`
 * C++와 같은 Python API(`flux_wrapper`): `message_filters.Subscriber`의 이름 인자 `max_borrow`, `transport`, `jpeg_backend`
+* executor의 디스크립터: Python `Executor.fileno()`, `Executor.spin_some(max_duration_sec=0.0)`. C `flux_executor_fd`
 
 ### 호환이 깨지는 변경
 

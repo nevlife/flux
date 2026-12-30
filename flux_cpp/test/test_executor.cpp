@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
+#include <poll.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -189,6 +190,38 @@ TEST_F(ExecutorTest, DispatchDeliversToASource)
   EXPECT_EQ(ex.dispatch(), 1u);
   EXPECT_EQ(f.delivered, 1);
   EXPECT_EQ(ex.dispatch(), 0u);
+}
+
+// As Python's test_the_descriptor_is_readable_once_a_frame_came. Each frame within 20 ms: the
+// 100 ms look alone makes the descriptor readable, and ten rounds do not pass on it.
+TEST_F(ExecutorTest, TheDescriptorIsReadableOnceAFrameCame)
+{
+  flux::detail::Executor & ex = *ex_;
+  const int fd = ex.fd();
+  EXPECT_EQ(ex.fd(), fd);
+  const auto readable = [fd](int ms) {
+    pollfd p{fd, POLLIN, 0};
+    return poll(&p, 1, ms) == 1 && (p.revents & POLLIN) != 0;
+  };
+  const auto settle = [&] {
+    while (readable(30)) {
+      EXPECT_EQ(ex.dispatch(), 0u);
+    }
+  };
+  ASSERT_TRUE(readable(2000));
+  EXPECT_EQ(ex.dispatch(), 0u);
+  // Added after the first pass, it asks for one.
+  Feed f;
+  ex.add(f);
+  ASSERT_TRUE(readable(20));
+  settle();
+  for (int i = 1; i <= 10; ++i) {
+    ASSERT_EQ(f.ch.publish("a", 1), flux::Published::Ok);
+    ASSERT_TRUE(readable(20)) << "frame " << i;
+    EXPECT_EQ(ex.dispatch(), 1u);
+    EXPECT_EQ(f.delivered, i);
+    settle();
+  }
 }
 
 TEST_F(ExecutorTest, AnExceptionFromDeliverLeavesTheSpin)
