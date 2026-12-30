@@ -1258,17 +1258,9 @@ fn a_frame_landing_as_the_take_reattaches_is_not_slept_on() {
     // An empty take: the next one checks for a restart.
     assert_eq!(ex.dispatch().unwrap(), 0);
     f.restart();
+    // The pass that re-attached samples the new word and takes again: no wait comes between.
     ex.dispatch().unwrap();
-    if st.delivered() < 2 {
-        let t0 = Instant::now();
-        ex.wait_for_work(1_000_000_000).unwrap();
-        assert!(
-            ms_since(t0) < 500,
-            "slept {} ms on a committed frame",
-            ms_since(t0)
-        );
-        ex.dispatch().unwrap();
-    }
+    assert_eq!(st.delivered(), 2, "the pass left a committed frame");
     assert_eq!(st.last_id(), 2);
 }
 
