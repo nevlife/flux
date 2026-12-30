@@ -209,6 +209,34 @@ fn blocking_take_wakes_on_publish() {
     assert_eq!(view.data(), b"late");
 }
 
+/// A restart wakes nobody asleep on the old segment's word. A blocking take with no deadline
+/// sleeps in slices, so it finds the new publisher at the end of one.
+#[test]
+fn a_blocking_take_without_a_deadline_follows_a_publisher_that_restarted_while_it_slept() {
+    let _g = shared();
+    let t = Topic::new("sliced");
+    let p = publisher(&t, 2);
+    let mut s = subscriber(&t);
+    let (got_tx, got) = std::sync::mpsc::channel();
+    // Left asleep if no slice ends the park.
+    std::thread::spawn(move || {
+        let v = s.take_blocking(-1).map(|v| v.data().to_vec());
+        let _ = got_tx.send(v);
+    });
+    let until = Instant::now() + Duration::from_secs(30);
+    while read_channel_stats(&t.0).waiters == 0 {
+        assert!(Instant::now() < until, "the subscriber never waited");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(p);
+    let mut p = publisher(&t, 2);
+    assert_eq!(p.publish(b"new"), Published::Ok);
+    let v = got
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the blocking take slept on past the restart");
+    assert_eq!(v.as_deref(), Some(&b"new"[..]));
+}
+
 #[test]
 fn subscriber_follows_a_restarted_publisher() {
     let _g = shared();
