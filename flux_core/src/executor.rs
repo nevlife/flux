@@ -1442,6 +1442,26 @@ mod wakes {
         drop(publisher);
     }
 
+    /// A frame committed after the pass sampled its channel ends the wait that follows at once:
+    /// the wait compares the word with that sample, not with what it reads as it starts.
+    #[test]
+    fn a_frame_after_the_pass_sampled_ends_the_next_wait_at_once() {
+        let (mut publisher, ch) = topic("sampled");
+        let mut ex = Executor::new().unwrap();
+        let held = Arc::new(Mutex::new(Vec::new()));
+        ex.add(Keeping { ch, held }, 0).unwrap();
+        assert_eq!(ex.dispatch().unwrap(), 0);
+        assert_eq!(publisher.publish(b"a"), Published::Ok);
+        trace::drain();
+        ex.wait_for_work(-1).unwrap();
+        assert_eq!(
+            woke(),
+            trace::WAKE_ALREADY.word(),
+            "slept on a frame that came after the sample"
+        );
+        assert_eq!(ex.dispatch().unwrap(), 1);
+    }
+
     /// Takes nothing, however ready its channel: as a source whose takes its channel refuses.
     struct Declining(Channel);
 
