@@ -153,6 +153,26 @@ fn a_subscribers_mapping_of_an_arena_goes_with_its_channel() {
     );
 }
 
+/// Channels of one process that read the same arena share one mapping of it, which goes with
+/// the last of them.
+#[test]
+fn channels_reading_one_arena_share_its_mapping() {
+    let test = "channels_reading_one_arena_share_its_mapping";
+    in_child(test, 64 << 20, || {
+        let (mut p, mut one) = channel("share_a", 2);
+        let (mut q, mut other) = channel("share_b", 2);
+        publish(&mut p, 3, 1 << 20);
+        publish(&mut q, 4, 1 << 20);
+        let views = (one.take().unwrap(), other.take().unwrap());
+        assert!(views.0.heap().is_some() && views.1.heap().is_some());
+        assert_eq!(arena_mappings("r--s"), 1, "one mapping for each channel");
+        drop((views.0, one));
+        assert_eq!(arena_mappings("r--s"), 1);
+        drop((views.1, other));
+        assert_eq!(arena_mappings("r--s"), 0);
+    });
+}
+
 #[test]
 fn arena_pages_follow_the_publishers_memory_policy() {
     fn locked_kib() -> u64 {
