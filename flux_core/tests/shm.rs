@@ -1299,6 +1299,39 @@ fn a_forked_child_subscribes_under_a_number_of_its_own() {
     assert_eq!(p.publish(b"c"), Published::Ok);
 }
 
+/// A forked child maps the segment again for its own subscription, as it takes a number of its
+/// own: its parent's mapping is not reused.
+#[test]
+fn a_forked_child_maps_the_segment_for_itself() {
+    let _g = alone();
+    let t = Topic::new("forkmap");
+    let _p = publisher(&t, 2);
+    let seg = format!("{}.e{}", t.0, read_channel_stats(&t.0).epoch);
+    let mappings = || {
+        std::fs::read_to_string("/proc/self/maps")
+            .unwrap()
+            .lines()
+            .filter(|l| l.ends_with(&seg))
+            .count()
+    };
+    let before = mappings();
+    let _parent = subscriber(&t);
+    let one = mappings() - before;
+    // SAFETY: fork; the child subscribes, counts its mappings and exits without unwinding.
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        child_exit(|| {
+            let _s = subscriber(&t);
+            i32::from(mappings() - before != 2 * one)
+        });
+    }
+    assert_eq!(
+        wait_child(pid),
+        0,
+        "the child subscribed on its parent's mapping"
+    );
+}
+
 fn pipe() -> [libc::c_int; 2] {
     let mut fds = [0; 2];
     // SAFETY: fds is a valid out-array of two ints.
