@@ -447,6 +447,31 @@ fn a_failed_launch_fails_its_fence_and_wedges_nothing() {
     assert_eq!(other.publish(b"x"), Published::Ok);
 }
 
+/// A commit whose fence ran out of time was counted then. Its work failing later is the same
+/// fence, and is not counted again.
+#[test]
+fn a_fence_that_ran_out_of_time_and_then_failed_is_counted_once() {
+    if !stand_in("a_fence_that_ran_out_of_time_and_then_failed_is_counted_once") {
+        return;
+    }
+    let stream = Stream::create().unwrap();
+    let mut p = publisher(&topic("counted_once"), stream.clone());
+    p.set_fence_timeout(10_000_000);
+    fake::submit(&stream);
+    assert_eq!(p.loan().unwrap().commit(), Published::FenceFailed);
+    assert_eq!(p.fence_failed(), 1);
+    fake::fail(&stream, LAUNCH_OUT_OF_RESOURCES);
+    // A claim reaps the late work once the waiter saw it fail.
+    assert_eq!(p.late_pending(), 1);
+    let limit = Instant::now() + Duration::from_secs(20);
+    while p.late_pending() != 0 {
+        assert!(Instant::now() < limit, "the failed work was not reaped");
+        drop(p.loan());
+        std::thread::yield_now();
+    }
+    assert_eq!(p.fence_failed(), 1, "one commit, one fence");
+}
+
 #[test]
 fn a_sticky_error_wedges_every_gpu_channel_at_once() {
     if !stand_in("a_sticky_error_wedges_every_gpu_channel_at_once") {

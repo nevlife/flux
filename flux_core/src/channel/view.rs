@@ -265,7 +265,7 @@ impl Drop for Frame {
         if let Some(late) = self.sh.defer_release() {
             event!(flux_trace_release(self.sh.trace_handle(), self.ticket, 0));
             self.sh
-                .defer(late, self.slot, self.ticket, Seam::Release, false);
+                .defer(late, self.slot, self.ticket, Seam::Release, false, false);
             return;
         }
         let fenced = self.sh.fence(Seam::Release);
@@ -291,7 +291,7 @@ impl Drop for Frame {
             Fenced::Late(late) => {
                 self.sh.leases_leaked.fetch_add(1, Ordering::Release); // order: leases_leaked
                 self.sh
-                    .defer(late, self.slot, self.ticket, Seam::Release, true);
+                    .defer(late, self.slot, self.ticket, Seam::Release, true, true);
             }
         }
     }

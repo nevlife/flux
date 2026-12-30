@@ -631,11 +631,15 @@ impl<'a> Executor<'a> {
             if scope {
                 hold::close(delivered.is_ok());
             }
+            // A callback that failed ends too, as -1, so every start has its end.
+            event!(flux_trace_callback_end(id, entry, how, ch, seg)
+            where (how, (ch, seg)) = (
+                delivered.as_ref().map_or(-1, |&d| i32::from(d)),
+                e.src.channel().map_or((ptr::null(), c"".as_ptr()), |c| {
+                    (c.trace_handle(), c.trace_segment())
+                }),
+            ));
             let delivered = delivered?;
-            event!(flux_trace_callback_end(id, entry, i32::from(delivered), ch, seg)
-            where (ch, seg) = e.src.channel().map_or((ptr::null(), c"".as_ptr()), |c| {
-                (c.trace_handle(), c.trace_segment())
-            }));
             dispatched += usize::from(delivered);
             e.idle = !delivered;
             // Read after delivery: a re-attach inside deliver_one replaces the channel.

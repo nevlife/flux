@@ -160,8 +160,9 @@ impl SignpostMap {
     /// Creates and bootstraps the signpost if absent.
     pub(crate) fn open(name: &str) -> Result<SignpostMap> {
         for _ in 0..BOOTSTRAP_SPINS {
-            let live = LiveFd::open(|| sys::shm_open(name, libc::O_CREAT | libc::O_RDWR))
-                .map_err(|e| Error::io("signpost shm_open", name, e))?;
+            let live = LiveFd::open(|| sys::shm_open(name, libc::O_CREAT | libc::O_RDWR)).map_err(
+                |e| refused_open(name, std::path::Path::new(&format!("/dev/shm{name}")), e),
+            )?;
             let st = sys::fstat(live.raw()).map_err(|e| Error::io("signpost fstat", name, e))?;
             if !st.ours() {
                 return Err(not_ours(name, &st));
@@ -775,6 +776,21 @@ pub(crate) fn map_validate(
     Ok((base, bytes, h))
 }
 
+/// A signpost is 0600, so another user's refuses the open before its owner can be read from it:
+/// the owner is read from its name at `path` instead.
+fn refused_open(name: &str, path: &std::path::Path, e: io::Error) -> Error {
+    if e.kind() == io::ErrorKind::PermissionDenied
+        && let Ok(m) = std::fs::metadata(path)
+        && m.uid() != sys::euid()
+    {
+        return Error::Mismatch(format!(
+            "'{name}' belongs to uid {}, not to this user; flux maps only its own objects",
+            m.uid()
+        ));
+    }
+    Error::io("signpost shm_open", name, e)
+}
+
 fn not_ours(name: &str, st: &sys::Stat) -> Error {
     Error::Mismatch(format!(
         "'{name}' belongs to uid {}, not to this user; flux maps only its own objects",
@@ -926,6 +942,57 @@ mod tests {
         assert!(st.ours());
         st.uid = st.uid.wrapping_add(1);
         assert!(!st.ours());
+    }
+
+    /// An open refused for permission names the owner of the name, here the root directory's;
+    /// any other failure stays the system's error.
+    #[test]
+    fn an_open_refused_for_permission_names_the_owner() {
+        use std::io;
+        use std::os::unix::fs::MetadataExt;
+
+        use super::refused_open;
+        use crate::error::Error;
+
+        // The root directory is another user's unless the test runs as root.
+        let owner = std::fs::metadata("/").unwrap().uid();
+        let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
+        let root = std::path::Path::new("/");
+        let e = refused_open("/x", root, denied());
+        if owner == crate::sys::euid() {
+            assert!(matches!(e, Error::Io { .. }), "{e}");
+        } else {
+            let named = format!("uid {owner},");
+            assert!(
+                matches!(&e, Error::Mismatch(m) if m.contains(&named)),
+                "{e}"
+            );
+        }
+        let e = refused_open("/x", root, io::Error::from_raw_os_error(24));
+        assert!(matches!(e, Error::Io { .. }), "{e}");
+        let e = refused_open("/x", std::path::Path::new("/no/such/name"), denied());
+        assert!(matches!(e, Error::Io { .. }), "{e}");
+    }
+
+    /// A name of this user's that refuses the open is no other user's, and a name that is no
+    /// name is an error, not a panic.
+    #[test]
+    fn a_refused_open_of_an_own_or_a_bad_name_is_the_systems_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let name = format!("/flux_test_{}_own_refused", std::process::id());
+        let path = format!("/dev/shm{name}");
+        std::fs::write(&path, b"x").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let e = SignpostMap::open(&name).err();
+        std::fs::remove_file(&path).unwrap();
+        // Root opens it whatever its mode.
+        if crate::sys::euid() != 0 {
+            assert!(matches!(e, Some(Error::Io { .. })), "{e:?}");
+        }
+        for bad in ["", "\u{e9}/x"] {
+            assert!(SignpostMap::open(bad).is_err(), "{bad:?}");
+        }
     }
 
     /// A signpost of another layout that no process holds is what a killed process left, not a

@@ -396,6 +396,37 @@ mod tests {
         }
     }
 
+    struct Fails(Channel);
+
+    impl Source for Fails {
+        fn attach(&mut self) -> Result<bool> {
+            Ok(true)
+        }
+        fn deliver_one(&mut self) -> Result<bool> {
+            drop(self.0.take());
+            Err(crate::error::Error::Callback("threw".into()))
+        }
+        fn channel(&self) -> Option<&Channel> {
+            Some(&self.0)
+        }
+    }
+
+    /// A callback that failed ends in the trace as one that ran does, with -1 for what it
+    /// delivered: a start left without its end would be paired with a later callback's.
+    #[test]
+    fn a_failed_callback_emits_its_end() {
+        let mut ex = Executor::new().unwrap();
+        let mut ch = Channel::new(16, 2).unwrap();
+        assert_eq!(ch.publish(b"x"), Published::Ok);
+        ex.add(Fails(ch), 0).unwrap();
+        drain();
+        assert!(ex.dispatch().is_err());
+        let ev = drain();
+        let names: Vec<_> = ev.iter().map(|(n, _)| *n).collect();
+        assert_eq!(names, ["callback_start", "take", "release", "callback_end"]);
+        assert_eq!(ev[3].1[2], (-1_i32).word());
+    }
+
     #[test]
     fn a_dispatched_frame_emits_its_events_in_order() {
         let mut ex = Executor::new().unwrap();

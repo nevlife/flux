@@ -387,6 +387,76 @@ fn hold_number(t: &Topic, number: i64) -> std::fs::File {
     f
 }
 
+/// The publisher attached to is gone and its successor, which refused this subscriber, lives:
+/// that is no orphan. It is one once the successor is gone as well.
+#[test]
+fn a_subscriber_a_live_publisher_refused_is_orphaned_only_once_that_one_is_gone() {
+    let _g = shared();
+    let t = Topic::new("refused_live");
+    let p = publisher(&t, 2);
+    let mut s = subscriber(&t);
+    // Stalled takes up to the one that asks whether the publisher lives, and their interval over.
+    for _ in 0..8 {
+        assert!(s.take().is_none());
+    }
+    std::thread::sleep(Duration::from_millis(120));
+    drop(p);
+    let p = Channel::create(&t.0, 64, 2, 1, 0, NO_SCHEMA, MemoryPolicy::default()).unwrap();
+    let other = hold_number(&t, 0);
+    let limit = Instant::now() + Duration::from_secs(20);
+    while s.attach_error().is_none() {
+        assert!(Instant::now() < limit, "the re-attach was not refused");
+        assert!(s.take().is_none());
+    }
+    // Takes over several of the intervals at which a take asks.
+    for _ in 0..40 {
+        assert!(s.take().is_none());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!s.orphaned(), "orphaned by a publisher that lives");
+    drop((p, other));
+    let limit = Instant::now() + Duration::from_secs(20);
+    while !s.orphaned() {
+        assert!(
+            Instant::now() < limit,
+            "not orphaned with every publisher gone"
+        );
+        assert!(s.take().is_none());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Found orphaned first, then refused by a publisher that came: the one that lives decides.
+#[test]
+fn a_subscriber_orphaned_and_then_refused_by_a_live_publisher_is_no_orphan() {
+    let _g = shared();
+    let t = Topic::new("orphan_then_refused");
+    let p = publisher(&t, 2);
+    let mut s = subscriber(&t);
+    drop(p);
+    let limit = Instant::now() + Duration::from_secs(20);
+    while !s.orphaned() {
+        assert!(Instant::now() < limit, "never orphaned");
+        assert!(s.take().is_none());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let p = Channel::create(&t.0, 64, 2, 1, 0, NO_SCHEMA, MemoryPolicy::default()).unwrap();
+    let other = hold_number(&t, 0);
+    let limit = Instant::now() + Duration::from_secs(20);
+    while s.attach_error().is_none() {
+        assert!(Instant::now() < limit, "the re-attach was not refused");
+        assert!(s.take().is_none());
+    }
+    for _ in 0..60 {
+        assert!(s.take().is_none());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(s.attach_error().is_some());
+    let orphaned = s.orphaned();
+    drop((p, other));
+    assert!(!orphaned, "orphaned by a publisher that lives");
+}
+
 /// A restarted publisher with no number left for this process: the take reports why, does not
 /// try again on every call, and tries again once the publisher restarts.
 #[test]

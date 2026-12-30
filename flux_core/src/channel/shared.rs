@@ -222,6 +222,8 @@ pub(super) struct Deferred {
     pub(super) seam: Seam,
     /// A timed-out release, counted in `leases_leaked` meanwhile; a deferred one is not.
     pub(super) leaked: bool,
+    /// A fence that ran out of time, counted as failed then; work nobody waited for is not.
+    pub(super) counted: bool,
     pub(super) keep: Arc<ChannelShared>,
 }
 
@@ -618,7 +620,7 @@ impl ChannelShared {
             return false;
         }
         if let Some(late) = g.stream.mark(self.waker()) {
-            self.defer(late, slot, 0, Seam::Commit, false);
+            self.defer(late, slot, 0, Seam::Commit, false, false);
             return true;
         }
         let _ = g.stream.wait();
@@ -955,6 +957,7 @@ impl ChannelShared {
         ticket: u64,
         seam: Seam,
         leaked: bool,
+        counted: bool,
     ) {
         let keep = Arc::clone(self);
         let d = Deferred {
@@ -963,6 +966,7 @@ impl ChannelShared {
             ticket,
             seam,
             leaked,
+            counted,
             keep,
         };
         let mut l = self.late.lock();
@@ -1015,11 +1019,13 @@ impl ChannelShared {
                 if !d.leaked && d.seam == Seam::Release {
                     self.leases_leaked.fetch_add(1, Ordering::Release); // order: leases_leaked
                 }
+                if !d.counted
+                    && let Some(g) = &self.gpu
+                {
+                    g.stats.count_failed();
+                }
                 if d.seam == Seam::Release {
                     self.release_failed(d.slot);
-                }
-                if let Some(g) = &self.gpu {
-                    g.stats.count_failed();
                 }
                 std::mem::forget(d.keep);
                 continue;

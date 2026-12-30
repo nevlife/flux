@@ -69,6 +69,7 @@ PYTHON=~/venvs/flux-docs/bin/python src/flux/scripts/build_docs.sh
 - `channel`, `endpoint`, executor 인자는 객체의 주소로, 같은 객체의 이벤트를 잇는 데만 쓴다. 객체가 사라지면 같은 주소가 다른 객체에 다시 쓰일 수 있다.
 - `ticket`은 발행자의 commit 순번이고 세그먼트(발행자 시작)마다 1부터 센다.
 - `endpoint_init`의 label이 `/`로 시작하면 노드의 이름(fully qualified name)이다.
+- `callback_end`의 `delivered`는 콜백이 프레임을 처리했으면 1, 처리할 프레임이 없었으면 0, 프레임의 전달이나 콜백이 실패했으면 -1이다. `callback_start`마다 `callback_end`가 하나 있다.
 
 | 이벤트 | 시점 |
 | --- | --- |

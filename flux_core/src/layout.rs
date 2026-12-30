@@ -64,6 +64,13 @@ pub const fn roster_lock_byte(entry: usize) -> i64 {
 }
 /// Read-locked by every process that has the signpost open. A write lock here proves no user.
 pub const SIGNPOST_USER_BYTE: i64 = roster_lock_byte(ROSTER_ENTRIES);
+/// Write-locked by the endpoint that writes roster entry `entry`, before it writes: it keeps
+/// other announcers off the entry while `roster_lock_byte`, which a listing looks for, is not
+/// held yet.
+#[allow(clippy::cast_possible_wrap)]
+pub const fn roster_claim_byte(entry: usize) -> i64 {
+    SIGNPOST_USER_BYTE + 1 + entry as i64
+}
 
 pub const SIGNPOST_BYTES: usize = 16384;
 pub const ROSTER_ENTRIES: usize = 62;
@@ -346,8 +353,8 @@ pub struct KeyRecord {
     pub bytes: [AtomicU8; KEY_RECORD_BYTES],
 }
 
-/// One announced endpoint, for enumeration only. Held by an OFD write lock on
-/// `roster_lock_byte(index)`; the holder writes it under the `seq` seqlock.
+/// One announced endpoint, for enumeration only. Written under the `seq` seqlock by the holder
+/// of `roster_claim_byte(index)`, and listed while `roster_lock_byte(index)` is write-locked.
 #[repr(C, align(64))]
 pub struct RosterEntry {
     pub seq: AtomicU32,

@@ -29,7 +29,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::arena::{self};
 use crate::discovery::{
-    SegmentPayload, SignpostMap, open_publisher_segment_in, segment_publisher_dead, sweep_dead_once,
+    SegmentPayload, SignpostMap, open_publisher_segment_in, segment_name, segment_publisher_dead,
+    sweep_dead_once,
 };
 use crate::error::{Error, Result};
 use crate::executor::Control;
@@ -773,7 +774,7 @@ impl Channel {
                 return Published::Ok;
             }
             Fenced::Failed => std::mem::forget(Arc::clone(&self.sh)),
-            Fenced::Late(late) => self.sh.defer(late, s, 0, Seam::Commit, false),
+            Fenced::Late(late) => self.sh.defer(late, s, 0, Seam::Commit, false, true),
         }
         self.order.loaned.push(s);
         let failed = fence_failed(trace::CLAIM_FENCE_FAILED, trace::CLAIM_GPU_WEDGED).0;
@@ -1060,7 +1061,7 @@ impl Channel {
             ));
         }
         self.sh.outstanding.fetch_sub(1, Ordering::Release); // order: outstanding
-        self.stalled_polls += 1;
+        self.stalled_polls = self.stalled_polls.saturating_add(1);
         None
     }
 
@@ -1151,6 +1152,8 @@ impl Channel {
         }
         self.maybe_reattach();
         if self.attach_error.is_some() {
+            // Counted as stalled, so that the publisher that refused is asked after too.
+            self.stalled_polls = self.stalled_polls.saturating_add(1);
             return false;
         }
         if self.sh.lease.get().is_none() {
@@ -1255,7 +1258,11 @@ impl Channel {
         };
         let epoch = signpost.epoch();
         if !self.attachable(epoch) {
-            if !self.orphaned {
+            if epoch != self.signpost_epoch {
+                // The epoch refused this channel: another publisher's than the one attached to,
+                // and it is that one that lives or not, whatever was found of the old one.
+                self.orphaned = segment_publisher_dead(&segment_name(signpost.name(), epoch));
+            } else if !self.orphaned {
                 self.orphaned = segment_publisher_dead(self.sh.seg.name());
             }
             return false;
@@ -1305,6 +1312,9 @@ impl Channel {
             self.lost = self.lost.saturating_add(left.saturating_sub(self.cursor));
         }
         self.sh.orphan_late();
+        // The subscription's count, not the segment's.
+        let misreleased = self.sh.misreleased.load(Ordering::Relaxed);
+        sh.misreleased.store(misreleased, Ordering::Relaxed);
         sys::retire(std::mem::replace(&mut self.sh, sh));
         self.signpost_epoch = epoch;
         self.cursor = 0;
@@ -1487,6 +1497,12 @@ impl Channel {
     /// twice. Each one found at 0 holds its slot until the publisher restarts.
     pub fn misreleased(&self) -> u64 {
         self.sh.misreleased.load(Ordering::Relaxed)
+    }
+
+    /// Deferred work not reaped yet.
+    #[cfg(test)]
+    pub(crate) fn late_pending(&self) -> u32 {
+        self.sh.late_count.load(Ordering::Relaxed)
     }
 
     pub fn fence_failed(&self) -> u64 {

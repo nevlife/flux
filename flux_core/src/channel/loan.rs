@@ -258,7 +258,7 @@ impl Loan {
             }
             // Aborted once the kernel is done, by a later claim.
             Fenced::Late(late) => {
-                self.sh.defer(late, self.slot, 0, Seam::Commit, false);
+                self.sh.defer(late, self.slot, 0, Seam::Commit, false, true);
                 return self.failed(fence_failed(
                     trace::LOAN_FENCE_FAILED,
                     trace::LOAN_GPU_WEDGED,

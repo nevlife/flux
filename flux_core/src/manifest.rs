@@ -24,7 +24,7 @@ use crate::error::{Error, Result};
 use crate::layout::{
     ControlHeader, ENDPOINT_PUBLISHER, HeaderConfig, INIT_READY, KEY_NONE, KEY_READY,
     KEY_RECORD_BYTES, KEY_WRITING, KeyRecord, LAYOUT_VERSION, MAGIC, MAX_LABEL_LEN,
-    MAX_SUBSCRIBERS, ROSTER_ENTRIES, RosterEntry, SegmentLayout, roster_lock_byte,
+    MAX_SUBSCRIBERS, RosterEntry, SegmentLayout, roster_claim_byte, roster_lock_byte,
 };
 use crate::sys;
 
@@ -90,9 +90,7 @@ impl Announcement {
     pub fn new(entry: &ManifestEntry) -> Result<Announcement> {
         let name = &entry.signpost;
         let map = SignpostMap::open(name)?;
-        let index = (0..ROSTER_ENTRIES)
-            .find(|&j| sys::lock_write(map.fd().raw(), roster_lock_byte(j)))
-            .ok_or_else(|| Error::NotReady(format!("every roster entry of '{name}' is held")))?;
+        let fd = map.fd().raw();
         let page = map.page();
         write_key(&page.key, &entry.key);
         let flags = if entry.publisher {
@@ -101,9 +99,29 @@ impl Announcement {
             0
         };
         let pid = u32::try_from(sys::getpid()).unwrap_or(0);
-        if let Some(e) = page.roster.get(index) {
-            write_entry(e, pid, flags, &entry.label);
-        }
+        // The entry is written before the lock a listing looks for is taken: a listing in between
+        // would read what a holder that died left there. The claim keeps other announcers off
+        // meanwhile.
+        let index = page.roster.iter().enumerate().find_map(|(j, e)| {
+            if !sys::lock_write(fd, roster_claim_byte(j)) {
+                return None;
+            }
+            // Held without a claim by an endpoint of a build before the claim.
+            if sys::lock_state(fd, roster_lock_byte(j)) == Some(libc::F_UNLCK) {
+                #[cfg(test)]
+                if let Some(f) = CLAIMED.take() {
+                    f();
+                }
+                write_entry(e, pid, flags, &entry.label);
+                if sys::lock_write(fd, roster_lock_byte(j)) {
+                    return Some(j);
+                }
+            }
+            sys::unlock(fd, roster_claim_byte(j));
+            None
+        });
+        let index = index
+            .ok_or_else(|| Error::NotReady(format!("every roster entry of '{name}' is held")))?;
         Ok(Announcement { map, index })
     }
 }
@@ -119,14 +137,21 @@ impl Drop for Announcement {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Runs once on this thread when an announcement has its entry's claim and has written
+    /// nothing yet.
+    static CLAIMED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
 fn store_bytes(dst: &[AtomicU8], src: &[u8]) {
     for (d, &b) in dst.iter().zip(src) {
         d.store(b, Ordering::Relaxed);
     }
 }
 
-/// The entry's writer held `seq` odd through every retry: mid-write, or dead mid-write with the
-/// lock already taken over by an owner that has not written yet.
+/// The entry's writer held `seq` odd through every retry: mid-write, or dead mid-write under
+/// the lock of an owner of a build that locks before it writes.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Busy;
 
@@ -175,8 +200,8 @@ fn cut(label: &str) -> &str {
     &label[..end]
 }
 
-/// Only the lock holder writes. A holder that died mid-write left `seq` odd; the next one starts
-/// from there.
+/// Only the claim holder writes. A holder that died mid-write left `seq` odd; the next one
+/// starts from there.
 fn write_entry(e: &RosterEntry, pid: u32, flags: u32, label: &str) {
     let label = cut(label);
     let start = e.seq.load(Ordering::Relaxed) | 1;
@@ -352,6 +377,196 @@ mod tests {
     fn entry() -> RosterEntry {
         // SAFETY: every RosterEntry field is an atomic, valid when zeroed.
         unsafe { std::mem::zeroed() }
+    }
+
+    fn listed(name: &str) -> Vec<super::Endpoint> {
+        let topics = super::enumerate_topics();
+        let topic = topics.into_iter().find(|t| t.signpost == name);
+        topic.map(|t| t.endpoints).unwrap_or_default()
+    }
+
+    /// Dead with the claim only, mid-write, written, or listed: the entry is the next
+    /// announcer's, and nothing of the dead one is listed.
+    #[test]
+    fn an_announcer_dead_at_any_step_leaves_its_entry_to_the_next() {
+        use super::{Announcement, Endpoint, ManifestEntry};
+        use crate::discovery::{SignpostMap, signpost_name};
+        use crate::layout::{roster_claim_byte, roster_lock_byte};
+
+        for step in 0..4 {
+            let key = format!("/manifest{}_death{step}", std::process::id());
+            let name = signpost_name(&key, crate::layout::NO_SCHEMA).unwrap();
+            let keep = SignpostMap::open(&name).unwrap();
+            let dead = SignpostMap::open(&name).unwrap();
+            let e = &dead.page().roster[0];
+            assert!(crate::sys::lock_write(
+                dead.fd().raw(),
+                roster_claim_byte(0)
+            ));
+            if step >= 1 {
+                // Half written: seq odd.
+                write_entry(e, 777, 0, "/dead");
+                e.seq.fetch_add(1, Ordering::Relaxed);
+            }
+            if step >= 2 {
+                write_entry(e, 777, 0, "/dead");
+            }
+            if step >= 3 {
+                assert!(crate::sys::lock_write(dead.fd().raw(), roster_lock_byte(0)));
+            }
+            // While it lives at this step: a second announcer keeps off entry 0.
+            let entry = ManifestEntry {
+                signpost: name.clone(),
+                key: key.clone(),
+                label: "/b".into(),
+                publisher: false,
+            };
+            {
+                let b = Announcement::new(&entry).unwrap();
+                assert_eq!(b.index, 1, "step {step}: took a claimed entry");
+                let l = listed(&name);
+                if step < 3 {
+                    assert_eq!(l.len(), 1, "step {step}: {l:?}");
+                } else {
+                    assert_eq!(l.len(), 2, "step {step}: {l:?}");
+                }
+            }
+            // It dies: the kernel lets its locks go, nothing is cleared.
+            drop(dead);
+            assert_eq!(listed(&name), [], "step {step}: listed after its death");
+            let c = Announcement::new(&entry).unwrap();
+            assert_eq!(c.index, 0, "step {step}: the entry was not taken again");
+            let want = Endpoint {
+                pid: std::process::id(),
+                label: "/b".into(),
+                publisher: false,
+            };
+            assert_eq!(listed(&name), [want], "step {step}");
+            drop(c);
+            assert_eq!(listed(&name), [], "step {step}: listed after its drop");
+            drop(keep);
+        }
+    }
+
+    /// A build from before the claim locks the entry alone: it keeps it.
+    #[test]
+    fn an_entry_locked_without_a_claim_is_left_to_its_holder() {
+        use super::{Announcement, ManifestEntry};
+        use crate::discovery::{SignpostMap, signpost_name};
+        use crate::layout::roster_lock_byte;
+
+        let key = format!("/manifest{}_oldheld", std::process::id());
+        let name = signpost_name(&key, crate::layout::NO_SCHEMA).unwrap();
+        let old = SignpostMap::open(&name).unwrap();
+        assert!(crate::sys::lock_write(old.fd().raw(), roster_lock_byte(0)));
+        write_entry(&old.page().roster[0], 4242, 0, "/old");
+        let entry = ManifestEntry {
+            signpost: name.clone(),
+            key,
+            label: "/n".into(),
+            publisher: false,
+        };
+        let n = Announcement::new(&entry).unwrap();
+        assert_eq!(n.index, 1);
+        let l = listed(&name);
+        assert_eq!(l.len(), 2, "{l:?}");
+        assert_eq!((l[0].pid, l[0].label.as_str()), (4242, "/old"));
+        // And an old-build announcer after a new holder: its lock on entry 0.. is refused.
+        let old2 = SignpostMap::open(&name).unwrap();
+        assert!(!crate::sys::lock_write(
+            old2.fd().raw(),
+            roster_lock_byte(1)
+        ));
+    }
+
+    /// Announcers racing for the entries each get one, listed once.
+    #[test]
+    fn announcers_on_threads_are_each_listed_once() {
+        use super::{Announcement, ManifestEntry};
+        use crate::discovery::{SignpostMap, signpost_name};
+
+        let key = format!("/manifest{}_threads", std::process::id());
+        let name = signpost_name(&key, crate::layout::NO_SCHEMA).unwrap();
+        let _keep = SignpostMap::open(&name).unwrap();
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let (name, key) = (name.clone(), key.clone());
+                s.spawn(move || {
+                    for k in 0..if cfg!(miri) { 2 } else { 200 } {
+                        let label = format!("/w{t}_{k}");
+                        let entry = ManifestEntry {
+                            signpost: name.clone(),
+                            key: key.clone(),
+                            label: label.clone(),
+                            publisher: false,
+                        };
+                        let a = Announcement::new(&entry).unwrap();
+                        let l = listed(&name);
+                        assert_eq!(l.iter().filter(|e| e.label == label).count(), 1, "{l:?}");
+                        // Whatever else is listed is another thread's current or just-ended one.
+                        for e in &l {
+                            assert!(e.label.starts_with("/w"), "{l:?}");
+                            assert_eq!(e.pid, std::process::id());
+                        }
+                        let mut labels: Vec<_> = l.iter().map(|e| e.label.clone()).collect();
+                        labels.sort();
+                        labels.dedup();
+                        assert_eq!(labels.len(), l.len(), "listed twice: {l:?}");
+                        drop(a);
+                    }
+                });
+            }
+        });
+        assert_eq!(listed(&name), []);
+    }
+
+    /// A holder that died without its drop left a whole entry and no lock. The announcement that
+    /// takes the entry next is listed once it wrote it, and the dead one is listed at no point.
+    #[test]
+    fn a_dead_endpoint_is_not_listed_while_the_next_one_takes_its_entry() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        use super::{Announcement, CLAIMED, Endpoint, ManifestEntry, enumerate_topics};
+        use crate::discovery::{SignpostMap, signpost_name};
+
+        let key = format!("/manifest{}_stale", std::process::id());
+        let name = signpost_name(&key, crate::layout::NO_SCHEMA).unwrap();
+        let keep = SignpostMap::open(&name).unwrap();
+        write_entry(&keep.page().roster[0], 999_999, 0, "/dead");
+        let listed = {
+            let name = name.clone();
+            move || {
+                let topics = enumerate_topics();
+                topics
+                    .into_iter()
+                    .find(|t| t.signpost == name)
+                    .unwrap()
+                    .endpoints
+            }
+        };
+        assert_eq!(listed(), []);
+        let between = Rc::new(Cell::new(None));
+        let (seen, list) = (Rc::clone(&between), listed.clone());
+        CLAIMED.set(Some(Box::new(move || seen.set(Some(list())))));
+        let entry = ManifestEntry {
+            signpost: name,
+            key,
+            label: "/next".into(),
+            publisher: false,
+        };
+        let _next = Announcement::new(&entry).unwrap();
+        assert_eq!(
+            between.take(),
+            Some(Vec::new()),
+            "the dead endpoint was listed"
+        );
+        let next = Endpoint {
+            pid: std::process::id(),
+            label: "/next".into(),
+            publisher: false,
+        };
+        assert_eq!(listed(), [next]);
     }
 
     /// An owner that died mid-write leaves `seq` odd. The next owner may hold the lock a while

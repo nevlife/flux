@@ -181,6 +181,9 @@ impl Channel {
         let _ = sh.grow.set(Arc::clone(g));
         let concurrent = self.sh.concurrent.load(Ordering::Relaxed);
         sh.concurrent.store(concurrent, Ordering::Relaxed);
+        // The publisher's count, not the segment's.
+        let dropped = self.sh.dropped.load(Ordering::Relaxed);
+        sh.dropped.store(dropped, Ordering::Relaxed);
         // The new segment holds the signpost too; the old one lets go, or a loan still out on it
         // would keep the publisher lock after this publisher is gone.
         if let Some(map) = self.sh.seg.signpost.lock().take() {
@@ -243,6 +246,54 @@ mod tests {
     /// Publishes `frame` until the publisher has moved to slots it fits in.
     fn publish_soon(p: &mut Channel, frame: &[u8]) -> bool {
         soon(|| p.publish(frame) == Published::Ok)
+    }
+
+    /// What the publisher dropped is its count, not its slots': it goes on over a move.
+    #[test]
+    fn dropped_keeps_counting_across_a_move_to_larger_slots() {
+        let n = name("grow_dropped");
+        let mut p = publisher(&n, 0, Growth::PowerOfTwo);
+        let mut s = subscriber(&n);
+        let slots = p.slot_count();
+        let mut held = Vec::new();
+        for i in 0..slots {
+            assert_eq!(p.publish(&[u8::try_from(i).unwrap()]), Published::Ok);
+            held.push(s.take().unwrap());
+        }
+        assert_eq!(p.publish(&[9]), Published::Backpressure);
+        assert_eq!(p.dropped(), 1);
+        let big = vec![7u8; 5 * MIB];
+        assert_eq!(p.publish(&big), Published::TooLarge);
+        assert!(publish_soon(&mut p, &big));
+        assert_eq!(p.dropped(), 1, "the count started over");
+    }
+
+    /// A subscription's refused releases are its count too, over a re-attach.
+    #[test]
+    fn misreleased_keeps_counting_across_a_re_attach() {
+        let n = name("reattach_misreleased");
+        let mut p = publisher(&n, 0, Growth::PowerOfTwo);
+        let mut s = subscriber(&n);
+        assert_eq!(p.publish(&[1]), Published::Ok);
+        let v = s.take().unwrap();
+        let twin = super::super::Frame {
+            sh: Arc::clone(&v.sh),
+            slot: v.slot,
+            ticket: v.ticket,
+            meta: v.meta,
+        };
+        drop(v);
+        drop(twin);
+        assert_eq!(s.misreleased(), 1);
+        let gen0 = s.attach_generation();
+        drop(p);
+        let mut p = publisher(&n, 0, Growth::PowerOfTwo);
+        assert!(soon(|| {
+            let _ = p.publish(&[2]);
+            drop(s.take());
+            s.attach_generation() != gen0
+        }));
+        assert_eq!(s.misreleased(), 1, "the count started over");
     }
 
     /// The channel a publisher moves to takes turns at its commits as the one it left did.
