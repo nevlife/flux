@@ -97,6 +97,16 @@ fn the_soname_carries_the_abi_version() {
     assert!(dynamic.contains(&want), "{dynamic}");
 }
 
+/// flux's threads outlive every channel, so the library must outlive a `dlclose`.
+#[test]
+fn the_library_is_never_unloaded() {
+    let so = staticlib().with_extension("so");
+    let out = Command::new("readelf").arg("-d").arg(&so).output().unwrap();
+    let dynamic = String::from_utf8_lossy(&out.stdout);
+    let flags = dynamic.lines().find(|l| l.contains("FLAGS_1"));
+    assert!(flags.is_some_and(|l| l.contains("NODELETE")), "{dynamic}");
+}
+
 fn build_cpp(src: &str, include: &Path, tag: &str) -> PathBuf {
     let exe = std::env::temp_dir().join(format!("flux_cpp_{src}_{tag}_{}", std::process::id()));
     let ok = Command::new("c++")

@@ -73,6 +73,12 @@ pub extern "C" fn flux_heaphook_leave() {
 }
 
 fn in_arena(p: *const c_void) -> bool {
+    // Attached last: before it, the base and size may be seen half written, and a pointer of
+    // glibc's below the size would be taken for the arena's.
+    // order: hook_alloc
+    if ALLOC.load(Ordering::Acquire) == 0 {
+        return false;
+    }
     let off = (p as usize).wrapping_sub(BASE.load(Ordering::Relaxed));
     off < SIZE.load(Ordering::Relaxed)
 }
