@@ -110,6 +110,7 @@ fn second_publisher_is_refused() {
     let _g = shared();
     let t = Topic::new("exclusive");
     let p = publisher(&t, 2);
+    let epoch = read_channel_stats(&t.0).epoch;
     let second = Channel::create(
         &t.0,
         64,
@@ -120,6 +121,11 @@ fn second_publisher_is_refused() {
         MemoryPolicy::default(),
     );
     assert!(matches!(second, Err(Error::PublisherExists(_))));
+    assert_eq!(
+        read_channel_stats(&t.0).epoch,
+        epoch,
+        "the refused publisher wrote an epoch"
+    );
     drop(p);
     publisher(&t, 2);
 }
