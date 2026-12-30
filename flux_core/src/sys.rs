@@ -1124,6 +1124,43 @@ mod tests {
         assert_eq!(super::lock_held(-1, 0), libc::F_UNLCK);
     }
 
+    /// Handlers registered a second time, as by a process that registered them again over its
+    /// parent's copy, do their work once a fork: twice would take the fork lock twice.
+    #[test]
+    fn fork_handlers_registered_twice_run_once_a_fork() {
+        if !super::alone(
+            "sys::tests::fork_handlers_registered_twice_run_once_a_fork",
+            &[],
+        ) {
+            return;
+        }
+        super::watch_fork();
+        // SAFETY: the three handlers are functions of this program.
+        let rc = unsafe {
+            libc::pthread_atfork(
+                Some(super::fork_prepare),
+                Some(super::fork_parent),
+                Some(super::fork_child),
+            )
+        };
+        assert_eq!(rc, 0);
+        let before = super::fork_gen();
+        // SAFETY: plain syscall; a fork stuck on its own lock dies of SIGALRM.
+        unsafe { libc::alarm(30) };
+        // SAFETY: the child reads one word and ends with _exit.
+        let pid = unsafe { super::test_fork() };
+        if pid == 0 {
+            let once = super::fork_gen() == before.wrapping_add(1);
+            // SAFETY: ends the child without running the parent's destructors.
+            unsafe { libc::_exit(i32::from(!once)) };
+        }
+        let mut status = 0;
+        // SAFETY: reaps our own child.
+        assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, 0) }, pid);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+        assert_eq!(super::fork_gen(), before);
+    }
+
     /// A fork waits for a live descriptor another thread is opening to be listed: forked between
     /// the open and the listing, the child would keep a copy `fork_child` does not close.
     #[test]
