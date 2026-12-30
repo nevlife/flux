@@ -120,6 +120,7 @@ fn a_bad_frame_is_passed_over_once() {
     assert!(s.take().is_none());
     assert_eq!(s.refused().bad_frame, 1);
     assert_eq!(s.lost(), 0);
+    assert_eq!(sh.reader(first).load(Ordering::Relaxed), 0);
 }
 
 #[test]
