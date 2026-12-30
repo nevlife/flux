@@ -7,8 +7,8 @@ use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use flux_core::{
-    Channel, DEFAULT_MAX_SUBSCRIBERS, Error, Frame, MemoryPolicy, NO_SCHEMA, Published, QoS,
-    flatten_key, read_channel_stats, signpost_name,
+    Channel, DEFAULT_MAX_SUBSCRIBERS, Error, Executor, Frame, MemoryPolicy, NO_SCHEMA, Published,
+    QoS, Result, Source, flatten_key, read_channel_stats, signpost_name,
 };
 
 const CHILD_ENV: &str = "FLUX_TEST_CHILD_SIGNPOST";
@@ -1078,6 +1078,68 @@ fn a_forked_child_dropping_an_inherited_view_leaves_the_parent_borrow() {
         "the parent still reads both slots"
     );
     assert_eq!(v.0.data(), b"a");
+}
+
+/// A loan dropped in a forked child gives nothing back: the slot stays its parent's claim.
+#[test]
+fn a_forked_child_dropping_an_inherited_loan_leaves_the_parent_claim() {
+    let _g = alone();
+    let t = Topic::new("forkloan");
+    let mut p = publisher(&t, 2);
+    let mut s = subscriber(&t);
+    assert_eq!(p.publish(b"a"), Published::Ok);
+    let view = s.take().unwrap();
+    let loan = p.loan().unwrap();
+    // SAFETY: fork; the child drops its copy of the loan and exits without unwinding.
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        child_exit(|| {
+            drop(loan);
+            0
+        });
+    }
+    assert_eq!(wait_child(pid), 0);
+    assert_eq!(
+        p.publish(b"c"),
+        Published::Backpressure,
+        "the child gave the loaned slot back"
+    );
+    drop((view, loan));
+}
+
+struct Inherited<'a>(&'a mut Channel);
+
+impl Source for Inherited<'_> {
+    fn attach(&mut self) -> Result<bool> {
+        Ok(true)
+    }
+    fn deliver_one(&mut self) -> Result<bool> {
+        Ok(self.0.take().is_some())
+    }
+    fn channel(&self) -> Option<&Channel> {
+        Some(self.0)
+    }
+}
+
+/// An executor a forked child runs over an inherited subscription is no waiter on the parent's
+/// segment: the count is shared, and the child's would stay after it.
+#[test]
+fn an_inherited_subscription_in_an_executor_counts_no_waiter() {
+    let _g = alone();
+    let t = Topic::new("forkwait");
+    let _p = publisher(&t, 2);
+    let mut s = subscriber(&t);
+    // SAFETY: fork; the child runs one pass on its copy and exits without unwinding.
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        child_exit(|| {
+            let mut ex = Executor::new().unwrap();
+            ex.add(Inherited(&mut s), 0).unwrap();
+            i32::from(ex.dispatch().unwrap() != 0)
+        });
+    }
+    assert_eq!(wait_child(pid), 0);
+    assert_eq!(read_channel_stats(&t.0).waiters, 0);
 }
 
 #[test]
