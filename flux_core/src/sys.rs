@@ -1124,6 +1124,44 @@ mod tests {
         assert_eq!(super::lock_held(-1, 0), libc::F_UNLCK);
     }
 
+    /// A fork waits for a live descriptor another thread is opening to be listed: forked between
+    /// the open and the listing, the child would keep a copy `fork_child` does not close.
+    #[test]
+    fn a_child_forked_while_a_live_descriptor_opens_has_no_copy_of_it() {
+        use std::os::fd::{AsRawFd, OwnedFd};
+        use std::sync::atomic::{AtomicI32, Ordering};
+        static OPENED: AtomicI32 = AtomicI32::new(-1);
+        let (opened, opening) = std::sync::mpsc::channel();
+        let opener = std::thread::spawn(move || {
+            super::LiveFd::open(|| {
+                let fd = OwnedFd::from(std::fs::File::open("/dev/null")?);
+                OPENED.store(fd.as_raw_fd(), Ordering::Relaxed);
+                opened.send(()).unwrap();
+                // Time for the fork below to go ahead, if nothing holds it.
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                Ok(fd)
+            })
+        });
+        opening.recv().unwrap();
+        // SAFETY: the child asks about one descriptor and ends with _exit.
+        let pid = unsafe { super::test_fork() };
+        if pid == 0 {
+            let fd = OPENED.load(Ordering::Relaxed);
+            // SAFETY: plain syscall on a descriptor number.
+            let open = unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1;
+            // SAFETY: ends the child without running the parent's destructors.
+            unsafe { libc::_exit(i32::from(open)) };
+        }
+        let mut status = 0;
+        // SAFETY: reaps our own child.
+        assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, 0) }, pid);
+        drop(opener.join().unwrap());
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "the child holds a copy of the live descriptor ({status:#x})"
+        );
+    }
+
     #[test]
     fn a_helper_thread_takes_no_signal_and_its_spawner_keeps_its_own() {
         let before = blocked(libc::SIGINT);
