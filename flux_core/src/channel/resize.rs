@@ -203,6 +203,7 @@ mod tests {
 
     use std::sync::Arc;
 
+    use super::super::header::{WAKE_BOUND, this_thread, until_blocked, without_park_limit};
     use super::super::{Alloc, Channel, Growth, Published, PublisherConfig, hold, soon};
     use crate::discovery::signpost_name;
     use crate::gpu::Stream;
@@ -471,18 +472,31 @@ mod tests {
         assert_eq!(segments(&n), 0);
     }
 
-    /// A subscriber parked on the old segment is woken there and follows. A park ends within
-    /// 100 ms anyway, so the wake is checked on the old segment's word.
+    /// A subscriber asleep on the old segment is woken there and follows. Its park has no limit,
+    /// so only the wake ends it. The frames before give the old wake word a value the new one
+    /// does not reach here.
     #[test]
     fn a_parked_subscriber_is_woken_to_follow_the_publisher_to_larger_slots() {
         let n = name("parked");
         let mut p = publisher(&n, 0, Growth::PowerOfTwo);
         let mut s = subscriber(&n);
-        let waiter = std::thread::spawn(move || {
-            let v = s.take_blocking(2_000_000_000);
-            v.map(|v| v.data().len())
+        for i in 0..2 {
+            assert_eq!(p.publish(&[i]), Published::Ok);
+            assert!(s.take().is_some());
+        }
+        let (tid_tx, tid) = std::sync::mpsc::channel();
+        let (got_tx, got) = std::sync::mpsc::channel();
+        // Left asleep if the wake is lost.
+        std::thread::spawn(move || {
+            without_park_limit();
+            tid_tx.send(this_thread()).unwrap();
+            let v = s.take_blocking(-1);
+            let _ = got_tx.send(v.map(|v| v.data().len()));
         });
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(
+            until_blocked(tid.recv().unwrap(), libc::SYS_futex),
+            "the blocking take never slept"
+        );
         let old = std::sync::Arc::clone(&p.sh);
         let seq = old.wake_seq();
         let big = vec![3u8; 5 * MIB];
@@ -493,7 +507,10 @@ mod tests {
             seq,
             "the old segment's subscribers were not woken"
         );
-        assert_eq!(waiter.join().unwrap(), Some(5 * MIB));
+        let len = got
+            .recv_timeout(WAKE_BOUND)
+            .expect("the move did not wake the take asleep on the old segment");
+        assert_eq!(len, Some(5 * MIB));
     }
 
     /// A publish in a forked child is refused. It is refused before it takes over a resize the

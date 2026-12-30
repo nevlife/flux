@@ -349,7 +349,7 @@ fn a_committed_loan_can_keep_its_memory_past_the_channel() {
 }
 
 /// How long a test waits for what a working wake does at once.
-const WAKE_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+pub(super) const WAKE_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Whether thread `tid` of this process is blocked in system call `nr`, as a sleeping waiter is.
 fn blocked_in(tid: libc::pid_t, nr: libc::c_long) -> bool {
@@ -357,12 +357,12 @@ fn blocked_in(tid: libc::pid_t, nr: libc::c_long) -> bool {
         .is_ok_and(|s| s.split_whitespace().next() == Some(nr.to_string().as_str()))
 }
 
-fn this_thread() -> libc::pid_t {
+pub(super) fn this_thread() -> libc::pid_t {
     // SAFETY: plain syscall.
     unsafe { libc::gettid() }
 }
 
-fn until_blocked(tid: libc::pid_t, nr: libc::c_long) -> bool {
+pub(super) fn until_blocked(tid: libc::pid_t, nr: libc::c_long) -> bool {
     let until = std::time::Instant::now() + WAKE_BOUND;
     while std::time::Instant::now() < until {
         if blocked_in(tid, nr) {
@@ -436,7 +436,7 @@ fn shm_pair(what: &str) -> (Channel, Channel) {
 
 /// Lifts this thread's park limit of `take_blocking`, so a wake that never comes is a take that
 /// never ends rather than one the next park ends.
-fn without_park_limit() {
+pub(super) fn without_park_limit() {
     super::MAX_PARK_FOR_TEST.with(|p| p.set(3_600_000_000_000));
 }
 
