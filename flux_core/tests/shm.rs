@@ -98,6 +98,14 @@ fn open_before_publisher_is_not_ready() {
 }
 
 #[test]
+fn one_slot_is_refused_for_a_shared_channel() {
+    let _g = shared();
+    let t = Topic::new("oneslot");
+    let made = Channel::create(&t.0, 64, 1, 1, 0, NO_SCHEMA, MemoryPolicy::default());
+    assert!(matches!(made, Err(Error::InvalidArgument(_))));
+}
+
+#[test]
 fn second_publisher_is_refused() {
     let _g = shared();
     let t = Topic::new("exclusive");
