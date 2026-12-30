@@ -919,6 +919,20 @@ mod tests {
         assert_eq!(super::file_ino(&aside), None);
     }
 
+    /// A server that ends removes its name only while the name holds its own socket: a later
+    /// server may have renamed another over it.
+    #[test]
+    fn a_server_that_ends_leaves_an_endpoint_renamed_over_its_own() {
+        let path = endpoint("renamedover");
+        let server = FdServer::start(&path, Share::new(CHUNK)).unwrap();
+        let later = socket(0).unwrap();
+        let ino = bind_listening(later.as_raw_fd(), &path).unwrap();
+        drop(server);
+        let kept = comes_back(&path, ino);
+        unlink(&path);
+        assert!(kept, "the server removed an endpoint that was not its own");
+    }
+
     /// A sweep holds an endpoint under a name of its own while it judges it. Another sweep that
     /// meets that name meanwhile leaves it: its owner puts a live endpoint back. The endpoint's
     /// own age says nothing here, a live one being as old as its server.
