@@ -196,6 +196,13 @@ fn a_failed_registration_of_an_added_slot_gives_its_borrow_back() {
             "the failed registration kept its borrow"
         );
     }
+    // The slot's own count went back too: with nothing held, every slot can be claimed.
+    let mut loans = Vec::new();
+    let all = crate::channel::soon(|| {
+        loans.extend(p.loan());
+        loans.len() == p.slot_count() as usize
+    });
+    assert!(all, "{} of {} slots", loans.len(), p.slot_count());
 }
 
 #[test]
