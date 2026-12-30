@@ -1161,6 +1161,35 @@ mod tests {
         assert_eq!(super::fork_gen(), before);
     }
 
+    /// A child forked after its parent started the reaper has none: what it retires is dropped
+    /// where it is, not sent to a thread that did not come along.
+    #[test]
+    fn a_forked_child_drops_what_it_retires_itself() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static DROPPED: AtomicBool = AtomicBool::new(false);
+        struct Marks;
+        impl Drop for Marks {
+            fn drop(&mut self) {
+                DROPPED.store(true, Ordering::Relaxed);
+            }
+        }
+        super::start_reaper();
+        // SAFETY: the child retires one value and ends with _exit.
+        let pid = unsafe { super::test_fork() };
+        if pid == 0 {
+            super::retire(Marks);
+            // SAFETY: ends the child without running the parent's destructors.
+            unsafe { libc::_exit(i32::from(!DROPPED.load(Ordering::Relaxed))) };
+        }
+        let mut status = 0;
+        // SAFETY: reaps our own child.
+        assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, 0) }, pid);
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "the child sent what it retired to its parent's reaper"
+        );
+    }
+
     /// A fork waits for a live descriptor another thread is opening to be listed: forked between
     /// the open and the listing, the child would keep a copy `fork_child` does not close.
     #[test]
