@@ -965,6 +965,29 @@ mod tests {
         assert!(matches!(mapped, Err(Error::Mismatch(_))), "{mapped:?}");
     }
 
+    /// A signpost whose publisher lock the kernel will not tell of reads as having a publisher:
+    /// a wait with no limit must not take an unknown for none.
+    #[test]
+    fn a_publisher_lock_the_kernel_will_not_tell_of_reads_as_a_publisher() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let name = signpost_name(&format!("/d{}_untold", std::process::id()), NO_SCHEMA).unwrap();
+        let map = SignpostMap::open(&name).unwrap();
+        assert!(!map.publisher_up());
+        // A descriptor opened with O_PATH answers no lock question.
+        let untold = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH)
+            .open(format!("/dev/shm{name}"))
+            .unwrap();
+        let raw = map.fd().raw();
+        // SAFETY: replaces the map's descriptor in one step; the map closes the number as its own.
+        assert_eq!(unsafe { libc::dup2(untold.as_raw_fd(), raw) }, raw);
+        let up = map.publisher_up();
+        drop(map);
+        crate::sys::shm_unlink(&name);
+        assert!(up, "an unknown lock state read as no publisher");
+    }
+
     /// An open refused for permission names the owner of the name, here the root directory's;
     /// any other failure stays the system's error.
     #[test]
