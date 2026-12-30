@@ -3,6 +3,8 @@ import gc
 import glob
 import os
 import struct
+import subprocess
+import sys
 import threading
 import time
 import tracemalloc
@@ -52,7 +54,11 @@ CUDART = _cudart()
 def _no_cuda():
     """Empty when device="cuda" can be had here, else why not."""
     if not EXPECT_FLUX:
-        return "the Python ROS path has no device memory"
+        try:
+            import cuda.bindings.runtime  # noqa: F401
+        except ImportError:
+            return "the Python ROS path reaches device memory with CUDA Python, not installed"
+        return "" if CUDART is not None else "no libcudart to reach device memory with"
     import flux
 
     p = flux.probe()
@@ -486,7 +492,8 @@ def test_cuda_publisher_reaches_cuda_and_cpu_subscriptions(node, msg_type):
     want = image(1) if msg_type is Image else cloud(1)
     _, got = gpu_round_trip(node, msg_type, f"gpu_{msg_type.__name__}", want, write_on_device(want))
     on_device, data, device_bytes, got_fields = got["device"]
-    assert on_device and data is None
+    # On the ROS path the message keeps its data in host memory beside the device copy.
+    assert on_device and (data is None if EXPECT_FLUX else bytes(data) == bytes(want.data))
     assert device_bytes == bytes(want.data)
     assert got_fields == without_data(want)
     assert got["device_msg"] == want
@@ -504,10 +511,9 @@ def from_view(v):
 
 
 @needs_cuda
-@pytest.mark.skipif(not EXPECT_FLUX, reason="flux path only")
 def test_cuda_subscription_gets_a_cpu_publishers_data_on_the_device(node):
     """In the slot or past it in the publisher's arena, the data comes on the device, and the host
-    fields with it."""
+    fields with it. On the ROS path it is copied to one of the subscription's device buffers."""
     small, big = image(3), image(4)
     big.data = bytes(i * 7 % 256 for i in range(64 * 1024))
     got, done = {}, threading.Event()
@@ -632,7 +638,8 @@ def test_cuda_publish_of_a_ros_message(node, msg_type):
     want = image(2) if msg_type is Image else cloud(2)
     _, got = gpu_round_trip(node, msg_type, f"gpu_message_{msg_type.__name__}", want, None)
     on_device, data, device_bytes, got_fields = got["device"]
-    assert on_device and data is None
+    # On the ROS path the message keeps its data in host memory beside the device copy.
+    assert on_device and (data is None if EXPECT_FLUX else bytes(data) == bytes(want.data))
     assert device_bytes == bytes(want.data)
     assert got_fields == without_data(want)
     assert got["device_msg"] == want
@@ -640,6 +647,7 @@ def test_cuda_publish_of_a_ros_message(node, msg_type):
 
 
 @needs_cuda
+@pytest.mark.skipif(not EXPECT_FLUX, reason="flux path only")
 def test_cuda_fields_over_the_aux_fail_the_loan(node):
     pub = flux_wrapper.Publisher(node, Image, "capped", 4, device="cuda")
     loan = pub.loan()
@@ -676,6 +684,7 @@ class _Errors(_Warnings):
 
 
 @needs_cuda
+@pytest.mark.skipif(not EXPECT_FLUX, reason="flux path only")
 def test_a_header_past_the_aux_is_logged_once_with_its_field(node, monkeypatch):
     logs = _Errors(node.get_logger())
     monkeypatch.setattr(node, "get_logger", lambda: logs)
@@ -701,6 +710,7 @@ def test_a_header_past_the_aux_is_logged_once_with_its_field(node, monkeypatch):
 
 
 @needs_cuda
+@pytest.mark.skipif(not EXPECT_FLUX, reason="flux path only")
 def test_cuda_data_past_the_slot_is_logged_as_too_large(node, monkeypatch):
     """Once, and not as fields over the aux."""
     logs = _Errors(node.get_logger())
@@ -1309,8 +1319,6 @@ def echo(type_name, topic_in, topic_out):
 
 
 if __name__ == "__main__":
-    import sys
-
     echo(*sys.argv[1:])
 
 
@@ -1588,6 +1596,7 @@ def test_a_subscription_of_depth_0_is_refused_over_flux(node):
 
 
 @needs_cuda
+@pytest.mark.skipif(not EXPECT_FLUX, reason="flux path only")
 def test_a_cuda_publisher_with_no_more_slots_than_max_borrow_is_refused(node):
     # As C++'s ACudaPublisherWithNoMoreSlotsThanMaxBorrowIsRefused: a device="cuda" publisher's
     # frames come on a channel of their own, whose subscription refuses it as well.
@@ -1888,3 +1897,149 @@ def test_a_compressor_works_on_a_node_nobody_spins(node):
     assert got == ["rgb8"]
     pub.set_compressed("off")
     viewer.destroy_node()
+
+
+@needs_cuda
+@pytest.mark.skipif(EXPECT_FLUX, reason="ROS path only")
+def test_a_ros_path_cuda_subscription_skips_messages_while_its_buffers_are_held(node, monkeypatch):
+    """As C++'s: max_borrow device buffers, one a View alive; a message that finds them all held
+    is skipped and logged once, and the next one after the View went comes on the device."""
+    logs = _Errors(node.get_logger())
+    monkeypatch.setattr(node, "get_logger", lambda: logs)
+    kept, seen, done = [], [], threading.Event()
+
+    def on_image(v):
+        seen.append(v.header.stamp.sec)
+        if v.header.stamp.sec == 1 and len(seen) == 1:
+            kept.append(v)
+        elif v.header.stamp.sec == 9:
+            after.append((v.on_device, from_view(v)))
+            done.set()
+
+    after = []
+    sub = flux_wrapper.Subscription(node, Image, "held", on_image, 4, device="cuda", max_borrow=1)
+    pub = flux_wrapper.Publisher(node, Image, "held", 4)
+    assert sub.uses_device
+    while_held, later = [], [0]
+
+    def publish_once():
+        if not seen:
+            pub.publish(image(1))
+        elif later[0] < 20:
+            later[0] += 1
+            pub.publish(image(2))
+        elif kept:
+            while_held.extend([list(seen), from_view(kept[0])])
+            kept.clear()
+            gc.collect()
+        else:
+            pub.publish(image(9))
+
+    run_until(node, sub, done, publish_once)
+    assert done.is_set()
+    assert while_held == [[1], bytes(image(1).data)]
+    assert after[0] == (True, bytes(image(9).data))
+    skipped = [line for line in logs.lines if "held: device" in line and "skipped" in line]
+    assert len(skipped) == 1, logs.lines
+
+
+@pytest.mark.skipif(EXPECT_FLUX, reason="ROS path only")
+def test_a_ros_path_without_cuda_python_is_cpu_and_says_so_once_a_topic(node, monkeypatch):
+    logs = _Warnings(node.get_logger())
+    monkeypatch.setattr(node, "get_logger", lambda: logs)
+    monkeypatch.setattr(flux_wrapper, "_RUNTIME", [None])
+    pub = flux_wrapper.Publisher(node, Image, "no_bindings", 4, device="cuda")
+    sub = flux_wrapper.Subscription(
+        node, Image, "no_bindings_sub", lambda v: None, 4, device="cuda"
+    )
+    assert not pub.uses_device and not sub.uses_device
+    for topic in ("no_bindings:", "no_bindings_sub:"):
+        lines = [line for line in logs.lines if line.startswith(topic)]
+        assert len(lines) == 1 and "cuda.bindings" in lines[0], logs.lines
+    loan = pub.loan()
+    loan.alloc_buffer(4)[:] = 7
+    assert pub.publish(loan)
+
+
+@needs_cuda
+@pytest.mark.skipif(EXPECT_FLUX, reason="ROS path only")
+def test_a_ros_path_cuda_loan_takes_host_bytes_and_alloc_data_after_a_buffer(node):
+    """copy_from() as flux.Loan's, and as in C++ an alloc_data() after alloc_buffer() is what
+    goes out."""
+    got, done = [], threading.Event()
+
+    def on_image(v):
+        got.append(bytes(v.data))
+        if len({*got}) == 2:
+            done.set()
+
+    sub = flux_wrapper.Subscription(node, Image, "host_bytes", on_image, 4)
+    pub = flux_wrapper.Publisher(node, Image, "host_bytes", 4, device="cuda")
+
+    def publish_once():
+        loan = pub.loan()
+        buf = loan.alloc_buffer(4)
+        assert buf.on_device and buf.nbytes == 4 and len(buf) == 4
+        assert buf.copy_from(np.array([1, 2, 3, 4], np.uint8))
+        assert not buf.copy_from(np.zeros(5, np.uint8))
+        assert pub.publish(loan)
+        loan = pub.loan()
+        loan.alloc_buffer(4)
+        loan.alloc_data(2)[:] = 9
+        assert pub.publish(loan)
+
+    run_until(node, sub, done, publish_once)
+    assert {*got} == {bytes([1, 2, 3, 4]), bytes([9, 9])}
+
+
+@needs_cuda
+@pytest.mark.skipif(EXPECT_FLUX, reason="ROS path only")
+def test_a_ros_path_cuda_buffer_is_refused_once_a_larger_one_moved_it(node):
+    """Every loan of the publisher has its one device buffer: a larger alloc_buffer() frees the
+    address an earlier one gave, which then refuses instead of reaching freed memory."""
+    pub = flux_wrapper.Publisher(node, Image, "moved", 4, device="cuda")
+    first = pub.loan()
+    small = first.alloc_buffer(16)
+    assert small.valid and small.copy_from(bytes(16))
+    again = pub.loan().alloc_buffer(8)
+    assert small.valid and again.valid, "no larger: the buffer stays"
+    large = pub.loan().alloc_buffer(8 << 20)
+    assert large.valid and not small.valid
+    assert not small.copy_from(bytes(16))
+    with pytest.raises(RuntimeError, match="moved"):
+        small.__cuda_array_interface__
+    result = pub.publish(first)
+    assert not result and result.status == "device_error"
+
+
+_COLLECTED_IN_UPLOAD = """
+import gc
+import numpy as np
+import flux_wrapper
+
+
+class Fake:
+    stream = 0
+    generation = 0
+
+    def upload(self, host):
+        return 1
+
+
+pool = flux_wrapper._StagingPool([Fake(), Fake()])
+host = np.zeros(4, np.uint8)
+gc.set_threshold(1)
+for _ in range(2000):
+    cycle = [pool.upload(host)]
+    cycle.append(cycle)
+print("done")
+"""
+
+
+def test_a_lease_let_go_by_the_collector_inside_an_upload_does_not_hang():
+    """A View left in a reference cycle is finalized by the collector, which may run on the thread
+    that is in upload() with the pool's lock. In a child: a hang is its timeout."""
+    out = subprocess.run(
+        [sys.executable, "-c", _COLLECTED_IN_UPLOAD], capture_output=True, text=True, timeout=30
+    )
+    assert out.stdout.strip() == "done", out.stderr

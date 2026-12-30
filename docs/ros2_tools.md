@@ -285,6 +285,8 @@ sync.registerCallback(std::bind(on_pair, std::placeholders::_1, std::placeholder
   | `"cpu"` | `flux.wire.DeviceSpan`(`__dlpack__`, `__cuda_array_interface__`, `nbytes`). `data`와 `to_msg()`도 호스트 메모리에서 읽힌다. 외장 GPU에서는 구독자가 GPU로 한 번 복사한다 |
 
 - `"cuda"`를 사용 불가능하면 경고를 한 번 남기고 `"cpu"`로 바뀐다(발행자와 구독의 `uses_device`로 안다).
+- ROS 경로의 `device="cuda"`는 C++와 같은 방식이다. 발행자는 GPU 버퍼 하나를 생성하고 publish 시 호스트로 복사해 ROS 메시지로 보낸다. 구독은 GPU 버퍼를 `max_borrow`개 생성하고 메시지 수신마다 빈 버퍼로 복사하며, View가 사라질 때까지 그 버퍼를 점유한다. 버퍼가 모두 점유되어 있으면 그 메시지를 건너뛰고 오류 로그를 한 번 남긴다.
+- ROS 경로의 GPU 버퍼는 CUDA Python으로 할당한다. rosdep 키가 없으므로 `pip install cuda-bindings`로 설치한다.
 
 - `device="cuda"` 발행자의 `publish(msg)`는 메시지의 `data`를 슬롯으로 복사해 보낸다. GPU 메모리에 있는 프레임의 `to_msg()`는 `data`를 호스트로 복사하고, 그 복사가 끝날 때까지 기다린다.
 
@@ -292,7 +294,11 @@ sync.registerCallback(std::bind(on_pair, std::placeholders::_1, std::placeholder
 
 | 경우 | Python에서 |
 | --- | --- |
-| ROS 경로의 `device="cuda"` | `"cpu"`로 바뀐다 |
+| ROS 경로의 `device="cuda"` | CUDA Python(`cuda.bindings`)을 import 가능한 경우에 사용한다. 불가능하면 `"cpu"`로 바뀐다 |
+| ROS 경로에서 `alloc_buffer(n)`과 `device_data`가 반환하는 객체 | `__cuda_array_interface__`, `nbytes`, `stream`, `copy_from()`, `copy_to_host()`가 있고 `__dlpack__`은 없다 |
+| ROS 경로에서 더 큰 `alloc_buffer(n)`이 발행자의 GPU 버퍼를 다시 할당한 경우 | 앞서 받은 객체의 `valid`가 `False`가 되고, 그 loan의 publish는 `device_error`다 |
+| ROS 경로에서 `copy_from()`의 원본 | 호스트 배열만 받는다 |
+| ROS 경로에서 `transport="compressed"`인 `device="cuda"` 구독 | `"cpu"`로 바뀐다 |
 | GPU 메모리에 있는 프레임의 `data` | `None`이다. 통합 GPU에서도 같다 |
 | 메시지 타입(C++ 템플릿 인자) | `msg_type` 인자다 |
 | View의 `stamp()`, `frame_id()` | `view.header`(rclpy `Header`)의 `stamp`, `frame_id`. 같은 이름의 속성을 두면 그 이름의 메시지 필드를 가리므로 두지 않는다 |

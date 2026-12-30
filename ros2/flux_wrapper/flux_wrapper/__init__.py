@@ -15,6 +15,7 @@ import os
 import sys
 import threading
 import time
+import weakref
 
 import numpy as np
 from ament_index_python.packages import PackageNotFoundError as _PackageNotFoundError
@@ -187,6 +188,196 @@ def _unpack(msg_type, aux):
         return None
 
 
+_RUNTIME = []
+
+
+def _cuda_runtime():
+    """cuda.bindings.runtime, which the ROS path reaches device memory with as the C++ side does
+    with the CUDA runtime; None where it does not import."""
+    if not _RUNTIME:
+        try:
+            _RUNTIME.append(importlib.import_module("cuda.bindings.runtime"))
+        except ImportError:
+            _RUNTIME.append(None)
+    return _RUNTIME[0]
+
+
+def _cuda_ok(result):
+    return int(result[0]) == 0
+
+
+class _Staging:
+    """A device buffer and its stream on the ROS path, as C++'s detail::DeviceStaging: it grows
+    only for a size past every earlier one."""
+
+    def __init__(self, rt, stream):
+        self._rt = rt
+        self.stream = stream
+        self._ptr = 0
+        self._capacity = 0
+        # Bumped when the buffer moves, which frees the address handed out before.
+        self.generation = 0
+
+    @classmethod
+    def create(cls):
+        """None when no stream could be created."""
+        rt = _cuda_runtime()
+        try:
+            err, stream = rt.cudaStreamCreateWithFlags(rt.cudaStreamNonBlocking)
+        except Exception:  # noqa: BLE001  no usable driver raises what the bindings choose
+            return None
+        return cls(rt, stream) if int(err) == 0 else None
+
+    def reserve(self, n):
+        """The address of at least n bytes, or None when the allocation failed."""
+        if n > self._capacity:
+            self._free()
+            err, ptr = self._rt.cudaMalloc(n)
+            if int(err) != 0:
+                return None
+            self._ptr, self._capacity = ptr, n
+            self.generation += 1
+        return self._ptr
+
+    def upload(self, host):
+        """Queues a copy of the uint8 array on the stream, after the work queued there before;
+        the address, or None when the buffer or the copy failed."""
+        ptr = self.reserve(max(1, host.size))
+        if ptr is None:
+            return None
+        if host.size and not self.write(ptr, host):
+            return None
+        return ptr
+
+    def write(self, ptr, host):
+        kind = self._rt.cudaMemcpyKind.cudaMemcpyHostToDevice
+        src = np.ascontiguousarray(host)
+        return _cuda_ok(self._rt.cudaMemcpyAsync(ptr, src.ctypes.data, src.size, kind, self.stream))
+
+    def download(self, ptr, n):
+        """n bytes as a uint8 array, once the stream's work is done; None when the copy failed."""
+        out = np.empty(n, np.uint8)
+        if n == 0:
+            return out
+        kind = self._rt.cudaMemcpyKind.cudaMemcpyDeviceToHost
+        if not _cuda_ok(self._rt.cudaMemcpyAsync(out.ctypes.data, ptr, n, kind, self.stream)):
+            return None
+        return out if _cuda_ok(self._rt.cudaStreamSynchronize(self.stream)) else None
+
+    def _free(self):
+        if self._ptr:
+            self._rt.cudaFree(self._ptr)
+        self._ptr, self._capacity = 0, 0
+
+    def __del__(self):
+        try:
+            self._free()
+            self._rt.cudaStreamDestroy(self.stream)
+        except Exception:  # noqa: BLE001  the interpreter may be going
+            pass
+
+
+class _DeviceBuffer:
+    """uint8[n] of a ROS-path device buffer, read or written through __cuda_array_interface__ on
+    `stream`. A publisher's loan gives one to write; a subscription's View one to read, which
+    holds its buffer while referenced."""
+
+    def __init__(self, staging, ptr, n, readonly):
+        self._staging = staging
+        self._ptr = ptr
+        self._n = n
+        self._readonly = readonly
+        self._generation = staging.generation
+
+    @property
+    def valid(self):
+        """False once a larger alloc_buffer() of the same publisher moved its one device buffer:
+        the address this one had is freed."""
+        return self._generation == self._staging.generation
+
+    @property
+    def nbytes(self):
+        return self._n
+
+    def __len__(self):
+        return self._n
+
+    @property
+    def on_device(self):
+        return True
+
+    @property
+    def stream(self):
+        return int(self._staging.stream)
+
+    @property
+    def __cuda_array_interface__(self):
+        if not self.valid:
+            raise RuntimeError(
+                "flux_wrapper: a later, larger alloc_buffer() moved the publisher's device buffer"
+            )
+        return {
+            "shape": (self._n,),
+            "typestr": "|u1",
+            "data": (self._ptr, self._readonly),
+            "strides": None,
+            "stream": None,
+            "version": 3,
+        }
+
+    def copy_from(self, src):
+        """As flux.Loan's: a host array into the buffer from its start, queued on the stream.
+        False when it is past the buffer or the copy failed."""
+        src = np.ascontiguousarray(src) if isinstance(src, np.ndarray) else np.frombuffer(src, "B")
+        if self._readonly or not self.valid or src.nbytes > self._n:
+            return False
+        return src.nbytes == 0 or self._staging.write(self._ptr, src.reshape(-1).view(np.uint8))
+
+    def copy_to_host(self):
+        """As flux.Frame's: the bytes as a uint8 array, once the stream's work is done."""
+        out = self._staging.download(self._ptr, self._n) if self.valid else None
+        if out is None:
+            raise RuntimeError("flux_wrapper: the device to host copy failed")
+        return out
+
+
+class _StagingPool:
+    """The device buffers of a ROS-path device="cuda" subscription, as C++'s detail::StagingPool:
+    one a View alive at once, each on its own stream."""
+
+    def __init__(self, buffers):
+        self._buffers = buffers
+        self._busy = [False] * len(buffers)
+        self._lock = threading.Lock()
+
+    @classmethod
+    def create(cls, n):
+        buffers = [_Staging.create() for _ in range(n)]
+        return None if any(b is None for b in buffers) else cls(buffers)
+
+    def upload(self, host):
+        """A _DeviceBuffer with the array's bytes, its buffer held until it goes; None when every
+        buffer is held or the copy failed."""
+        with self._lock:
+            free = [i for i, busy in enumerate(self._busy) if not busy]
+            if not free:
+                return None
+            i = free[0]
+            self._busy[i] = True
+        staging = self._buffers[i]
+        ptr = staging.upload(host)
+        if ptr is None:
+            self._release(i)
+            return None
+        lease = _DeviceBuffer(staging, ptr, host.size, True)
+        weakref.finalize(lease, self._release, i)
+        return lease
+
+    def _release(self, i):
+        # No lock: the collector may run this on a thread inside upload(), which holds it.
+        self._busy[i] = False
+
+
 def _cuda_usable(logger, topic, device, msg_type):
     """Never raises for a "cuda" that cannot be had: it is "cpu", with the reason logged for this
     topic."""
@@ -201,12 +392,13 @@ def _cuda_usable(logger, topic, device, msg_type):
         )
         return False
     if not use_flux():
-        # shortcut: the ROS path needs a device buffer and copies to and from it, which the flux
-        # Python module does not give; it stays "cpu" until one does.
-        logger.warning(
-            f'{topic}: device="cuda" on the ROS path is not supported in Python; using "cpu"'
-        )
-        return False
+        if _cuda_runtime() is None:
+            logger.warning(
+                f'{topic}: device="cuda" on the ROS path needs CUDA Python (cuda.bindings), which '
+                'does not import; using "cpu"'
+            )
+            return False
+        return True
     p = _flux.probe()
     if p.route == _flux.Route.NONE:
         logger.warning(f'{topic}: device="cuda": no flux GPU route ({p.reason}); using "cpu"')
@@ -248,9 +440,10 @@ class Loan:
     C++, and fields over its 4096 bytes make the Loan false.
     """
 
-    def __init__(self, msg_type, msg=None, builder=None, gpu=None):
+    def __init__(self, msg_type, msg=None, builder=None, gpu=None, staging=None):
         """gpu, of a device="cuda" flux publisher's loan: its flux.Loan (None when no slot was free),
-        which builder writes the aux of, and whether that slot is in device memory."""
+        which builder writes the aux of, and whether that slot is in device memory. staging, of a
+        device="cuda" ROS publisher's loan: the publisher's device buffer."""
         object.__setattr__(self, "_type", msg_type)
         object.__setattr__(self, "_names", _SCALARS.get(msg_type))
         object.__setattr__(self, "_msg", msg)
@@ -268,6 +461,9 @@ class Loan:
         object.__setattr__(self, "_step", None)
         # The data alloc_data(n) gave out on the ROS path, where the field cannot hold it.
         object.__setattr__(self, "_octets", None)
+        # The ROS path's device buffer, and what alloc_buffer(n) gave out of it.
+        object.__setattr__(self, "_staging", staging)
+        object.__setattr__(self, "_staged", None)
 
     def __bool__(self):
         if self._gpu:
@@ -378,6 +574,7 @@ class Loan:
                 return self._builder.alloc__data(n)
             except _flux.wire.WireError:
                 return None  # past the slot: the Builder is bad now
+        object.__setattr__(self, "_staged", None)
         if not _keeps_array(self._type):
             object.__setattr__(self, "_octets", array.array("B", bytes(n)))
             return np.frombuffer(self._octets, np.uint8)
@@ -388,7 +585,17 @@ class Loan:
     def alloc_buffer(self, n):
         """n bytes of the data field. On a device="cuda" publisher a flux.Loan of uint8[n], written
         on the device through __dlpack__ or __cuda_array_interface__ (the publish waits for its
-        stream), or None when the Loan is false or n does not fit the slot; else as alloc_data(n)."""
+        stream), or None when the Loan is false or n does not fit the slot; else as alloc_data(n).
+        On the ROS path with device="cuda" it is the publisher's one device buffer, with
+        __cuda_array_interface__, which publish() copies to the message; None when it could not
+        be allocated."""
+        if self._staging is not None and self:
+            ptr = self._staging.reserve(max(1, n))
+            if ptr is None:
+                return None
+            buf = _DeviceBuffer(self._staging, ptr, n, False)
+            object.__setattr__(self, "_staged", buf)
+            return buf
         if not self._gpu:
             return self.alloc_data(n)
         return self._data(n) if self else None
@@ -496,6 +703,14 @@ class Publisher:
                 image_height=image_height,
             )
         else:
+            self._staging = None
+            if self._cuda:
+                self._staging = _Staging.create()
+                if self._staging is None:
+                    self._cuda = False
+                    self._logger.warning(
+                        f'{topic}: device="cuda": no CUDA stream could be created; using "cpu"'
+                    )
             self._ros = node.create_publisher(msg_type, topic, qos)
         _check_quality(jpeg_quality)
         self._jpeg_quality = jpeg_quality
@@ -588,13 +803,13 @@ class Publisher:
         return self._cuda
 
     def loan(self):
+        if self._flux is None:
+            return Loan(self._type, msg=self._type(), staging=self._staging)
         if self._cuda:
             slot = self._flux.loan()
             b = self._adapter.Builder(None if slot is None else slot.aux)
             return Loan(self._type, builder=b, gpu=(slot, self._flux.device_backed))
-        if self._flux is not None:
-            return Loan(self._type, builder=self._adapter.build__(self._flux))
-        return Loan(self._type, msg=self._type())
+        return Loan(self._type, builder=self._adapter.build__(self._flux))
 
     def publish(self, msg):
         """Publish a Loan or a ROS message (the flux path copies it into a slot once). A
@@ -609,11 +824,18 @@ class Publisher:
                     self._overflow("", "slot", self._flux.slot_size, loan)
                     return PublishResult("too_large")
                 return self._report(loan._builder.commit__())
-            if loan._octets is not None:
+            if loan._staged is not None:
+                try:
+                    data = loan._staged.copy_to_host()
+                except RuntimeError:
+                    self._device_error("the device to host copy failed")
+                    return PublishResult("device_error")
+                _set_data(loan._msg, data.tobytes())
+            elif loan._octets is not None:
                 _set_data(loan._msg, loan._octets.tobytes())
             self._ros.publish(loan._msg)
             return _OK
-        if self._cuda:
+        if self._cuda and self._flux is not None:
             return self._publish_gpu(msg)
         if self._flux is not None:
             return self._publish_host(msg)
@@ -951,12 +1173,34 @@ class Subscription:
             )
             self._gpu.require_publisher_slots(max_borrow + 1)
         else:
+            pool = None
+            if cuda:
+                pool = _StagingPool.create(max_borrow)
+                if pool is None:
+                    self._cuda = False
+                    logger.warning(
+                        f'{topic}: device="cuda": no CUDA stream could be created; using "cpu"'
+                    )
+            logged = []
+
+            def on_message(m):
+                if pool is None:
+                    callback(View(msg_type, msg=m))
+                    return
+                lease = pool.upload(np.frombuffer(_data_bytes(m.data), np.uint8))
+                if lease is None:
+                    if not logged:
+                        logged.append(True)
+                        logger.error(
+                            f'{topic}: device="cuda": a message could not be copied to the '
+                            "device, its max_borrow buffers held or the copy failed, and was "
+                            "skipped; later ones are not logged"
+                        )
+                    return
+                callback(View(msg_type, msg=m, device=lease, stream=lease.stream))
+
             self._ros = node.create_subscription(
-                msg_type,
-                topic,
-                lambda m: callback(View(msg_type, msg=m)),
-                qos,
-                callback_group=callback_group,
+                msg_type, topic, on_message, qos, callback_group=callback_group
             )
 
     @property
