@@ -329,6 +329,21 @@ fn a_watched_subscriber_announces_its_own_depth() {
     assert_eq!(got, (10..30).collect::<Vec<_>>());
 }
 
+/// The depth is the deepest any subscriber announced: a shallower one does not lower it.
+#[test]
+fn a_shallower_subscriber_leaves_the_depth_a_deeper_one_announced() {
+    let n = name("shallower");
+    let p = publisher(&n, 0);
+    let _deep = subscriber(&n, QoS::new(20).unwrap());
+    let _shallow = subscriber(&n, QoS::new(2).unwrap());
+    let depth =
+        p.sh.seg
+            .ctrl()
+            .depth_high
+            .load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(depth, 20);
+}
+
 #[test]
 fn a_subscriber_that_commits_its_pages_commits_the_added_slots_it_reads() {
     let n = name("commit");
