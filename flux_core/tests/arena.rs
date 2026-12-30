@@ -340,6 +340,27 @@ fn a_block_held_past_its_publisher_is_freed_once_its_reader_lets_go() {
     );
 }
 
+/// Orphans are swept when a publisher goes, not only when the arena has no room: the block is
+/// free again while the arena could still give another.
+#[test]
+fn a_publisher_that_goes_frees_the_orphans_whose_readers_let_go() {
+    let test = "a_publisher_that_goes_frees_the_orphans_whose_readers_let_go";
+    in_child(test, 64 << 20, || {
+        let (mut p, mut s) = channel("orphan_swept", 2);
+        let off = publish(&mut p, 1, 1 << 20);
+        let held = s.take().unwrap();
+        drop(p);
+        drop(held);
+        drop(channel("orphan_sweeper", 2));
+        let (mut q, _t) = channel("orphan_swept_after", 2);
+        assert_eq!(
+            publish(&mut q, 2, 1 << 20),
+            off,
+            "the orphan's block was not freed"
+        );
+    });
+}
+
 /// A forked child that drops its copy of the publisher leaves the parent's frames and their arena
 /// blocks alone: it claims no slot and frees no block.
 #[test]
