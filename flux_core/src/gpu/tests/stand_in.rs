@@ -492,6 +492,40 @@ fn a_deferred_release_whose_work_failed_keeps_its_slot_on_a_live_channel() {
     );
 }
 
+/// A failed commit fence keeps the channel too: the kernel may still write the slot, so the
+/// publisher's mapping of the segment stays after the publisher is dropped.
+#[test]
+fn a_failed_commit_fence_keeps_the_segment_mapped_after_the_publisher_is_gone() {
+    if !stand_in("a_failed_commit_fence_keeps_the_segment_mapped_after_the_publisher_is_gone") {
+        return;
+    }
+    let mapped = |name: &str| {
+        let segment = format!("{}.e", &name[1..]);
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        maps.lines().filter(|l| l.contains(&segment)).count()
+    };
+    let gone = topic("fcgone_ok");
+    drop(publisher(&gone, Stream::create().unwrap()));
+    assert_eq!(
+        mapped(&gone),
+        0,
+        "a dropped publisher is told by its mapping"
+    );
+    let stream = Stream::create().unwrap();
+    let name = topic("fcgone");
+    let mut p = publisher(&name, stream.clone());
+    let w = p.loan().unwrap();
+    fake::submit(&stream);
+    fake::fail(&stream, LAUNCH_OUT_OF_RESOURCES);
+    assert_eq!(w.commit_len(1), Published::FenceFailed);
+    let before = mapped(&name);
+    drop(p);
+    assert!(
+        before > 0 && mapped(&name) == before,
+        "unmapped under the work"
+    );
+}
+
 #[test]
 fn a_failed_launch_fails_its_fence_and_wedges_nothing() {
     if !stand_in("a_failed_launch_fails_its_fence_and_wedges_nothing") {
