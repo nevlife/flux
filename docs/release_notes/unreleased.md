@@ -131,6 +131,7 @@
 * 다른 레이아웃 버전의 프로세스가 강제 종료되며 남긴 signpost가 있으면, 발행자를 기다리는 구독이 `NotReady` 대신 `Mismatch`를 받았다. 이제 그 signpost를 점유한 프로세스가 없으면 `NotReady`다
 * `Alloc::Slot` 발행자와 GPU 메모리 채널에 `max_slot_count`나 `max_slot_size`만 지정하면, flux의 기본값(12개, 4 MiB)이 그 최대를 넘는다는 이유로 생성이 실패했다. 이제 지정하지 않은 값을 최대 이하로 줄인다
 * Python `flux_wrapper` 구독이 `device="cuda"` 발행자의 슬롯 수를 확인하지 않아, 슬롯이 `max_borrow`개 이하인 GPU 발행자에도 연결되었다. 이제 C++처럼 거절한다
+* 슬롯 크기를 바꾼 발행자가 구독의 다음 take 전에 종료되면, 구독이 발행자의 종료를 알지 못했다. C `flux_channel_orphaned()`가 계속 `false`였고, 구독은 새 발행자가 시작될 때까지 이전 공유 메모리를 매핑하고 있었다. 이제 다음 take부터 100 ms에 한 번까지 확인해 알아챈다 (#32)
 
 ### 리팩터링
 

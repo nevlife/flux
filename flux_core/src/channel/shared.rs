@@ -1634,6 +1634,8 @@ thread_local! {
     pub(super) static RESCAN: Hook = const { std::cell::Cell::new(None) };
     /// Runs once on this thread when a publisher has taken the channel made for its resize.
     pub(super) static RESIZE_TAKEN: Hook = const { std::cell::Cell::new(None) };
+    /// Runs once on this thread after a take that could not attach looked for the publisher.
+    pub(super) static AFTER_PROBE: Hook = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]

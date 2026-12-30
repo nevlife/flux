@@ -201,11 +201,13 @@ impl Channel {
 mod tests {
     #![allow(clippy::disallowed_types, reason = "a test")]
 
+    use std::cell::Cell;
+    use std::rc::Rc;
     use std::sync::Arc;
 
     use super::super::header::{WAKE_BOUND, this_thread, until_blocked, without_park_limit};
     use super::super::{Alloc, Channel, Growth, Published, PublisherConfig, hold, soon};
-    use crate::discovery::signpost_name;
+    use crate::discovery::{segment_publisher_dead, signpost_name};
     use crate::gpu::Stream;
     use crate::layout::NO_SCHEMA;
     use crate::qos::{MemoryPolicy, QoS};
@@ -665,6 +667,65 @@ mod tests {
             p.sh.grow.get().unwrap().made.lock().is_none(),
             "a second channel was made for the resize the publisher took"
         );
+    }
+
+    /// `n`'s subscriber, whose publisher moved to larger slots and went before the next take.
+    fn left_after_a_resize(n: &str) -> Channel {
+        let mut p = publisher(n, 0, Growth::PowerOfTwo);
+        let mut s = subscriber(n);
+        assert_eq!(p.publish(&[1]), Published::Ok);
+        assert!(s.take().is_some());
+        let big = vec![7u8; 5 * MIB];
+        assert_eq!(p.publish(&big), Published::TooLarge);
+        assert!(publish_soon(&mut p, &big));
+        s
+    }
+
+    /// The epoch the signpost names is the dead publisher's own, stored by its resize.
+    #[test]
+    fn a_publisher_gone_after_a_resize_leaves_its_subscriber_orphaned() {
+        let n = name("gone_after");
+        let mut s = left_after_a_resize(&n);
+        assert!(s.take().is_none());
+        assert!(s.orphaned());
+        let mut p = publisher(&n, 0, Growth::PowerOfTwo);
+        assert_eq!(p.publish(&[2]), Published::Ok);
+        assert_eq!(s.take().unwrap().data(), [2]);
+        assert!(!s.orphaned());
+    }
+
+    /// A loan still out on the slots it left keeps that segment's publisher lock, not the new one's.
+    #[test]
+    fn a_publisher_gone_after_a_resize_is_seen_gone_with_a_loan_out_on_the_old_slots() {
+        let n = name("gone_loan");
+        let mut p = publisher(&n, 0, Growth::PowerOfTwo);
+        let mut s = subscriber(&n);
+        let out = p.loan().unwrap();
+        let big = vec![7u8; 5 * MIB];
+        assert_eq!(p.publish(&big), Published::TooLarge);
+        assert!(publish_soon(&mut p, &big));
+        drop(p);
+        assert!(s.take().is_none());
+        assert!(!segment_publisher_dead(s.sh.seg.name()));
+        assert!(s.orphaned());
+        drop(out);
+    }
+
+    /// One that starts while the take looks for the dead one is attached to by the next take.
+    #[test]
+    fn a_publisher_that_starts_during_the_probe_leaves_no_orphan() {
+        let n = name("probe_start");
+        let mut s = left_after_a_resize(&n);
+        let started = Rc::new(Cell::new(None));
+        let (slot, key) = (Rc::clone(&started), n.clone());
+        super::super::shared::AFTER_PROBE.set(Some(Box::new(move || {
+            slot.set(Some(publisher(&key, 0, Growth::PowerOfTwo)));
+        })));
+        assert!(s.take().is_none());
+        let mut p = started.take().expect("the take did not probe");
+        assert!(!s.orphaned(), "orphaned by a publisher that lives");
+        assert_eq!(p.publish(&[2]), Published::Ok);
+        assert_eq!(s.take().unwrap().data(), [2]);
     }
 
     fn try_publisher(name: &str, slot_size: u32, growth: Growth) -> crate::Result<Channel> {

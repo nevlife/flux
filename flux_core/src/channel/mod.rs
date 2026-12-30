@@ -1278,16 +1278,17 @@ impl Channel {
         let (sh, epoch) = match attached {
             Ok(attached) => attached,
             Err(Error::NotReady(_)) => {
-                // The probe above is not reached while the signpost names an epoch that cannot be
-                // attached to: a successor that is gone already. An epoch a resize stored is its
-                // live publisher's. Every take comes here, so the probe keeps to its interval.
+                // The signpost names a publisher that is gone already, or is not to be attached to
+                // yet: that one is looked for, not the one attached to, which may have resized to
+                // it. Every take comes here, so the probe keeps to its interval.
                 let now = sys::monotonic_ns();
-                if !self.orphaned
-                    && signpost.resized_epoch() != epoch
-                    && now.saturating_sub(self.last_probe_ns) >= PROBE_NS
-                {
+                if !self.orphaned && now.saturating_sub(self.last_probe_ns) >= PROBE_NS {
                     self.last_probe_ns = now;
-                    self.orphaned = segment_publisher_dead(self.sh.seg.name());
+                    let dead = segment_publisher_dead(&segment_name(signpost.name(), epoch));
+                    #[cfg(test)]
+                    shared::hook(&shared::AFTER_PROBE);
+                    // The epoch again, last: one that moved on has another publisher.
+                    self.orphaned = dead && signpost.epoch() == epoch;
                 }
                 return false;
             }
