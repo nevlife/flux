@@ -467,6 +467,31 @@ fn work_that_never_finishes_keeps_its_slot_and_its_caller_waits_only_the_bound()
     assert_eq!(claimable(&mut p), 3);
 }
 
+/// Deferred work that failed keeps its slot while its channel lives, as a failed fence does.
+#[test]
+fn a_deferred_release_whose_work_failed_keeps_its_slot_on_a_live_channel() {
+    if !stand_in("a_deferred_release_whose_work_failed_keeps_its_slot_on_a_live_channel") {
+        return;
+    }
+    let stream = Stream::create().unwrap();
+    let (mut p, mut s) = published(4, &stream);
+    s.set_qos(QoS::new(4).unwrap().transient_local(4)).unwrap();
+    s.set_release_mode(ReleaseMode::Deferred);
+    let v = s.take().unwrap();
+    fake::submit(&stream);
+    drop(v);
+    fake::fail(&stream, LAUNCH_OUT_OF_RESOURCES);
+    // `can_borrow` reaps the late work once the waiter saw it fail.
+    let reaped = eventually(|| s.can_borrow() && s.late_pending() == 0);
+    assert!(reaped, "the failed work was not reaped");
+    assert_eq!(s.fence_failed(), 1);
+    assert_eq!(
+        claimable(&mut p),
+        3,
+        "the slot of the failed work came back"
+    );
+}
+
 #[test]
 fn a_failed_launch_fails_its_fence_and_wedges_nothing() {
     if !stand_in("a_failed_launch_fails_its_fence_and_wedges_nothing") {
