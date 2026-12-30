@@ -58,6 +58,8 @@ def _no_cuda():
             import cuda.bindings.runtime  # noqa: F401
         except ImportError:
             return "the Python ROS path reaches device memory with CUDA Python, not installed"
+        if flux_wrapper._Staging.create() is None:
+            return "no CUDA stream can be created here"
         return "" if CUDART is not None else "no libcudart to reach device memory with"
     import flux
 
