@@ -201,6 +201,27 @@ mod tests {
         drop(live);
     }
 
+    /// A full segment is refused only after the scans went on for as long as a reclaim may hold
+    /// a number: 100 naps of 100 us.
+    #[test]
+    fn a_full_segment_is_refused_only_after_ten_milliseconds_of_scans() {
+        let name = topic("fullwait");
+        let seg = open_publisher_segment(&name, 64, 1, 2, 0, NO_SCHEMA, None, 1).unwrap();
+        let pfd = seg.publisher_fd().unwrap();
+        let reopen = || LiveFd::open(|| sys::reopen(pfd)).unwrap();
+        let live = [0, 1].map(|i| {
+            let l = reopen();
+            assert!(sys::lock_write(l.raw(), reader_lock_byte(i)));
+            l
+        });
+        let start = std::time::Instant::now();
+        let refused = lease_with_fd(&seg, reopen());
+        let took = start.elapsed();
+        assert!(matches!(refused, Err(Error::SubscribersFull(_))));
+        assert!(took >= Duration::from_millis(10), "{took:?}");
+        drop(live);
+    }
+
     /// The publisher picks how many subscribing processes fit: the 17th gets a number only when
     /// the segment was made for more than 16.
     #[test]
