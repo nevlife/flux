@@ -320,6 +320,35 @@ fn a_claim_that_loses_its_slot_to_a_borrow_takes_the_oldest_free_one() {
     assert_eq!(sub.lost(), 0);
 }
 
+/// The claim reads `readers_high` again after its CAS. A subscriber whose number the first read
+/// did not reach joins and borrows under the claim, and the slot is left to it.
+#[test]
+fn a_claim_sees_a_subscriber_that_joined_and_borrowed_after_its_cas() {
+    let publisher_side = heap();
+    let sh = subscriber(&publisher_side.seg, 1);
+    let mut publisher = channel(&publisher_side);
+    for id in 1..=3 {
+        assert_eq!(publisher.publish(&[id; SLOT]), Published::Ok);
+    }
+    // A fresh heap claims its slots in order: frame 1 is in slot 0, the next claim's.
+    let ticket_of = |slot| {
+        publisher_side
+            .seg
+            .slot(slot)
+            .commit_ticket
+            .load(Ordering::Relaxed)
+    };
+    let before = ticket_of(0);
+    let joiner = Arc::clone(&sh);
+    AFTER_CLAIM_CAS.set(Some(Box::new(move || {
+        joiner.seg.raise_readers(1);
+        joiner.reader(0).fetch_add(1, Ordering::SeqCst);
+    })));
+    assert_eq!(publisher.publish(&[4; SLOT]), Published::Ok);
+    assert_eq!(ticket_of(0), before, "written under the borrow");
+    sh.reader(0).fetch_sub(1, Ordering::SeqCst);
+}
+
 /// A reader that lets go of an older slot and borrows the next one between the claim's reads of
 /// the two: the claim finds both held, and takes the older one, not a newer frame's.
 #[test]
