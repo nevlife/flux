@@ -257,6 +257,40 @@ fn a_commit_reads_its_stamp_before_the_slot_is_claimed_again() {
     drop(held);
 }
 
+/// As the stamp: once the ticket is out the publisher may commit the next frame into the slot, and
+/// a header the first commit wrote after that would stand over the next frame's.
+#[test]
+fn a_commit_writes_its_header_before_the_slot_is_claimed_again() {
+    let sh = Arc::new(ChannelShared::new(
+        Arc::new(Segment::create_heap(u32::try_from(SLOT).unwrap(), 2, 0, 0).unwrap()),
+        crate::trace::NO_STAMP,
+    ));
+    let mut publisher = Channel::with_shared(Arc::clone(&sh), MemoryPolicy::default());
+    let mut sub = Channel::with_shared(sh, MemoryPolicy::default());
+    let q = QoS::new(1).and_then(|q| q.max_borrow(2)).unwrap();
+    sub.set_qos(q).unwrap();
+    assert_eq!(publisher.publish(&[1; SLOT]), Published::Ok);
+    let held = sub.take().unwrap();
+    let mut loan = publisher.loan().unwrap();
+    loan.data_mut().fill(2);
+    let (at_tx, at_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let committer = std::thread::spawn(move || {
+        super::shared::BEFORE_LATEST.set(Some(Box::new(move || {
+            at_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+        })));
+        loan.commit_len(SLOT)
+    });
+    at_rx.recv().unwrap(); // the ticket is out
+    assert_eq!(publisher.publish(&[3; 4]), Published::Ok);
+    go_tx.send(()).unwrap();
+    assert_eq!(committer.join().unwrap(), Published::Ok);
+    let next = sub.take().unwrap();
+    assert_eq!(next.data(), &[3; 4], "the header of the commit before it");
+    drop(held);
+}
+
 /// A borrow that lands between a claim's CAS and its re-check comes from a reader that may have let
 /// go of an older slot just before, one the claim already passed over as held: the claim takes
 /// that slot, not a newer frame's.
