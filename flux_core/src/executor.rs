@@ -464,8 +464,10 @@ impl Notifier {
 
 impl Drop for Notifier {
     fn drop(&mut self) {
-        // A forked child has no copy of the thread, and the lock may be held by it for good.
+        // A forked child has no copy of the thread, and the lock may be held by it for good. The
+        // handle is forgotten: letting it go would detach a thread this process does not have.
         if sys::fork_gen() != self.born {
+            mem::forget(self.thread.take());
             return;
         }
         self.watched.stop.store(true, Ordering::Release); // order: notifier_stop
