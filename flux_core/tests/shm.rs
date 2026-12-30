@@ -1502,6 +1502,58 @@ fn a_killed_publisher_is_seen_dead_and_its_successor_followed() {
     assert_eq!(s.take().unwrap().data(), b"two");
 }
 
+/// The probe costs syscalls, so it waits for eight takes in a row that found nothing: the ninth is
+/// the first to find the publisher gone.
+#[test]
+fn a_dead_publisher_is_looked_for_only_after_eight_empty_takes() {
+    let _g = shared();
+    let t = Topic::new("probe_every");
+    let p = publisher(&t, 2);
+    let mut s = subscriber(&t);
+    drop(p);
+    for _ in 0..8 {
+        assert!(s.take().is_none());
+    }
+    assert!(!s.orphaned(), "probed before eight takes found nothing");
+    assert!(s.take().is_none());
+    assert!(s.orphaned(), "the ninth empty take did not probe");
+}
+
+/// A probe within 100 ms of the one before is skipped, however many takes found nothing, and the
+/// first after the interval is made.
+#[test]
+fn a_probe_is_not_repeated_within_its_interval() {
+    let _g = shared();
+    // Again where this thread was kept off the CPU for the whole interval.
+    for attempt in 0..20 {
+        let t = Topic::new(&format!("probe_ns{attempt}"));
+        let p = publisher(&t, 2);
+        let mut s = subscriber(&t);
+        let before_first_probe = Instant::now();
+        for _ in 0..9 {
+            assert!(s.take().is_none());
+        }
+        assert!(!s.orphaned(), "a live publisher was taken for dead");
+        drop(p);
+        // The eighth of these is the next take that may probe.
+        for _ in 0..9 {
+            assert!(s.take().is_none());
+        }
+        let seen_dead = s.orphaned();
+        if before_first_probe.elapsed() >= Duration::from_millis(100) {
+            continue;
+        }
+        assert!(!seen_dead, "probed twice within 100 ms");
+        std::thread::sleep(Duration::from_millis(100));
+        for _ in 0..9 {
+            assert!(s.take().is_none());
+        }
+        assert!(s.orphaned(), "no probe after the interval had passed");
+        return;
+    }
+    panic!("20 attempts each took 100 ms or more");
+}
+
 /// Closing one liveness descriptor leaves the others on the list a fork closes in the child. A
 /// publisher's process that dropped another publisher, forked and was then killed is seen dead:
 /// its child holds none of its locks.
