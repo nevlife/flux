@@ -120,7 +120,8 @@ fn a_dropped_publisher_frees_the_blocks_no_reader_holds() {
             let held = s.take().unwrap();
             drop(p);
             // 64 MiB less the held 12 MiB at the start: 40 MiB fits only if the other three went.
-            let (mut q, _t) = channel("after", 2);
+            // Under the same name: the held slot keeps neither the name's lock nor the signpost.
+            let (mut q, _t) = channel("drop", 2);
             let off = publish(&mut q, 5, 40 << 20);
             assert!(off > first);
             let heap = held.heap().unwrap();
