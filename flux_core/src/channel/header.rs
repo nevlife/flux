@@ -434,6 +434,50 @@ fn shm_pair(what: &str) -> (Channel, Channel) {
     (p, s)
 }
 
+/// A re-attach hands the channel it replaced to the reaper thread. While that thread is held, the
+/// old mapping outlives the take that re-attached; it goes once the thread is let on.
+#[test]
+fn a_reattach_leaves_the_replaced_mapping_to_the_reaper_thread() {
+    struct Held(std::sync::mpsc::Receiver<()>);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            let _ = self.0.recv();
+        }
+    }
+    fn mapped(file: &str) -> bool {
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        maps.lines().any(|l| l.contains(file))
+    }
+    let name = crate::discovery::signpost_name(
+        &format!("/hdr{}_reaped", std::process::id()),
+        crate::layout::NO_SCHEMA,
+    )
+    .unwrap();
+    let mem = MemoryPolicy::default();
+    let create = || Channel::create(&name, 64, 4, 4, 0, crate::layout::NO_SCHEMA, mem).unwrap();
+    let p = create();
+    let mut s = Channel::open(&name, crate::layout::NO_SCHEMA, mem).unwrap();
+    let epoch = crate::manifest::read_channel_stats(&name).epoch;
+    let old = format!("{}.e{epoch} (deleted)", &name[1..]);
+    drop(p);
+    let _p = create();
+    assert!(mapped(&old), "the subscriber let go before it re-attached");
+    let generation = s.attach_generation();
+    // Ends the hold on any way out of the test.
+    let (go, held) = std::sync::mpsc::channel();
+    crate::sys::retire(Held(held));
+    assert!(s.take().is_none());
+    assert_ne!(s.attach_generation(), generation, "no re-attach");
+    let left_to_the_reaper = mapped(&old);
+    drop(go);
+    assert!(left_to_the_reaper, "the taking thread dropped the mapping");
+    let until = std::time::Instant::now() + WAKE_BOUND;
+    while mapped(&old) {
+        assert!(std::time::Instant::now() < until, "the old mapping stayed");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 /// Lifts this thread's park limit of `take_blocking`, so a wake that never comes is a take that
 /// never ends rather than one the next park ends.
 pub(super) fn without_park_limit() {
