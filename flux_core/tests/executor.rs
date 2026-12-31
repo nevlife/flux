@@ -705,6 +705,52 @@ fn a_source_refused_while_its_publisher_is_up_is_asked_again_within_a_look() {
     assert!(took < 500, "first frame after {took} ms");
 }
 
+/// As `NotReadyOnce`, its first answer an error.
+struct FailsOnce(NotReadyOnce);
+
+impl Source for FailsOnce {
+    fn attach(&mut self) -> Result<bool> {
+        if self.0.attach()? {
+            return Ok(true);
+        }
+        Err(Error::Callback("test: attach failed".into()))
+    }
+    fn deliver_one(&mut self) -> Result<bool> {
+        self.0.deliver_one()
+    }
+    fn channel(&self) -> Option<&Channel> {
+        self.0.channel()
+    }
+    fn watch(&self) -> Option<&PublisherWatch> {
+        self.0.watch()
+    }
+}
+
+#[test]
+fn a_wait_after_a_failed_attach_ends_while_the_publisher_is_up() {
+    let f = Feed::new("attach_fails_once");
+    let source = FailsOnce(NotReadyOnce {
+        watch: PublisherWatch::open(&f.topic).unwrap(),
+        ch: None,
+        asked: Arc::default(),
+        delivered: Arc::default(),
+    });
+    let mut ex = executor();
+    ex.add(source, 0).unwrap();
+    assert!(matches!(ex.dispatch(), Err(Error::Callback(_))));
+    let handle = ex.handle();
+    let (done, ended) = std::sync::mpsc::channel();
+    thread::scope(|sc| {
+        sc.spawn(move || {
+            ex.wait_for_work(-1).unwrap();
+            done.send(()).unwrap();
+        });
+        let ended = ended.recv_timeout(Duration::from_secs(5));
+        handle.wake();
+        assert!(ended.is_ok(), "still waiting after 5 s");
+    });
+}
+
 /// No word tells an attached source that its publisher died and another took its place, so the
 /// wait ends by itself once a look is due: a spin with no tick of its own still follows a restart.
 #[test]
@@ -1056,6 +1102,24 @@ fn an_error_from_deliver_ends_the_spin_and_leaves_it_spinnable() {
     });
 }
 
+/// The wait compares with words sampled before the callback failed, so no word ends it for a frame
+/// that had already come.
+#[test]
+fn a_pass_a_callback_failed_says_there_is_more() {
+    let f = Feed::new("fail_more");
+    let (s, st) = f.source(1);
+    let mut ex = executor();
+    ex.add(s, 0).unwrap();
+    assert_eq!(ex.dispatch().unwrap(), 0);
+    f.publish(1);
+    f.publish(2);
+    st.fail_next.store(true, Ordering::Relaxed);
+    assert!(matches!(ex.dispatch(), Err(Error::Callback(_))));
+    assert!(ex.has_more() && ex.ready());
+    assert_eq!(ex.dispatch().unwrap(), 2);
+    assert!(!ex.has_more());
+}
+
 /// Hands every view to `held`, as a callback that queues frames for a worker does.
 struct Holding {
     ch: Channel,
@@ -1194,6 +1258,30 @@ fn an_error_from_attach_ends_the_spin() {
     let mut ex = executor();
     ex.add(Mismatched, 0).unwrap();
     assert!(matches!(ex.spin(20_000_000), Err(Error::Mismatch(_))));
+}
+
+/// An attach that goes on failing neither starves the other sources nor leaves `has_more` set, which
+/// would keep a caller that goes on after errors from ever waiting.
+#[test]
+fn a_failed_attach_is_returned_once_the_other_sources_are_served() {
+    let f = Feed::new("attach_error_others");
+    let (s, st) = f.source(1);
+    let mut ex = executor();
+    ex.add(Mismatched, 1).unwrap();
+    ex.add(s, 0).unwrap();
+    ex.add(Mismatched, -1).unwrap();
+    assert!(matches!(ex.dispatch(), Err(Error::Mismatch(_))));
+    f.publish(1);
+    assert!(matches!(ex.dispatch(), Err(Error::Mismatch(_))));
+    assert_eq!(st.delivered(), 1);
+    assert!(!ex.has_more());
+    st.fail_next.store(true, Ordering::Relaxed);
+    f.publish(2);
+    assert!(matches!(ex.dispatch(), Err(Error::Callback(_))));
+    assert!(ex.has_more());
+    assert!(matches!(ex.dispatch(), Err(Error::Mismatch(_))));
+    assert_eq!((st.delivered(), st.last_id()), (2, 2));
+    assert!(!ex.has_more());
 }
 
 #[test]
@@ -1705,6 +1793,22 @@ fn frames_left_by_a_callback_that_failed_keep_the_descriptor_readable() {
         assert_eq!(ex.dispatch().unwrap(), 1);
         assert_eq!(settle(&mut ex, fd), 0);
     }
+}
+
+/// Read at once for ever, a loop that goes on after the error would never sleep.
+#[test]
+fn an_attach_that_goes_on_failing_is_asked_through_the_descriptor_once_a_look() {
+    let mut ex = executor();
+    ex.add(Mismatched, 0).unwrap();
+    let fd = ex.fd().unwrap();
+    let (t0, mut passes) = (Instant::now(), 0);
+    while ms_since(t0) < 500 {
+        if readable(fd, SOON_MS) {
+            assert!(matches!(ex.dispatch(), Err(Error::Mismatch(_))));
+            passes += 1;
+        }
+    }
+    assert!((2..=20).contains(&passes), "{passes} passes in 500 ms");
 }
 
 #[test]

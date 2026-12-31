@@ -254,7 +254,7 @@ pub unsafe extern "C" fn flux_executor_ready(ex: *mut flux_executor) -> bool {
     unsafe { exec(ex) }.ready()
 }
 
-/// The last pass ran out of budget, not of frames: skip the next wait.
+/// The last pass may have left frames (its budget, a yield, a failed callback): skip the next wait.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_executor_has_more(ex: *mut flux_executor) -> bool {
     // SAFETY: valid handle.

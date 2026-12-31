@@ -679,8 +679,8 @@ impl<'a> Executor<'a> {
             || self.entries.iter().any(overdue)
     }
 
-    /// The last pass ended on its budget, a yield or a stop, not for want of frames: skip the
-    /// next wait.
+    /// The last pass ended on its budget, a yield, a stop or a failed callback, not for want of
+    /// frames: skip the next wait.
     pub fn has_more(&self) -> bool {
         self.more
     }
@@ -719,9 +719,8 @@ impl<'a> Executor<'a> {
         sys::eventfd_drain(&watched.fd);
         self.ctl.drain();
         let delivered = self.pass(false, yield_now);
-        // After a callback that failed too, at once: the pass left its frames without a look at
-        // them, and the loop that reads the descriptor goes on.
-        self.post_wait(&watched, delivered.is_err())?;
+        // After an error too: the loop that reads the descriptor goes on.
+        self.post_wait(&watched)?;
         let failed = watched.failed.swap(0, Ordering::Relaxed);
         if failed != 0 {
             let e = std::io::Error::from_raw_os_error(failed);
@@ -750,8 +749,8 @@ impl<'a> Executor<'a> {
     }
 
     /// Posts what `wait_for_work(-1)` would wait on.
-    fn post_wait(&mut self, watched: &Watched, now: bool) -> Result<()> {
-        let timeout_ns = if now || self.more || self.a_source_moved() {
+    fn post_wait(&mut self, watched: &Watched) -> Result<()> {
+        let timeout_ns = if self.more || self.a_source_moved() {
             0
         } else {
             self.until_due(-1)
@@ -780,6 +779,8 @@ impl<'a> Executor<'a> {
     /// `spinning`: a stop ends the pass between callbacks too, as a yield does.
     fn pass(&mut self, spinning: bool, mut yield_now: impl FnMut() -> bool) -> Result<usize> {
         let mut now = None;
+        // Returned once the other sources are served: it may come back at every pass.
+        let mut refused = None;
         for e in &mut self.entries {
             e.probed = false;
             e.blocked = false;
@@ -798,12 +799,16 @@ impl<'a> Executor<'a> {
                     }
                     e.asked_ns = Some(t);
                 }
-                if !e.src.attach()? {
+                let attached = e.src.attach();
+                if !matches!(attached, Ok(true)) {
                     e.blocked = true;
                     if unattached_watch(e)
                         .is_some_and(|w| w.epoch() != 0 && w.signpost().publisher_up())
                     {
                         e.retry = Retry::Again;
+                    }
+                    if let Err(why) = attached {
+                        refused.get_or_insert(why);
                     }
                     continue;
                 }
@@ -817,7 +822,8 @@ impl<'a> Executor<'a> {
         }
 
         let mut dispatched = 0usize;
-        self.more = false;
+        // What a callback that fails leaves behind: frames nobody looked at since the samples.
+        self.more = true;
         loop {
             if dispatched >= self.pass_budget as usize
                 || (dispatched > 0 && (yield_now() || (spinning && self.ctl.stop_requested())))
@@ -825,7 +831,10 @@ impl<'a> Executor<'a> {
                 self.more = self.ready_entry().is_some();
                 break;
             }
-            let Some(at) = self.ready_entry() else { break };
+            let Some(at) = self.ready_entry() else {
+                self.more = false;
+                break;
+            };
             let pick = self.order[at];
             let e = &mut self.entries[pick];
             e.probed = true;
@@ -880,7 +889,7 @@ impl<'a> Executor<'a> {
             }
         }
 
-        Ok(dispatched)
+        refused.map_or(Ok(dispatched), Err)
     }
 
     fn ready_entry(&self) -> Option<usize> {

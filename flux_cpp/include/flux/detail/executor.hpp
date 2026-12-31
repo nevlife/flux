@@ -171,7 +171,7 @@ public:
   {
     return flux_executor_pass_budget(ex_);
   }
-  // The last pass ran out of budget, not of frames.
+  // The last pass may have left frames: its budget, a yield or a failed callback ended it.
   [[nodiscard]] auto has_more() const noexcept -> bool { return flux_executor_has_more(ex_); }
   // Work the next pass would find, read without a syscall.
   [[nodiscard]] auto ready() const noexcept -> bool { return flux_executor_ready(ex_); }

@@ -680,7 +680,7 @@ uint32_t flux_executor_pass_budget(struct flux_executor *ex);
 // Work the next pass would find, read without a syscall.
 bool flux_executor_ready(struct flux_executor *ex);
 
-// The last pass ran out of budget, not of frames: skip the next wait.
+// The last pass may have left frames (its budget, a yield, a failed callback): skip the next wait.
 bool flux_executor_has_more(struct flux_executor *ex);
 
 flux_status flux_executor_on_pass(struct flux_executor *ex, flux_hook f, void *ctx);
