@@ -50,6 +50,7 @@
 #include <mutex>
 #include <new>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -1066,6 +1067,157 @@ TEST_F(WrapperTest, CudaImageFromHostAndDeviceSources)
   run_until(done, [&] { write(source.get()); });
   ASSERT_TRUE(got);
   EXPECT_EQ(*got, want);
+#endif
+}
+
+// Two loans of one Cuda publisher held at once, the second no larger than the first or larger: each
+// sends the bytes written through its own buffer.
+TEST_F(WrapperTest, CudaLoansHeldAtOnceKeepTheirOwnBytes)
+{
+  SKIP_WITHOUT_CUDA();
+#ifdef FLUX_WRAPPER_CUDA
+  const std::vector<std::uint8_t> first(4096, 0xA1);
+  for (const std::size_t second_size : {std::size_t{4096}, std::size_t{1} << 20}) {
+    SCOPED_TRACE("the second loan's size " + std::to_string(second_size));
+    const std::vector<std::uint8_t> second(second_size, 0xB2);
+    const std::string topic = "cuda_two_loans_" + std::to_string(second_size);
+    std::vector<std::uint8_t> got_first;
+    std::vector<std::uint8_t> got_second;
+    std::atomic<bool> done{false};
+    flux_wrapper::Subscription<Image> sub(
+      *node_, topic, rclcpp::QoS(4), [&](const flux_wrapper::View<Image> & v) {
+        (v.stamp().sec == 1 ? got_first : got_second).assign(v.data().begin(), v.data().end());
+        done = !got_first.empty() && !got_second.empty();
+      });
+    flux_wrapper::PublisherOptions options;
+    options.device = flux_wrapper::Device::Cuda;
+    flux_wrapper::Publisher<Image> pub(*node_, topic, rclcpp::QoS(4), options);
+    ASSERT_TRUE(pub.uses_device());
+
+    const auto fill = [](flux_wrapper::Loan<Image> & loan, std::int32_t sec, const auto & bytes) {
+      std_msgs::msg::Header h;
+      h.stamp.sec = sec;
+      loan.set_header(h);
+      const flux_wrapper::Buffer buf = loan.alloc_buffer(bytes.size());
+      ASSERT_TRUE(buf);
+      ASSERT_TRUE(buf.copy_from(bytes.data(), bytes.size()));
+    };
+    run_until(done, [&] {
+      auto a = pub.loan();
+      auto b = pub.loan();
+      ASSERT_TRUE(a);
+      ASSERT_TRUE(b);
+      fill(a, 1, first);
+      fill(b, 2, second);
+      EXPECT_TRUE(pub.publish(std::move(a)));
+      EXPECT_TRUE(pub.publish(std::move(b)));
+    });
+    ASSERT_TRUE(done);
+    EXPECT_TRUE(got_first == first)
+      << "the first loan sent " << got_first.size() << " bytes starting with " << int{got_first[0]};
+    EXPECT_TRUE(got_second == second) << "the second loan sent " << got_second.size()
+                                      << " bytes starting with " << int{got_second[0]};
+  }
+#endif
+}
+
+// As TwoThreadsPublishOnOnePublisher, through device buffers: no message has the other's bytes.
+TEST_F(WrapperTest, TwoThreadsPublishCudaLoansOnOnePublisher)
+{
+  SKIP_WITHOUT_CUDA();
+#ifdef FLUX_WRAPPER_CUDA
+  constexpr int kEach = 500;
+  std::atomic<int> mixed{0};
+  std::array<std::atomic<bool>, 2> seen{};
+  std::atomic<bool> done{false};
+  flux_wrapper::Subscription<Image> sub(
+    *node_, "two_cuda_threads", rclcpp::QoS(4), [&](const flux_wrapper::View<Image> & v) {
+      const std::int32_t thread = v.stamp().sec;
+      const auto d = v.data();
+      mixed += d.size() != 4096 ||
+               std::any_of(d.begin(), d.end(), [&](std::uint8_t b) { return b != thread + 1; });
+      seen.at(static_cast<std::size_t>(thread)) = true;
+      done = seen[0] && seen[1];
+    });
+  flux_wrapper::PublisherOptions options;
+  options.device = flux_wrapper::Device::Cuda;
+  flux_wrapper::Publisher<Image> pub(*node_, "two_cuda_threads", rclcpp::QoS(4), options);
+  ASSERT_TRUE(pub.uses_device());
+  std::atomic<int> failed{0};
+  const auto send = [&](int thread) {
+    const std::vector<std::uint8_t> bytes(4096, static_cast<std::uint8_t>(thread + 1));
+    std_msgs::msg::Header h;
+    h.stamp.sec = thread;
+    for (int n = 0; n < kEach; ++n) {
+      auto loan = pub.loan();
+      loan.set_header(h);
+      const flux_wrapper::Buffer buf = loan.alloc_buffer(bytes.size());
+      failed += !buf || !buf.copy_from(bytes.data(), bytes.size()) || !pub.publish(std::move(loan));
+    }
+  };
+  run_until(done, [&] {
+    std::thread a(send, 0);
+    std::thread b(send, 1);
+    a.join();
+    b.join();
+  });
+  EXPECT_TRUE(done);
+  EXPECT_EQ(failed, 0);
+  EXPECT_EQ(mixed, 0);
+#endif
+}
+
+// A Loan's device buffer is memory of the Loan's: its publisher may go first.
+TEST_F(WrapperTest, ACudaLoanOutlivesItsPublisher)
+{
+  SKIP_WITHOUT_CUDA();
+#ifdef FLUX_WRAPPER_CUDA
+  flux_wrapper::PublisherOptions options;
+  options.device = flux_wrapper::Device::Cuda;
+  auto pub = std::make_unique<flux_wrapper::Publisher<Image>>(
+    *node_, "cuda_outlived", rclcpp::QoS(4), options);
+  auto loan = pub->loan();
+  const flux_wrapper::Buffer buf = loan.alloc_buffer(4096);
+  ASSERT_TRUE(buf);
+  pub.reset();
+  const std::vector<std::uint8_t> bytes(4096, 0xC3);
+  std::vector<std::uint8_t> back(4096);
+  ASSERT_TRUE(buf.copy_from(bytes.data(), bytes.size()));
+  ASSERT_EQ(
+    cudaMemcpyAsync(back.data(), buf.device_ptr(), 4096, cudaMemcpyDeviceToHost, buf.stream()),
+    cudaSuccess);
+  ASSERT_EQ(cudaStreamSynchronize(buf.stream()), cudaSuccess);
+  EXPECT_EQ(back, bytes);
+#endif
+}
+
+// Loans held one at a time, sent or dropped, get the same device buffer again on the ROS path.
+TEST_F(WrapperTest, CudaLoansOneAtATimeReuseOneBuffer)
+{
+  SKIP_WITHOUT_CUDA();
+#ifdef FLUX_WRAPPER_CUDA
+  if (expect_flux()) {
+    GTEST_SKIP() << "the slots are flux's";
+  }
+  flux_wrapper::PublisherOptions options;
+  options.device = flux_wrapper::Device::Cuda;
+  flux_wrapper::Publisher<Image> pub(*node_, "cuda_reuse", rclcpp::QoS(4), options);
+  const std::vector<std::uint8_t> bytes(4096, 1);
+  std::set<const void *> addresses;
+  // The Loans stay in scope: a published one has given its buffer back all the same.
+  std::vector<flux_wrapper::Loan<Image>> published;
+  for (int n = 0; n < 6; ++n) {
+    auto loan = pub.loan();
+    const flux_wrapper::Buffer buf = loan.alloc_buffer(bytes.size());
+    ASSERT_TRUE(buf);
+    addresses.insert(buf.device_ptr());
+    if (n % 2 == 0) {
+      ASSERT_TRUE(buf.copy_from(bytes.data(), bytes.size()));
+      EXPECT_TRUE(pub.publish(std::move(loan)));
+      published.push_back(std::move(loan));  // NOLINT(bugprone-use-after-move)
+    }
+  }
+  EXPECT_EQ(addresses.size(), 1U);
 #endif
 }
 

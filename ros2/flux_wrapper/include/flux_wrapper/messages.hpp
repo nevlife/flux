@@ -39,6 +39,7 @@ using cudaStream_t = CUstream_st *;
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -99,7 +100,6 @@ namespace detail
 {
 template <class MsgT>
 class LoanBase;
-class DeviceStaging;
 }  // namespace detail
 
 // A Loan's data field: host memory, device memory, or both (an integrated GPU's slot). False when
@@ -349,8 +349,7 @@ auto gpu_fields(const flux::Frame & f) -> std::optional<typename AdapterT<MsgT>:
 #endif
 
 #ifdef FLUX_WRAPPER_CUDA
-// The device buffer of a ROS-path publisher or subscription with Device::Cuda, shared by its loans
-// or messages.
+// A device buffer of a ROS-path publisher or subscription with Device::Cuda, and its stream.
 class DeviceStaging
 {
 public:
@@ -417,6 +416,54 @@ private:
   cudaStream_t stream_ = nullptr;
   void * ptr_ = nullptr;
   std::size_t capacity_ = 0;
+};
+
+// The device buffers of a ROS-path publisher with Device::Cuda: one for each Loan that has asked
+// for its data and is not published or dropped. A buffer given back is the next Loan's, so Loans
+// held one at a time share one. Any thread; the buffers out keep this alive.
+class LoanBuffers : public std::enable_shared_from_this<LoanBuffers>
+{
+public:
+  struct GiveBack
+  {
+    std::shared_ptr<LoanBuffers> to;
+    void operator()(DeviceStaging * b) const noexcept { to->put(b); }
+  };
+  using Lease = std::unique_ptr<DeviceStaging, GiveBack>;
+
+  // Null when no stream could be created.
+  static auto create() -> std::shared_ptr<LoanBuffers>
+  {
+    auto all = std::make_shared<LoanBuffers>();
+    return all->take() ? all : nullptr;
+  }
+  // Null when every buffer is out and no stream could be created for another.
+  auto take() -> Lease
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    if (free_.empty()) {
+      auto b = DeviceStaging::create();
+      if (!b) {
+        return {};
+      }
+      free_.reserve(++made_);  // so that put() never allocates
+      free_.push_back(std::move(b));
+    }
+    Lease lease(free_.back().release(), GiveBack{shared_from_this()});
+    free_.pop_back();
+    return lease;
+  }
+
+private:
+  void put(DeviceStaging * b) noexcept
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    free_.emplace_back(b);
+  }
+
+  std::mutex mutex_;
+  std::vector<std::unique_ptr<DeviceStaging>> free_;
+  std::size_t made_ = 0;
 };
 #endif
 
@@ -494,7 +541,8 @@ public:
 
   // `n` bytes of the data field: on the device when the publisher uses Cuda, else as alloc_data.
   // False when the Loan is false or the bytes do not fit the flux slot. On the ROS path with Cuda
-  // every loan of the publisher gets the same device buffer.
+  // the device buffer is the Loan's until it is published or dropped, and moves when a later call
+  // asks for more.
   template <class M = MsgT, std::enable_if_t<kRootData<M>, int> = 0>
   auto alloc_buffer(std::size_t n) -> Buffer
   {
@@ -518,9 +566,12 @@ public:
 #endif
     bool query_src = false;
 #ifdef FLUX_WRAPPER_CUDA
-    if (staging_ != nullptr) {
-      void * d = staging_->reserve(n);
-      if (d == nullptr && n != 0) {
+    if (buffers_) {
+      if (!staging_) {
+        staging_ = buffers_->take();
+      }
+      void * d = staging_ ? staging_->reserve(n) : nullptr;
+      if (!staging_ || (d == nullptr && n != 0)) {
         return {};
       }
       msg_->data.resize(n);
@@ -573,12 +624,13 @@ protected:
 #endif
   std::unique_ptr<MsgT> msg_;
 #ifdef FLUX_WRAPPER_CUDA
-  LoanBase(std::unique_ptr<MsgT> msg, DeviceStaging * staging) noexcept
-  : msg_(std::move(msg)), staging_(staging)
+  LoanBase(std::unique_ptr<MsgT> msg, std::shared_ptr<LoanBuffers> buffers) noexcept
+  : msg_(std::move(msg)), buffers_(std::move(buffers))
   {
   }
 
-  DeviceStaging * staging_ = nullptr;
+  std::shared_ptr<LoanBuffers> buffers_;
+  LoanBuffers::Lease staging_;
   bool staged_ = false;
   bool query_src_ = false;
 #endif

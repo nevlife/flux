@@ -145,8 +145,7 @@ private:
 
 // One topic over flux or over ROS, chosen once per process by use_flux(). Writing a message is
 // the same on both paths: loan(), fill the Loan, publish(). Threads may loan and publish at once,
-// as on an rclcpp publisher; a Device::Cuda publisher on the ROS path takes one thread at a time,
-// for its one staging buffer. A build with flux needs the adapter of MsgT (detail::Adapter).
+// as on an rclcpp publisher. A build with flux needs the adapter of MsgT (detail::Adapter).
 template <class MsgT>
 class Publisher
 {
@@ -275,8 +274,8 @@ private:
 #endif
 #ifdef FLUX_WRAPPER_CUDA
     if (cuda) {
-      staging_ = detail::DeviceStaging::create();
-      if (staging_) {
+      buffers_ = detail::LoanBuffers::create();
+      if (buffers_) {
         device_ = true;
       } else {
         RCLCPP_WARN(
@@ -307,8 +306,8 @@ public:
     }
 #endif
 #ifdef FLUX_WRAPPER_CUDA
-    if (staging_) {
-      return Loan<MsgT>(std::make_unique<MsgT>(), staging_.get());
+    if (buffers_) {
+      return Loan<MsgT>(std::make_unique<MsgT>(), buffers_);
     }
 #endif
 #ifdef USE_FLUX_ENABLED
@@ -348,7 +347,11 @@ public:
     }
 #ifdef FLUX_WRAPPER_CUDA
     if constexpr (detail::kRootData<MsgT>) {
-      if (loan.staged_ && !staging_->download(loan.msg_->data.data(), loan.msg_->data.size())) {
+      const bool copied =
+        !loan.staged_ || loan.staging_->download(loan.msg_->data.data(), loan.msg_->data.size());
+      loan.staging_.reset();
+      if (!copied) {
+        loan.msg_.reset();
         device_error("the device to host copy failed");
         return PublishResult(Published::DeviceError);
       }
@@ -549,7 +552,7 @@ private:
   detail::Once over_logged_;
 #endif
 #ifdef FLUX_WRAPPER_CUDA
-  std::unique_ptr<detail::DeviceStaging> staging_;
+  std::shared_ptr<detail::LoanBuffers> buffers_;
   bool requested_cuda_ = false;
 #endif
 #if defined(USE_FLUX_ENABLED) || defined(FLUX_WRAPPER_CUDA)

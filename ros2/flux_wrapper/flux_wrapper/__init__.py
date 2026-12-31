@@ -6,6 +6,7 @@ ENABLE_FLUX once for every node.
 """
 
 import array
+import collections
 import ctypes
 import functools
 import importlib
@@ -215,7 +216,8 @@ class _Staging:
         self.stream = stream
         self._ptr = 0
         self._capacity = 0
-        # Bumped when the buffer moves, which frees the address handed out before.
+        # Bumped when the buffer moves, which frees the address handed out before, and when a loan
+        # gives the buffer back.
         self.generation = 0
 
     @classmethod
@@ -277,13 +279,55 @@ class _Staging:
             pass
 
 
+class _LoanBuffers:
+    """The device buffers of a ROS-path device="cuda" publisher, as C++'s detail::LoanBuffers: one
+    for each loan that has asked for its data and is not published or dropped. A buffer given back
+    is the next loan's, so loans held one at a time share one."""
+
+    class Lease:
+        """A buffer out, held by the loan and by what its alloc_buffer() gave; back at release(),
+        or when they are gone."""
+
+        def __init__(self, free, staging):
+            self._free = free
+            self.staging = staging
+
+        def release(self):
+            staging, self.staging = self.staging, None
+            if staging is not None:
+                staging.generation += 1
+                self._free.append(staging)
+
+        __del__ = release
+
+    def __init__(self, first):
+        # A deque, whose append() and pop() need no lock: the collector may run a Lease's __del__
+        # on a thread inside take().
+        self._free = collections.deque([first])
+
+    @classmethod
+    def create(cls):
+        """None when no stream could be created."""
+        first = _Staging.create()
+        return None if first is None else cls(first)
+
+    def take(self):
+        """A Lease; None when every buffer is out and no stream could be created for another."""
+        try:
+            staging = self._free.pop()
+        except IndexError:
+            staging = _Staging.create()
+        return None if staging is None else self.Lease(self._free, staging)
+
+
 class _DeviceBuffer:
     """uint8[n] of a ROS-path device buffer, read or written through __cuda_array_interface__ on
     `stream`. A publisher's loan gives one to write; a subscription's View one to read, which
     holds its buffer while referenced."""
 
-    def __init__(self, staging, ptr, n, readonly):
+    def __init__(self, staging, ptr, n, readonly, lease=None):
         self._staging = staging
+        self._lease = lease
         self._ptr = ptr
         self._n = n
         self._readonly = readonly
@@ -291,8 +335,8 @@ class _DeviceBuffer:
 
     @property
     def valid(self):
-        """False once a larger alloc_buffer() of the same publisher moved its one device buffer:
-        the address this one had is freed."""
+        """False once the loan is published, or a larger alloc_buffer() of the same loan moved its
+        device buffer: the address is another loan's or freed."""
         return self._generation == self._staging.generation
 
     @property
@@ -314,7 +358,8 @@ class _DeviceBuffer:
     def __cuda_array_interface__(self):
         if not self.valid:
             raise RuntimeError(
-                "flux_wrapper: a later, larger alloc_buffer() moved the publisher's device buffer"
+                "flux_wrapper: the loan was published, or a later, larger alloc_buffer() of it "
+                "moved its device buffer"
             )
         return {
             "shape": (self._n,),
@@ -440,10 +485,10 @@ class Loan:
     C++, and fields over its 4096 bytes make the Loan false.
     """
 
-    def __init__(self, msg_type, msg=None, builder=None, gpu=None, staging=None):
+    def __init__(self, msg_type, msg=None, builder=None, gpu=None, buffers=None):
         """gpu, of a device="cuda" flux publisher's loan: its flux.Loan (None when no slot was free),
-        which builder writes the aux of, and whether that slot is in device memory. staging, of a
-        device="cuda" ROS publisher's loan: the publisher's device buffer."""
+        which builder writes the aux of, and whether that slot is in device memory. buffers, of a
+        device="cuda" ROS publisher's loan: the publisher's _LoanBuffers."""
         object.__setattr__(self, "_type", msg_type)
         object.__setattr__(self, "_names", _SCALARS.get(msg_type))
         object.__setattr__(self, "_msg", msg)
@@ -461,8 +506,9 @@ class Loan:
         object.__setattr__(self, "_step", None)
         # The data alloc_data(n) gave out on the ROS path, where the field cannot hold it.
         object.__setattr__(self, "_octets", None)
-        # The ROS path's device buffer, and what alloc_buffer(n) gave out of it.
-        object.__setattr__(self, "_staging", staging)
+        # The ROS path's device buffers, the one of this loan, and what alloc_buffer(n) gave of it.
+        object.__setattr__(self, "_buffers", buffers)
+        object.__setattr__(self, "_lease", None)
         object.__setattr__(self, "_staged", None)
 
     def __bool__(self):
@@ -586,19 +632,30 @@ class Loan:
         """n bytes of the data field. On a device="cuda" publisher a flux.Loan of uint8[n], written
         on the device through __dlpack__ or __cuda_array_interface__ (the publish waits for its
         stream), or None when the Loan is false or n does not fit the slot; else as alloc_data(n).
-        On the ROS path with device="cuda" it is the publisher's one device buffer, with
+        On the ROS path with device="cuda" it is a device buffer of the loan's own, with
         __cuda_array_interface__, which publish() copies to the message; None when it could not
         be allocated."""
-        if self._staging is not None and self:
-            ptr = self._staging.reserve(max(1, n))
+        if self._buffers is not None and self:
+            if self._lease is None:
+                object.__setattr__(self, "_lease", self._buffers.take())
+            if self._lease is None:
+                return None
+            staging = self._lease.staging
+            ptr = staging.reserve(max(1, n))
             if ptr is None:
                 return None
-            buf = _DeviceBuffer(self._staging, ptr, n, False)
+            buf = _DeviceBuffer(staging, ptr, n, False, self._lease)
             object.__setattr__(self, "_staged", buf)
             return buf
         if not self._gpu:
             return self.alloc_data(n)
         return self._data(n) if self else None
+
+    def _give_back(self):
+        """The ROS path's device buffer, whose data the message has now, is the next loan's."""
+        self._lease.release()
+        object.__setattr__(self, "_lease", None)
+        object.__setattr__(self, "_staged", None)
 
     def _data(self, n):
         """The slot of a true Loan as uint8[n], or None when n is past it. Past it, the Loan is
@@ -703,10 +760,10 @@ class Publisher:
                 image_height=image_height,
             )
         else:
-            self._staging = None
+            self._buffers = None
             if self._cuda:
-                self._staging = _Staging.create()
-                if self._staging is None:
+                self._buffers = _LoanBuffers.create()
+                if self._buffers is None:
                     self._cuda = False
                     self._logger.warning(
                         f'{topic}: device="cuda": no CUDA stream could be created; using "cpu"'
@@ -804,7 +861,7 @@ class Publisher:
 
     def loan(self):
         if self._flux is None:
-            return Loan(self._type, msg=self._type(), staging=self._staging)
+            return Loan(self._type, msg=self._type(), buffers=self._buffers)
         if self._cuda:
             slot = self._flux.loan()
             b = self._adapter.Builder(None if slot is None else slot.aux)
@@ -831,6 +888,7 @@ class Publisher:
                     self._device_error("the device to host copy failed")
                     return PublishResult("device_error")
                 _set_data(loan._msg, data.tobytes())
+                loan._give_back()
             elif loan._octets is not None:
                 _set_data(loan._msg, loan._octets.tobytes())
             self._ros.publish(loan._msg)

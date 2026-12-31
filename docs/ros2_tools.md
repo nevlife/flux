@@ -167,7 +167,7 @@ flux_wrapper::Subscription<my_msgs::msg::Foo> sub(
 - `publish()`는 `flux_wrapper::PublishResult`를 반환한다. 메시지가 나갔으면 참이고(`if (!pub.publish(m))`), 아니면 `status()`가 이유(`Published::Backpressure`는 빈 슬롯 없음, `TooLarge`는 필드가 슬롯이나 aux에 들어가지 않음, `DeviceError`는 CUDA 복사 실패 등)다. 결과를 버리면 컴파일러가 경고한다. Python은 `PublishResult`(참과 거짓, `status`는 `"backpressure"` 같은 문자열)다.
 - mirror는 발행자에 준 QoS로 ROS 2 토픽을 발행한다. ROS 경로와 같으므로, 기본 QoS(reliable)로 만든 일반 ROS 노드도 받는다. QoS의 depth만큼(`KEEP_ALL`이면 10) mirror가 변환이 밀린 프레임을 기다린다.
 - `get_subscription_count()`는 ROS 경로에서 rclcpp 값을, flux 경로에서 `subscriber_count()`를 반환한다.
-- 여러 스레드가 한 발행자에서 `loan()`과 `publish()`를 동시에 호출 가능하다. rclcpp, rclpy 발행자와 같다. flux 경로에서는 flux 발행자의 동시 발행([concepts.md](concepts.md#스레드))이 이 동작을 제공한다. C++에서 ROS 경로의 `Device::Cuda` 발행자는 예외다. 복사 버퍼가 하나이므로 한 번에 한 스레드가 사용한다.
+- 여러 스레드가 한 발행자에서 `loan()`과 `publish()`를 동시에 호출 가능하다. rclcpp, rclpy 발행자와 같다. flux 경로에서는 flux 발행자의 동시 발행([concepts.md](concepts.md#스레드))이 이 동작을 제공한다.
 - `PublisherOptions::alloc`(Python `alloc="arena"|"slot"`)은 flux 경로의 `Cpu` 발행자에만 적용된다. 기본 `Arena`는 `data`를 발행 프로세스의 arena에 저장한다. `Slot`은 `data`까지 모두 슬롯 안에 두고, 슬롯(기본 4 MiB)에 들어가지 않는 메시지는 보내지 않는다. Jetson 같은 통합 GPU에서 `Device::Cuda` 구독은 두 발행자의 `data`를 모두 복사 없이 GPU에서 읽는다. `Arena` 발행자의 `data`는 구독 프로세스가 arena를 GPU에 등록해서 읽는다([gpu.md](gpu.md)).
 - `flux_wrapper::create_publisher<Msg>(node, topic, qos, options)`와 `flux_wrapper::create_subscription<Msg>(node, topic, qos, callback, options)`는 `rclcpp`처럼 `shared_ptr`를 반환한다. 생성자도 그대로 쓸 수 있다.
 - `PublisherOptions`의 `slot_size`, `slot_count`, `max_slot_size`, `max_slot_count`, `growth`(C++ `flux_wrapper::Growth::PowerOfTwo`, `BestFit`, `Static`, Python `"power_of_two"`, `"best_fit"`, `"static"`), `mirror_to_ros`는 flux 경로에만 적용되고, flux 발행자에게 그대로 넘어간다([concepts.md](concepts.md)). 0이면 flux의 기본값이다. `Arena` 발행자의 슬롯 크기는 타입에서 정하고, `data`는 크기와 상관없이 발행 프로세스의 arena에 저장한다. `Cuda` 발행자는 슬롯에 `data`를 담으므로 `slot_size`가 `data`의 최대 크기다(기본 4 MiB, 최대 `max_slot_size`). `alloc_on_subscriber`는 `Slot`이나 `Cuda` 발행자가 구독자가 처음 붙은 뒤에 슬롯을 잡게 하고, 그 전의 `publish()`는 `false`다. 메시지 자신의 문자열(`header.frame_id`, `encoding`)이 슬롯을 넘으면 publish가 `false`를 반환하고, 발행자마다 처음 한 번 그 필드와 크기를 오류 로그로 남긴다. `slot_size`가 0인 `Slot`이나 `Cuda` 발행자는 그 뒤 `growth`대로 슬롯을 키우고, 다음 메시지부터 큰 슬롯으로 보낸다. `Image`와 `PointCloud2`가 아닌 타입은 `set_from()`이 필드를 한 번에 쓰므로 필드 이름은 남기지 않고, 슬롯(`Cuda`면 aux)의 크기와 그 앞까지 쓴 크기를 남긴다. mirror는 기본 비활성화이고, 그 상태에서는 flux 경로의 토픽을 rviz2나 `ros2 bag`이 받지 못한다.
@@ -229,7 +229,7 @@ sync.registerCallback(std::bind(on_pair, std::placeholders::_1, std::placeholder
 ### GPU(C++)
 
 - `PublisherOptions::device = flux_wrapper::Device::Cuda`면 메시지의 `data`를 GPU 메모리째 보낸다. `data`가 있는 타입만 지원한다. 없는 타입은 발행자와 구독 모두 토픽 이름과 함께 경고를 남기고 `Cpu`가 된다. `loan.alloc_buffer(n)`이 데이터 자리를 할당하고, `on_device()`가 GPU 메모리인지 알려 준다. `copy_from(src, n)`은 원본이 호스트 메모리든 GPU 메모리든 받는다. 커널이 직접 쓰는 경우에는 `device_ptr()`와 `stream()`을 사용하고, publish가 그 스트림의 작업이 완료된 뒤 발행한다.
-- flux 경로에서는 `data`를 payload로, 나머지 필드를 aux로 보내는 GPU 메모리 채널([gpu.md](gpu.md#gpu-메모리-채널devicehandle))로 보낸다. ROS 경로에서는 wrapper가 GPU 버퍼를 하나 생성하고, publish 시 호스트로 복사해 ROS 메시지로 보낸다.
+- flux 경로에서는 `data`를 payload로, 나머지 필드를 aux로 보내는 GPU 메모리 채널([gpu.md](gpu.md#gpu-메모리-채널devicehandle))로 보낸다. ROS 경로에서는 `alloc_buffer(n)`을 호출한 loan마다 GPU 버퍼가 하나씩 있고, publish 시 호스트로 복사해 ROS 메시지로 보낸다. 발행하거나 버린 loan의 버퍼는 해제하지 않고 다음 loan이 다시 사용한다. 그래서 발행자의 GPU 버퍼 수는 동시에 보유한 loan 수의 최대값이다.
 - `data` 밖의 필드는 aux 4096 B에 들어가야 한다. 넘으면 loan이 `false`가 되고 publish가 `false`를 반환한다. 발행자마다 처음 한 번, 들어가지 않은 첫 필드와 그 크기, 그 앞까지 쓴 크기, 메시지의 `header.stamp`를 오류 로그로 남긴다.
 
 - `Cuda`를 사용 불가능하면(CUDA 없이 빌드했거나, GPU 경로나 GPU가 없으면) 그 발행자나 구독이 토픽 이름과 함께 경고를 남기고 `Cpu`로 바뀐다. 발행자와 구독의 `uses_device()`가 실제로 사용하는 쪽을 알려 준다. `mirror_to_ros`를 켜면 mirror가 ROS 2 구독자가 있는 동안 `data`를 호스트로 복사해 발행한다.
@@ -285,7 +285,7 @@ sync.registerCallback(std::bind(on_pair, std::placeholders::_1, std::placeholder
   | `"cpu"` | `flux.wire.DeviceSpan`(`__dlpack__`, `__cuda_array_interface__`, `nbytes`). `data`와 `to_msg()`도 호스트 메모리에서 읽힌다. 외장 GPU에서는 구독자가 GPU로 한 번 복사한다 |
 
 - `"cuda"`를 사용 불가능하면 경고를 한 번 남기고 `"cpu"`로 바뀐다(발행자와 구독의 `uses_device`로 안다).
-- ROS 경로의 `device="cuda"`는 C++와 같은 방식이다. 발행자는 GPU 버퍼 하나를 생성하고 publish 시 호스트로 복사해 ROS 메시지로 보낸다. 구독은 GPU 버퍼를 `max_borrow`개 생성하고 메시지 수신마다 빈 버퍼로 복사하며, View가 사라질 때까지 그 버퍼를 점유한다. 버퍼가 모두 점유되어 있으면 그 메시지를 건너뛰고 오류 로그를 한 번 남긴다.
+- ROS 경로의 `device="cuda"`는 C++와 같은 방식이다. 발행자는 loan마다 GPU 버퍼를 하나씩 제공하고 publish 시 호스트로 복사해 ROS 메시지로 보낸다. 구독은 GPU 버퍼를 `max_borrow`개 생성하고 메시지 수신마다 빈 버퍼로 복사하며, View가 사라질 때까지 그 버퍼를 점유한다. 버퍼가 모두 점유되어 있으면 그 메시지를 건너뛰고 오류 로그를 한 번 남긴다.
 - ROS 경로의 publish는 `alloc_buffer(n)`이 반환한 객체의 `stream`에 올린 작업만 기다린다. 다른 스트림에서 쓴 경우에는 그 작업이 완료된 뒤에 publish를 호출한다. 완료되기 전에 호출하면 쓰기 전의 내용이 발행될 가능성이 있다. 호스트 배열은 `copy_from()`이 그 스트림에서 복사한다.
 - ROS 경로의 GPU 버퍼는 CUDA Python으로 할당한다. rosdep 키가 없으므로 `pip install cuda-bindings`로 설치한다.
 
@@ -297,7 +297,7 @@ sync.registerCallback(std::bind(on_pair, std::placeholders::_1, std::placeholder
 | --- | --- |
 | ROS 경로의 `device="cuda"` | CUDA Python(`cuda.bindings`)을 import 가능한 경우에 사용한다. 불가능하면 `"cpu"`로 바뀐다 |
 | ROS 경로에서 `alloc_buffer(n)`과 `device_data`가 반환하는 객체 | `__cuda_array_interface__`, `nbytes`, `stream`, `copy_from()`, `copy_to_host()`가 있고 `__dlpack__`은 없다 |
-| ROS 경로에서 더 큰 `alloc_buffer(n)`이 발행자의 GPU 버퍼를 다시 할당한 경우 | 앞서 받은 객체의 `valid`가 `False`가 되고, 그 loan의 publish는 `device_error`다 |
+| ROS 경로에서 loan을 발행했거나, 같은 loan의 더 큰 `alloc_buffer(n)`이 GPU 버퍼를 다시 할당한 경우 | 앞서 받은 객체의 `valid`가 `False`가 된다 |
 | ROS 경로에서 `copy_from()`의 원본 | 호스트 배열만 받는다 |
 | ROS 경로에서 `transport="compressed"`인 `device="cuda"` 구독 | `"cpu"`로 바뀐다 |
 | GPU 메모리에 있는 프레임의 `data` | `None`이다. 통합 GPU에서도 같다 |

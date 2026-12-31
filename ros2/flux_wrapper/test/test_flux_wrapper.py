@@ -636,6 +636,108 @@ def test_cuda_subscription_gets_a_slot_publishers_data_on_the_device(node):
 
 
 @needs_cuda
+@pytest.mark.parametrize("second_size", [4096, 1 << 20])
+def test_cuda_loans_held_at_once_keep_their_own_bytes(node, second_size):
+    """As C++ CudaLoansHeldAtOnceKeepTheirOwnBytes: two loans of one publisher held at once, the
+    second no larger than the first or larger, each send the bytes written through their own
+    buffer."""
+    got, done = {}, threading.Event()
+
+    def on_image(v):
+        got[v.header.stamp.sec] = bytes(v.data)
+        if len(got) == 2:
+            done.set()
+
+    sub = flux_wrapper.Subscription(node, Image, "cuda_two_loans", on_image, 4)
+    pub = flux_wrapper.Publisher(node, Image, "cuda_two_loans", 4, device="cuda")
+    want = {1: b"\xa1" * 4096, 2: b"\xb2" * second_size}
+
+    def send():
+        loans = {sec: pub.loan() for sec in want}
+        for sec, loan in loans.items():
+            loan.header = header(sec, "f")
+            assert loan.alloc_buffer(len(want[sec])).copy_from(want[sec])
+        for loan in loans.values():
+            assert pub.publish(loan)
+
+    run_until(node, sub, done, send)
+    assert {sec: (len(d), d[:1]) for sec, d in got.items()} == {
+        sec: (len(d), d[:1]) for sec, d in want.items()
+    }
+    assert got == want
+
+
+@needs_cuda
+def test_two_threads_publish_cuda_loans_on_one_publisher(node):
+    """As C++ TwoThreadsPublishCudaLoansOnOnePublisher: no message has the other thread's bytes."""
+    got, done = set(), threading.Event()
+
+    def on_image(v):
+        got.add((v.header.stamp.sec, bytes(v.data)))
+        if len({sec for sec, _ in got}) == 2:
+            done.set()
+
+    sub = flux_wrapper.Subscription(node, Image, "two_cuda_threads", on_image, 4)
+    pub = flux_wrapper.Publisher(node, Image, "two_cuda_threads", 4, device="cuda")
+    failed = []
+
+    def send(thread):
+        for n in range(100):
+            loan = pub.loan()
+            loan.header = header(thread, "f")
+            buf = loan.alloc_buffer(4096)
+            if not buf.copy_from(bytes([thread + 1]) * 4096) or not pub.publish(loan):
+                failed.append((thread, n))
+
+    def both():
+        threads = [threading.Thread(target=send, args=(t,)) for t in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+    run_until(node, sub, done, both)
+    assert not failed
+    assert got == {(t, bytes([t + 1]) * 4096) for t in range(2)}
+
+
+@needs_cuda
+def test_a_cuda_loan_outlives_its_publisher(node):
+    """As C++ ACudaLoanOutlivesItsPublisher; its buffer outlives the loan too."""
+    pub = flux_wrapper.Publisher(node, Image, "cuda_outlived", 4, device="cuda")
+    loan = pub.loan()
+    buf = loan.alloc_buffer(4096)
+    del pub
+    gc.collect()
+    assert buf.copy_from(b"\xc3" * 4096)
+    if not EXPECT_FLUX:
+        del loan
+        gc.collect()
+        assert bytes(buf.copy_to_host()) == b"\xc3" * 4096
+
+
+@needs_cuda
+@pytest.mark.skipif(EXPECT_FLUX, reason="the slots are flux's")
+def test_cuda_loans_one_at_a_time_reuse_one_buffer(node):
+    """As C++ CudaLoansOneAtATimeReuseOneBuffer. What alloc_buffer() gave is not valid once its
+    loan is published: the next loan writes there."""
+    pub = flux_wrapper.Publisher(node, Image, "cuda_reuse", 4, device="cuda")
+    addresses, published = set(), []
+    for n in range(6):
+        loan = pub.loan()
+        buf = loan.alloc_buffer(4096)
+        addresses.add(buf.__cuda_array_interface__["data"][0])
+        if n % 2 == 0:
+            assert buf.copy_from(b"\x01" * 4096)
+            assert pub.publish(loan)
+            assert not buf.valid
+            assert not buf.copy_from(b"\x02" * 4096)
+            published.append((loan, buf))
+        del loan, buf
+    assert len(addresses) == 1
+
+
+@needs_cuda
 @pytest.mark.parametrize("msg_type", [Image, PointCloud2])
 def test_cuda_publish_of_a_ros_message(node, msg_type):
     """The message's data is copied into the slot, in device memory or host memory alike."""
@@ -1999,21 +2101,22 @@ def test_a_ros_path_cuda_loan_takes_host_bytes_and_alloc_data_after_a_buffer(nod
 @needs_cuda
 @pytest.mark.skipif(EXPECT_FLUX, reason="ROS path only")
 def test_a_ros_path_cuda_buffer_is_refused_once_a_larger_one_moved_it(node):
-    """Every loan of the publisher has its one device buffer: a larger alloc_buffer() frees the
-    address an earlier one gave, which then refuses instead of reaching freed memory."""
+    """A larger alloc_buffer() of the same loan frees the address an earlier one gave, which then
+    refuses instead of reaching freed memory. Another loan's buffer stays."""
     pub = flux_wrapper.Publisher(node, Image, "moved", 4, device="cuda")
-    first = pub.loan()
-    small = first.alloc_buffer(16)
+    loan, other = pub.loan(), pub.loan()
+    small = loan.alloc_buffer(16)
+    kept = other.alloc_buffer(16)
     assert small.valid and small.copy_from(bytes(16))
-    again = pub.loan().alloc_buffer(8)
+    again = loan.alloc_buffer(8)
     assert small.valid and again.valid, "no larger: the buffer stays"
-    large = pub.loan().alloc_buffer(8 << 20)
-    assert large.valid and not small.valid
+    large = loan.alloc_buffer(8 << 20)
+    assert large.valid and not small.valid and not again.valid
+    assert kept.valid and kept.copy_from(bytes(16))
     assert not small.copy_from(bytes(16))
     with pytest.raises(RuntimeError, match="moved"):
         small.__cuda_array_interface__
-    result = pub.publish(first)
-    assert not result and result.status == "device_error"
+    assert pub.publish(loan) and pub.publish(other)
 
 
 _COLLECTED_IN_UPLOAD = """
