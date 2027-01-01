@@ -203,7 +203,10 @@ impl Heap {
     /// The payload offset, on an `align` boundary (a power of two). None when no block fits or
     /// its memory cannot be made usable.
     pub(crate) fn alloc(&mut self, bytes: u64, align: u64, grow: Grow<'_>) -> Option<u64> {
-        let need = round_up(bytes.checked_add(HEADER)?, GRAIN).max(MIN_BLOCK);
+        let need = bytes
+            .checked_add(HEADER)?
+            .checked_next_multiple_of(GRAIN)?
+            .max(MIN_BLOCK);
         let align = align.max(GRAIN);
         let slack = if align > GRAIN { align + MIN_BLOCK } else { 0 };
         let b = self.find(need.checked_add(slack)?)?;
@@ -327,6 +330,20 @@ mod tests {
         let mut mem = vec![0u64; bytes / 8];
         let base = NonNull::new(mem.as_mut_ptr().cast::<u8>()).unwrap();
         (mem, Heap::new(base, bytes as u64, GRAIN, None).unwrap())
+    }
+
+    /// A size that passes 2^64 with its header or once rounded to the grain is refused, not
+    /// wrapped to the smallest block.
+    #[test]
+    fn a_size_that_wraps_is_refused() {
+        let (_mem, mut h) = heap(1 << 16);
+        for under in 0..=64 {
+            for align in [16, 4096] {
+                let p = h.alloc(u64::MAX - under, align, &mut no_grow);
+                assert_eq!(p, None, "2^64 - {} at {align}", under + 1);
+            }
+        }
+        assert!(h.alloc(100, 16, &mut no_grow).is_some());
     }
 
     #[test]
