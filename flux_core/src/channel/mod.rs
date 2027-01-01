@@ -519,7 +519,7 @@ impl Channel {
             if later { 0 } else { plan.start },
         )?;
         seg.apply(mem)?;
-        if seg.host_payload() {
+        if seg.host_payload() && config.alloc == Alloc::Arena {
             arena::request(mem)?;
         }
         let fence = Arc::new(FenceStats::default());

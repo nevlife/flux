@@ -9,9 +9,10 @@
 //! The publisher frees what a frame owns when it claims that frame's slot again, so the slot's
 //! reader counts guard the arena bytes too.
 //!
-//! On unless `FLUX_ARENA_BYTES` is 0, and made by the first frame that needs it. The file is
-//! sized at once but its pages are reserved as the blocks reach them. Allocation takes no heap
-//! memory of its own, so a malloc hook (`flux_heaphook`) can route a thread's allocations here.
+//! On unless `FLUX_ARENA_BYTES` is 0, and made by the first frame that needs it or the first
+//! publisher that asks for a memory policy. The file is sized at once but its pages are reserved
+//! as the blocks reach them. Allocation takes no heap memory of its own, so a malloc hook
+//! (`flux_heaphook`) can route a thread's allocations here.
 
 #![allow(
     clippy::disallowed_types,
@@ -150,38 +151,43 @@ fn policy_apply(p: NonNull<u8>, len: usize, policy: u8) -> io::Result<()> {
 }
 
 /// A publisher's `MemoryPolicy`, for the arena pages its frames may use: the ones reserved so far
-/// now, later ones as they come.
+/// now, later ones as they come. It makes the arena, without the policy, so the first pages are
+/// asked for here: a refusal is this publisher's error and leaves the others an arena.
 pub(crate) fn request(mem: MemoryPolicy) -> Result<()> {
     let bits = if mem.lock { LOCK } else { 0 } | if mem.precommit { PRECOMMIT } else { 0 };
-    // With no arena yet the bits wait for its first pages. shortcut: a lock those pages are then
-    // refused leaves the process without an arena, and this call said Ok; until the arena is
-    // made where a lock is asked for.
-    let mut waiting = 0;
-    if existing().is_none() {
-        waiting = bits & !POLICY.fetch_or(bits, Ordering::Relaxed);
+    if bits == 0 {
+        return Ok(());
     }
-    let Some(a) = existing() else {
+    let Some(a) = arena() else {
         return Ok(());
     };
     // Under the heap's lock from here: no other request, and no block reaching for new pages,
     // sees a bit that is not granted yet.
     let h = a.heap.lock();
-    let old = POLICY.fetch_or(bits, Ordering::Relaxed) & !waiting;
+    let old = POLICY.fetch_or(bits, Ordering::Relaxed);
     if old | bits == old {
         return Ok(());
     }
     #[allow(clippy::cast_possible_truncation)]
     let committed = h.committed as usize;
-    policy_apply(a.base, committed, old | bits).map_err(|e| {
-        // Not granted: the next request asks again, and new pages are not held to it.
-        POLICY.fetch_and(!(bits & !old), Ordering::Relaxed);
-        if old & LOCK == 0 {
-            // SAFETY: the committed pages are inside the mapping. What a refused mlock left
-            // locked is let go; none was locked before.
-            unsafe { libc::munlock(a.base.as_ptr().cast(), committed) };
-        }
-        Error::io("mlock or madvise of the arena", &a.name, e)
-    })
+    let Err(e) = policy_apply(a.base, committed, old | bits) else {
+        return Ok(());
+    };
+    // Not granted: the next request asks again, and new pages are not held to it.
+    POLICY.fetch_and(!(bits & !old), Ordering::Relaxed);
+    if old & LOCK == 0 {
+        // SAFETY: the committed pages are inside the mapping. What a refused mlock left locked is
+        // let go; none was locked before.
+        unsafe { libc::munlock(a.base.as_ptr().cast(), committed) };
+    }
+    // The error's text is allocated, which under the malloc hook may take this lock again.
+    drop(h);
+    let what = if mem.lock {
+        "mlock of the arena (RLIMIT_MEMLOCK; a publisher with alloc slot needs no arena)"
+    } else {
+        "madvise of the arena"
+    };
+    Err(Error::io(what, &a.name, e))
 }
 
 /// Why `Arena::alloc` gave no block.

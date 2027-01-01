@@ -74,6 +74,8 @@
 
 ### 버그 수정
 
+* `Lock` 발행자를 생성할 때 arena의 잠금이 불가능하면 생성이 오류를 낸다. 전에는 생성이 성공하고, 그 뒤 잠금을 요청하지 않은 발행자까지 배열을 발행하지 못했다 (#23)
+* `libflux_heaphook.so`를 preload한 프로세스가 arena scope 안에서 2^64에 가까운 크기를 할당하면 16 B 블록을 받았다. 이제 glibc처럼 `NULL`을 반환한다 (#36)
 * `libflux_ffi.so`는 `dlclose`로 메모리에서 내려가지 않는다(`-z nodelete`). flux의 내부 스레드가 프로세스 종료 시까지 실행되기 때문이다
 * `libflux_heaphook.so`가 arena에 처음 연결되는 순간에 다른 스레드가 `free()`를 호출하면, ARM에서 glibc의 메모리를 arena의 것으로 판별할 가능성이 있었다. 연결이 끝난 뒤에만 arena의 범위와 비교한다
 * trace에서 실패한 콜백의 `callback_end`가 없었다. 이제 `delivered` -1로 발생한다. 시작과 끝을 짝짓는 도구가 그 뒤의 콜백을 잘못 짝짓지 않는다

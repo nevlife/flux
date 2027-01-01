@@ -67,7 +67,7 @@ arena는 발행 프로세스마다 하나 있는 공유 메모리다. 생성된 
 - 실제 메모리는 블록이 사용하는 만큼만 차지한다. 프레임 크기가 일정하면 처음 `slot_count`개 프레임에서 arena가 커지고, 그 뒤로는 블록이 재사용되어 커지지 않는다. 커지는 프레임의 commit에서는 페이지 폴트가 발생한다. 메모리 정책 `Precommit`이나 `Lock`을 사용하면 그 뒤로는 페이지 폴트가 발생하지 않는다.
 - arena가 활성화된 `Builder`는 슬롯의 마지막 71 B를 문자열에 쓰지 않는다.
 - 구독 측의 생성된 `View`는 arena를 읽기 전용으로 매핑하고, 구독과 `View`가 모두 사라지면 해제한다.
-- 메모리 정책 `Precommit`과 `Lock`은 arena 페이지에도 적용된다. arena는 프로세스에 하나이므로 한 발행자의 요청이 arena 전체에 적용된다.
+- 메모리 정책 `Precommit`과 `Lock`은 arena 페이지에도 적용된다. arena는 프로세스에 하나이므로 한 발행자의 요청이 arena 전체에 적용된다. 요청한 발행자를 생성하는 시점에 arena를 만들어 첫 4 MiB에 적용하고, 거절되면 그 발행자의 생성이 실패한다. 그 뒤 arena가 커지다 `RLIMIT_MEMLOCK`을 넘으면, 잠금을 요청하지 않은 발행자의 할당도 실패한다. `alloc`이 `Slot`인 발행자의 요청은 arena에 적용되지 않는다.
 - 원시 loan(`loan(dtype, shape)`), GPU 메모리 채널, arena를 만든 부모에게서 fork한 자식은 arena를 사용하지 않는다.
 - GPU에서 사용하는 필드는 GPU마다 하나 있는 GPU arena에 저장한다([gpu.md](gpu.md#생성-메시지의-gpu-필드)).
 

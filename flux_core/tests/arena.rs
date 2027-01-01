@@ -337,6 +337,56 @@ fn a_later_publishers_memory_policy_reaches_the_pages_already_reserved() {
     );
 }
 
+/// A publisher that asks for a lock the arena cannot have is refused when it is made, and the
+/// publishers that asked for none still get arena blocks (issue 23).
+#[test]
+fn a_lock_the_arena_cannot_have_is_refused_when_the_publisher_is_made() {
+    const TEST: &str = "a_lock_the_arena_cannot_have_is_refused_when_the_publisher_is_made";
+    in_child(TEST, 64 << 20, || {
+        let (mut plain, _s) = channel("plain", 2);
+        // Room for the publisher's own segment, not for the arena's first 4 MiB.
+        let lim = libc::rlimit {
+            rlim_cur: 1 << 20,
+            rlim_max: 1 << 20,
+        };
+        // SAFETY: a valid rlimit, lowering this process's own.
+        let set = unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &raw const lim) };
+        assert_eq!(set, 0);
+        let probe = vec![0u8; 2 << 20];
+        // SAFETY: locks memory that outlives the call. It succeeds as root and under a sanitizer.
+        if unsafe { libc::mlock(probe.as_ptr().cast(), probe.len()) } == 0 {
+            eprintln!("skipped: RLIMIT_MEMLOCK does not bind here");
+            return;
+        }
+        let locked = |alloc, what: &str| {
+            let name =
+                signpost_name(&format!("/a{}_{what}", std::process::id()), NO_SCHEMA).unwrap();
+            let config = PublisherConfig {
+                alloc,
+                slot_size: 4096,
+                slot_count: 2,
+                ..PublisherConfig::default()
+            };
+            let lock = MemoryPolicy {
+                precommit: false,
+                lock: true,
+            };
+            Channel::create_config(&name, &config, NO_SCHEMA, lock, Stream::default(), -1, None)
+        };
+        // Its frames use no arena: it makes none and is not held to one.
+        let slot = locked(Alloc::Slot, "slot").expect("only its segment is locked");
+        assert_eq!(arena_mappings("rw-s"), 0);
+        drop(slot);
+        for _ in 0..2 {
+            let e = locked(Alloc::Arena, "locked")
+                .err()
+                .expect("the lock is refused");
+            assert!(e.to_string().contains("arena"), "{e}");
+        }
+        publish(&mut plain, 1, 8 << 20);
+    });
+}
+
 #[test]
 fn a_block_held_past_its_publisher_is_freed_once_its_reader_lets_go() {
     const RUN: usize = 12 << 20;
