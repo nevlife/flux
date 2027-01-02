@@ -19,6 +19,8 @@ struct Outcome {
     frame: Option<(Vec<u8>, bool)>,
     /// The slot's bytes past its capacity were left as they were.
     past_capacity_clean: bool,
+    /// So were the bytes inside it. The frame writes none, so only a list or a trailer does.
+    slot_clean: bool,
 }
 
 /// Commits a frame of `nbytes` that owns two arena blocks and takes it back.
@@ -47,6 +49,9 @@ fn commit_with_two_blocks(nbytes: usize) -> Outcome {
     // SAFETY: the padding between this slot's capacity and the next payload, inside the segment.
     let past = unsafe { std::slice::from_raw_parts(past, TRAILER_BYTES) };
     let past_capacity_clean = past.iter().all(|&b| b == 0);
+    // SAFETY: the slot's payload, inside the segment, which nothing writes meanwhile.
+    let inside = unsafe { std::slice::from_raw_parts(sh.seg.payload(slot), CAP) };
+    let slot_clean = inside.iter().all(|&b| b == 0);
     let frame = (published == Published::Ok).then(|| {
         let v = s.take().expect("the frame");
         let list = arena::blocks(v.data(), v.heap()).expect("a list the reader finds");
@@ -58,6 +63,7 @@ fn commit_with_two_blocks(nbytes: usize) -> Outcome {
         published,
         frame,
         past_capacity_clean,
+        slot_clean,
     }
 }
 
@@ -104,6 +110,22 @@ fn a_trailer_with_no_room_left_in_the_slot_is_refused_unwritten() {
         let o = commit_with_two_blocks(nbytes);
         assert_eq!(o.published, Published::TooLarge, "{nbytes}");
         assert!(o.past_capacity_clean, "written past the slot at {nbytes}");
+    }
+}
+
+/// A length whose rounding or trailer would wrap past the address space is refused like any other
+/// past the slot, and the frame's start is not overwritten by a list placed at the wrapped offset.
+#[test]
+fn a_length_that_wraps_with_its_trailer_is_refused_unwritten() {
+    for nbytes in [
+        usize::MAX,
+        usize::MAX - 6,
+        usize::MAX - 7,
+        usize::MAX - TRAILER_BYTES + 1,
+    ] {
+        let o = commit_with_two_blocks(nbytes);
+        assert_eq!(o.published, Published::TooLarge, "{nbytes:#x}");
+        assert!(o.slot_clean, "written into the slot at {nbytes:#x}");
     }
 }
 

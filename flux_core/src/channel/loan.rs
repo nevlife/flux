@@ -348,7 +348,6 @@ impl Loan {
     /// `full`: the arena had no room for the list.
     fn trailer(&self, nbytes: usize, full: &mut bool) -> Option<usize> {
         let cap = self.capacity();
-        let at = nbytes.next_multiple_of(8);
         let base = self.sh.seg.payload(self.slot);
         // The one hold of `owned` a commit takes: what the frame owns, and its list written.
         let (host, gpu, blocks, list_at, end) = {
@@ -368,6 +367,11 @@ impl Loan {
                 TRAILER_BYTES
             };
             let list = BLOCK_BYTES * v.len();
+            // Before the rounding, which wraps for a length near `usize::MAX`.
+            if nbytes > cap {
+                return None;
+            }
+            let at = nbytes.next_multiple_of(8);
             if at + tail > cap {
                 return None;
             }

@@ -137,6 +137,7 @@
 * C++에서 콜백의 예외를 처리하고 `flux::Executor`의 `spin()`을 다시 호출하면, 이미 도착한 다음 프레임의 콜백을 최대 100 ms 늦게 실행했다. 이제 바로 실행한다. C ABI의 `flux_source.attach`가 오류를 반환한 뒤에는, 발행자가 실행 중이어도 `flux_executor_wait_for_work(ex, -1)`이 새 발행자가 시작될 때까지 반환하지 않았다. 이제 100 ms 안에 반환한다. 또한 `attach`가 오류를 반환한 pass도 다른 source의 프레임을 처리한 뒤 그 오류를 반환한다 (#30)
 * 슬롯 크기를 바꾼 발행자가 구독의 다음 take 전에 종료되면, 구독이 발행자의 종료를 알지 못했다. C `flux_channel_orphaned()`가 계속 `false`였고, 구독은 새 발행자가 시작될 때까지 이전 공유 메모리를 매핑하고 있었다. 이제 다음 take부터 100 ms에 한 번까지 확인해 알아챈다 (#32)
 * `flux_wrapper`의 ROS 경로에서 한 `Device::Cuda` 발행자의 loan 둘을 동시에 보유하면, 첫 loan의 메시지가 둘째 loan의 `data`로 발행되었다. Python에서 둘째가 더 크면 첫 loan의 publish가 `device_error`였다. 이제 loan마다 GPU 버퍼가 따로 있고, 발행하거나 버린 loan의 버퍼를 다음 loan이 다시 사용한다. 여러 스레드가 이 발행자에서 동시에 발행 가능하고, 발행자가 먼저 없어져도 loan의 버퍼는 유효하다. Python에서 `alloc_buffer(n)`이 반환한 객체는 그 loan을 발행하면 `valid`가 `False`가 된다 (#10)
+* arena 배열이 있는 loan을 2^64에 가까운 길이로 commit하면(C++ `Loan::commit(nbytes)`, Python `Loan.commit(nbytes)`, C `flux_loan_commit_len`), 슬롯의 앞부분이 덮인 프레임이 발행되었다. 이제 슬롯보다 긴 다른 길이처럼 `TooLarge`를 반환한다
 
 ### 리팩터링
 
