@@ -3508,6 +3508,31 @@ TEST_F(WrapperTest, DecimatedTakesOnlyPointCloudsWithAnXyz)
   EXPECT_EQ(pub.decimator()->decimated(), 0U);
 }
 
+// An offset whose end wraps past 32 bits is outside the point, as in Python. Good clouds alternate
+// with the bad ones, so their output shows that the bad ones were reached.
+TEST_F(WrapperTest, DecimatedRefusesAnOffsetThatWraps)
+{
+  flux_wrapper::PublisherOptions options;
+  options.decimated = flux_wrapper::Decimated::Always;
+  flux_wrapper::Publisher<PointCloud2> pub(node(), "wrapped_offset", rclcpp::QoS(4), options);
+  std::atomic<int> good{0};
+  std::atomic<int> bad{0};
+  std::atomic<bool> done{false};
+  flux_wrapper::Subscription<PointCloud2> sub(
+    node(), "wrapped_offset/decimated", rclcpp::QoS(4),
+    [&](const flux_wrapper::View<PointCloud2> & v) {
+      ++(v.field(2).offset == 8 ? good : bad);
+      done = good >= 10 || bad > 0;
+    });
+  const PointCloud2 m = lattice();
+  PointCloud2 wrapped = m;
+  wrapped.fields[2].offset = 0xFFFFFFFC;
+  bool turn = false;
+  run_until(done, [&] { EXPECT_TRUE(pub.publish((turn = !turn) ? wrapped : m)); });
+  EXPECT_GE(good, 10);
+  EXPECT_EQ(bad, 0);
+}
+
 TEST(Jpeg, TheGpuDecoderGivesWhatTheCpuDecoderGives)
 {
   SKIP_WITHOUT_CUDA();

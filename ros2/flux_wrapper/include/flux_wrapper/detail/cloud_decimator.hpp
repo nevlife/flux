@@ -117,7 +117,9 @@ private:
       if (at == nullptr) {
         continue;
       }
-      if (f.datatype != sensor_msgs::msg::PointField::FLOAT32 || f.offset + 4 > c.point_step) {
+      if (
+        f.datatype != sensor_msgs::msg::PointField::FLOAT32 || c.point_step < 4 ||
+        f.offset > c.point_step - 4) {
         why = "field " + std::string(f.name) + " is not a FLOAT32 inside the point";
         return false;
       }

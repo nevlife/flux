@@ -1900,6 +1900,29 @@ def test_on_demand_decimates_only_while_the_decimated_topic_has_a_subscriber(nod
     decimator.close()
 
 
+def test_decimated_refuses_an_offset_that_wraps(node):
+    """As C++: an offset whose end wraps past 32 bits is outside the point."""
+    pub = flux_wrapper.Publisher(node, PointCloud2, "py_wrapped_offset", 4, decimated="always")
+    offsets, done = [], threading.Event()
+
+    def on_cloud(v):
+        offsets.append(v.fields[2].offset)
+        if len(offsets) >= 10:
+            done.set()
+
+    sub = flux_wrapper.Subscription(node, PointCloud2, "py_wrapped_offset/decimated", on_cloud, 4)
+    clouds = [lattice(1), lattice(1)]
+    clouds[0].fields[2].offset = 2**32 - 4
+
+    def send():
+        pub.publish(clouds[0])
+        clouds.reverse()
+
+    run_until(node, sub, done, send)
+    assert len(offsets) >= 10
+    assert set(offsets) == {8}
+
+
 def test_decimated_takes_only_point_clouds(node):
     with pytest.raises(ValueError):
         flux_wrapper.Publisher(node, Image, "py_not_a_cloud", 1, decimated="always")
