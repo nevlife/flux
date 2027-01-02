@@ -79,6 +79,7 @@ private:
 namespace detail
 {
 class Channel;
+class Subscriber;
 
 inline void check(flux_status st)
 {
@@ -333,6 +334,7 @@ public:
 private:
   friend class flux::Frame;
   friend class flux::detail::Channel;
+  friend class flux::detail::Subscriber;
   [[nodiscard]] auto raw() const noexcept -> const flux_stream * { return s_.get(); }
 
   explicit Stream(flux_stream * s) : s_(s, flux_stream_free) {}
@@ -465,6 +467,7 @@ public:
 
 private:
   friend class detail::Channel;
+  friend class detail::Subscriber;
   explicit QoS(flux_qos q) : q_(q) {}
   flux_qos q_;
 };
@@ -599,6 +602,7 @@ public:
 
 private:
   friend class detail::Channel;
+  friend class detail::Subscriber;
   [[nodiscard]] auto raw() const noexcept -> const flux_frame * { return &v_; }
   flux_frame v_{};
 };
@@ -787,14 +791,6 @@ public:
     return Channel(ch);
   }
 
-  // Throws on a stream no channel takes, before there is a publisher to attach to.
-  static void check_stream(const gpu::Stream & stream)
-  {
-    if (stream.declared()) {
-      detail::check(flux_stream_check_channel(stream.raw()));
-    }
-  }
-
   // Through a watch, which arms it first. Once the watch has attached, a channel starts at its
   // publisher's oldest frame: they all came after this subscriber joined.
   static auto open(
@@ -981,24 +977,6 @@ public:
   [[nodiscard]] auto resizes() const noexcept -> std::uint64_t
   {
     return ch_ ? flux_channel_resizes(ch_) : 0;
-  }
-  [[nodiscard]] auto orphaned() const noexcept -> bool { return ch_ && flux_channel_orphaned(ch_); }
-  // Throws why takes find nothing until the publisher restarts: the restarted publisher refused
-  // this subscriber, or a slot it added would not commit or lock as the memory policy asks.
-  void check_attach()
-  {
-    if (ch_) {
-      detail::check(flux_channel_attach_status(ch_));
-    }
-  }
-  // The epoch check_attach() speaks of, read before that attach; 0 for none.
-  [[nodiscard]] auto refused_epoch() const noexcept -> std::uint32_t
-  {
-    return ch_ ? flux_channel_refused_epoch(ch_) : 0;
-  }
-  [[nodiscard]] auto inherited() const noexcept -> bool
-  {
-    return ch_ && flux_channel_inherited(ch_);
   }
   [[nodiscard]] auto slot_size() const noexcept -> std::uint32_t
   {

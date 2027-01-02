@@ -57,9 +57,9 @@ struct Feed : flux::detail::Source
     ++delivered;
     return true;
   }
-  [[nodiscard]] auto channel() const -> const flux::detail::Channel * override
+  [[nodiscard]] auto channel() const -> const flux_channel * override
   {
-    return attached ? &ch : nullptr;
+    return attached ? ch.raw() : nullptr;
   }
 };
 
@@ -79,11 +79,8 @@ struct Late : flux::detail::Source
     ++delivered;
     return true;
   }
-  [[nodiscard]] auto channel() const -> const flux::detail::Channel * override
-  {
-    return sub.channel();
-  }
-  [[nodiscard]] auto watch() const -> const flux::detail::Watch * override { return sub.watch(); }
+  [[nodiscard]] auto channel() const -> const flux_channel * override { return sub.channel(); }
+  [[nodiscard]] auto watch() const -> const flux_watch * override { return sub.watch(); }
 };
 
 auto parker_threads() -> int
@@ -250,7 +247,7 @@ TEST_F(ExecutorTest, AnExceptionFromAttachLeavesTheSpin)
 
 struct BrokenChannel : Feed
 {
-  [[nodiscard]] auto channel() const -> const flux::detail::Channel * override
+  [[nodiscard]] auto channel() const -> const flux_channel * override
   {
     throw std::runtime_error("channel failed");
   }

@@ -1528,14 +1528,8 @@ public:
     nb::cast<Frame &>(frame).release();
     return true;
   }
-  [[nodiscard]] auto channel() const -> const flux::detail::Channel * override
-  {
-    return core_->channel();
-  }
-  [[nodiscard]] auto watch() const -> const flux::detail::Watch * override
-  {
-    return core_->watch();
-  }
+  [[nodiscard]] auto channel() const -> const flux_channel * override { return core_->channel(); }
+  [[nodiscard]] auto watch() const -> const flux_watch * override { return core_->watch(); }
   [[nodiscard]] auto endpoint() const -> const void * override { return endpoint_; }
 
   auto traverse(visitproc visit, void * arg) const -> int override
@@ -1777,11 +1771,11 @@ public:
     return attached;
   }
   auto deliver_one(const flux::CallbackHook &) -> bool override { return join_->run(); }
-  [[nodiscard]] auto channel() const -> const flux::detail::Channel * override
+  [[nodiscard]] auto channel() const -> const flux_channel * override
   {
     return join_->core(i_).channel();
   }
-  [[nodiscard]] auto watch() const -> const flux::detail::Watch * override
+  [[nodiscard]] auto watch() const -> const flux_watch * override
   {
     return join_->core(i_).watch();
   }
@@ -2427,24 +2421,9 @@ NB_MODULE(_flux, m)
           deferred ? flux::gpu::ReleaseMode::Deferred : flux::gpu::ReleaseMode::Wait);
       })
     .def_prop_ro("signpost_name", [](Subscription & s) { return s.core().signpost_name(); })
-    .def_prop_ro(
-      "slot_size",
-      [](Subscription & s) {
-        const auto * ch = s.core().channel();
-        return ch != nullptr ? ch->slot_size() : 0;
-      })
-    .def_prop_ro(
-      "slot_count",
-      [](Subscription & s) {
-        const auto * ch = s.core().channel();
-        return ch != nullptr ? ch->slot_count() : 0;
-      })
-    .def_prop_ro(
-      "aux_size",
-      [](Subscription & s) {
-        const auto * ch = s.core().channel();
-        return ch != nullptr ? ch->aux_size() : 0;
-      })
+    .def_prop_ro("slot_size", [](Subscription & s) { return s.core().slot_size(); })
+    .def_prop_ro("slot_count", [](Subscription & s) { return s.core().slot_count(); })
+    .def_prop_ro("aux_size", [](Subscription & s) { return s.core().aux_size(); })
     .def_prop_ro("refusal", [](Subscription & s) { return s.core().refusal(); })
     .def(
       "require_publisher_slots",

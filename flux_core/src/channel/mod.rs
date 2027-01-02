@@ -1524,6 +1524,11 @@ impl Channel {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn fence_timeout(&self) -> u64 {
+        self.fence.timeout_ns.load(Ordering::Relaxed)
+    }
+
     pub fn alloc(&self) -> Alloc {
         if self.sh.slot_only() {
             Alloc::Slot

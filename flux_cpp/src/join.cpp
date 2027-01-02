@@ -78,12 +78,12 @@ auto Join::attach(Subscription & sub) -> bool
   return sub.attach();
 }
 
-auto Join::channel(const Subscription & sub) -> const detail::Channel *
+auto Join::channel(const Subscription & sub) -> const flux_channel *
 {
   return sub.channel();
 }
 
-auto Join::watch(const Subscription & sub) -> const detail::Watch *
+auto Join::watch(const Subscription & sub) -> const flux_watch *
 {
   return sub.watch();
 }

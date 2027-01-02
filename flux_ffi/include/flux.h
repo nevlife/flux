@@ -5,7 +5,7 @@
  * unwind. One call at a time per channel: others get *_IN_USE; getters are unchecked, must not
  * overlap; a commit may, not another (all wait after _set_concurrent_publish). A struct with a
  * `size` first is read up to it. flux_watch_*, _open_watched, _stamp_offset*, _layout_register,
- * _arena_scope_*, flux_callback_*, flux_join_*, _frame_trace_channel, _refused_epoch: not stable. */
+ * _arena_scope_*, flux_callback_*, flux_join_*, flux_subscriber_*, _frame_trace_channel, _refused_epoch: not stable. */
 
 #ifndef FLUX_H
 #define FLUX_H
@@ -211,6 +211,9 @@ typedef struct flux_schemas flux_schemas;
 // A CUDA stream declared on channels; NULL where a function takes one means a host channel.
 typedef struct flux_stream flux_stream;
 
+// One thread attaches and takes; `_read_stats`, `_set_*` and `_release_mode` from any.
+typedef struct flux_subscriber flux_subscriber;
+
 typedef struct flux_topic_list flux_topic_list;
 
 // A subscription's hold on a signpost while it has no publisher.
@@ -400,6 +403,19 @@ typedef struct flux_topic_info {
   const struct flux_endpoint_info *endpoints;
   size_t endpoint_count;
 } flux_topic_info;
+
+typedef struct flux_subscriber_stats {
+  bool attached;
+  uint32_t attach_generation;
+  uint64_t lost;
+  uint64_t resizes;
+  uint32_t slot_size;
+  uint32_t slot_count;
+  uint32_t aux_size;
+  struct flux_refused refused;
+  uint64_t fence_failed;
+  struct flux_fence_wait fence_wait;
+} flux_subscriber_stats;
 
 #ifdef __cplusplus
 extern "C" {
@@ -841,6 +857,45 @@ flux_status flux_schema_with_data(const struct flux_schema *s,
 
 // Why this thread's last `flux_status` failure failed; valid until the next one.
 const char *flux_last_error(void);
+
+flux_status flux_subscriber_create(const char *signpost,
+                                   uint64_t fingerprint,
+                                   struct flux_qos q,
+                                   int32_t memory,
+                                   const struct flux_stream *stream,
+                                   void (*on_refusal)(void *ctx, const char *why),
+                                   void *ctx,
+                                   struct flux_subscriber **out);
+
+void flux_subscriber_free(struct flux_subscriber *s);
+
+flux_status flux_subscriber_attach(struct flux_subscriber *s);
+
+flux_status flux_subscriber_attach_served(struct flux_subscriber *s, bool *attached);
+
+flux_status flux_subscriber_take(struct flux_subscriber *s, bool served, struct flux_frame *out);
+
+flux_status flux_subscriber_take_blocking(struct flux_subscriber *s,
+                                          int64_t timeout_ns,
+                                          bool (*stop)(void *ctx),
+                                          void *ctx,
+                                          struct flux_frame *out);
+
+flux_status flux_subscriber_require_slots(struct flux_subscriber *s, uint32_t n);
+
+const struct flux_channel *flux_subscriber_channel(const struct flux_subscriber *s);
+
+const struct flux_watch *flux_subscriber_watch(const struct flux_subscriber *s);
+
+bool flux_subscriber_publisher_up(const struct flux_subscriber *s, bool probe);
+
+void flux_subscriber_read_stats(const struct flux_subscriber *s, struct flux_subscriber_stats *out);
+
+void flux_subscriber_set_fence_timeout(const struct flux_subscriber *s, uint64_t ns);
+
+flux_status flux_subscriber_set_release_mode(const struct flux_subscriber *s, int32_t mode);
+
+int32_t flux_subscriber_release_mode(const struct flux_subscriber *s);
 
 #ifdef __cplusplus
 }  // extern "C"

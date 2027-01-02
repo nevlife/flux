@@ -111,11 +111,11 @@ private:
   private:
     auto attach() -> bool override { return join_.attach(sub_); }
     auto deliver_one(const CallbackHook & hook) -> bool override { return join_.run(hook); }
-    [[nodiscard]] auto channel() const -> const detail::Channel * override
+    [[nodiscard]] auto channel() const -> const flux_channel * override
     {
       return join_.channel(sub_);
     }
-    [[nodiscard]] auto watch() const -> const detail::Watch * override { return join_.watch(sub_); }
+    [[nodiscard]] auto watch() const -> const flux_watch * override { return join_.watch(sub_); }
     [[nodiscard]] auto endpoint() const -> const void * override { return &sub_; }
     [[nodiscard]] auto timed() const -> bool override { return join_.by_key(); }
     [[nodiscard]] auto due() const -> std::int64_t override { return join_.sets_.due(); }
@@ -125,8 +125,8 @@ private:
   };
 
   static auto attach(Subscription & sub) -> bool;
-  static auto channel(const Subscription & sub) -> const detail::Channel *;
-  static auto watch(const Subscription & sub) -> const detail::Watch *;
+  static auto channel(const Subscription & sub) -> const flux_channel *;
+  static auto watch(const Subscription & sub) -> const flux_watch *;
   static auto take(Subscription & sub) -> Frame;
   [[nodiscard]] auto by_key() const noexcept -> bool { return static_cast<bool>(key_); }
   auto run(const CallbackHook & hook) -> bool;

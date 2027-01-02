@@ -12,6 +12,7 @@ mod manifest;
 mod schema;
 mod status;
 mod store;
+mod subscriber;
 
 pub use arena::*;
 pub use channel::*;
@@ -21,6 +22,7 @@ pub use join::*;
 pub use manifest::*;
 pub use schema::*;
 pub use status::*;
+pub use subscriber::*;
 
 // Raised on every change to the C ABI; the soname carries it (`build.rs`, `CMakeLists.txt`).
 pub const FLUX_ABI_VERSION: u32 = 8;

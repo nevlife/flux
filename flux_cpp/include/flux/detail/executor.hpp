@@ -38,10 +38,10 @@ public:
   // source of flux_cpp runs its callback through it (call_hooked).
   virtual auto deliver_one(const CallbackHook & hook) -> bool = 0;
   // Null until attached.
-  [[nodiscard]] virtual auto channel() const -> const Channel * = 0;
+  [[nodiscard]] virtual auto channel() const -> const flux_channel * = 0;
   // While channel() is null: the watch whose publisher ends the wait, armed by the last attach.
   // Without one, an unattached source is retried every 100 ms.
-  [[nodiscard]] virtual auto watch() const -> const Watch * { return nullptr; }
+  [[nodiscard]] virtual auto watch() const -> const flux_watch * { return nullptr; }
   // The endpoint flux_trace_endpoint_init named, for trace events.
   [[nodiscard]] virtual auto endpoint() const -> const void * { return nullptr; }
   // True when due() is to be asked; fixed before the source is added.
@@ -278,8 +278,7 @@ private:
   {
     auto * e = static_cast<Entry *>(ctx);
     try {
-      const Channel * ch = e->src->channel();
-      return ch ? ch->raw() : nullptr;
+      return e->src->channel();
     } catch (...) {
       e->st->error = std::current_exception();
       return nullptr;
@@ -289,8 +288,7 @@ private:
   {
     auto * e = static_cast<Entry *>(ctx);
     try {
-      const Watch * w = e->src->watch();
-      return w ? w->raw() : nullptr;
+      return e->src->watch();
     } catch (...) {
       e->st->error = std::current_exception();
       return nullptr;

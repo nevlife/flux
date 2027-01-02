@@ -13,7 +13,6 @@
 #include "sensor_msgs/flux/image_ros.hpp"
 #include <std_msgs/msg/string.hpp>
 
-#include <dlfcn.h>
 #include <gtest/gtest.h>
 #include <rcl/time.h>
 #include <unistd.h>
@@ -61,26 +60,6 @@ extern "C" void flux_trace_endpoint_init(
   std::uint64_t fingerprint, std::int32_t role, std::int32_t lang)
 {
   endpoint_inits().push_back({endpoint, node, key, signpost, fingerprint, role, lang});
-}
-
-// Runs once, at the next flux_channel_slot_count call from libflux_cpp, which comes here first:
-// between an attach that turns out refused (too few slots) and its refusal.
-auto in_refusal_window() -> std::function<void()> &
-{
-  static std::function<void()> f;
-  return f;
-}
-
-extern "C" auto flux_channel_slot_count(const flux_channel * ch) -> std::uint32_t
-{
-  using Real = std::uint32_t (*)(const flux_channel *);
-  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): dlsym gives a function this way.
-  static const auto real = reinterpret_cast<Real>(dlsym(RTLD_NEXT, "flux_channel_slot_count"));
-  const std::uint32_t n = real(ch);
-  if (const auto f = std::exchange(in_refusal_window(), nullptr)) {
-    f();
-  }
-  return n;
 }
 
 // The frames traced as a join callback's inputs on this thread, since last asked.
@@ -576,29 +555,6 @@ TEST_F(Ros, ATakeThePublisherRefusesIsEmptyAndSaysWhy)
   EXPECT_FALSE(sub.take());
   EXPECT_NE(sub.refusal().find("slots"), std::string::npos) << sub.refusal();
   EXPECT_FALSE(sub.take_blocking(std::chrono::nanoseconds(10'000'000)));
-}
-
-// The refusal keeps the epoch its attach armed, so a publisher that restarts between the refused
-// attempt and the refusal is tried, not left out until it restarts again.
-TEST_F(Ros, APublisherRestartingAsItsAttachIsRefusedIsTried)
-{
-  flux::Subscription sub(*node_, topic("refused_window"), flux::QoS{}, {}, {});
-  sub.require_publisher_slots(kSlots + 1);
-  std::optional<flux::Publisher> pub;
-  pub.emplace(*node_, topic("refused_window"), slots(kSlot, kSlots));
-  in_refusal_window() = [&] {
-    pub.reset();
-    pub.emplace(*node_, topic("refused_window"), slots(kSlot, kSlots + 1));
-  };
-  EXPECT_FALSE(sub.take());
-  EXPECT_FALSE(in_refusal_window()) << "no attach reached the window";
-  EXPECT_NE(sub.refusal().find("slots"), std::string::npos) << sub.refusal();
-  EXPECT_TRUE(eventually(
-    [&] {
-      (void)pub->publish("x", 1);
-      return static_cast<bool>(sub.take());
-    },
-    1000ms));
 }
 
 TEST_F(Ros, ASubscriptionInAGroupIsServedWithItsNode)

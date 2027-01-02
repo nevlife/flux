@@ -89,8 +89,8 @@ private:
     detail::call_hooked(hook, &f, 1, 0, callback);
     return true;
   }
-  [[nodiscard]] auto channel() const -> const detail::Channel * override { return sub_.channel(); }
-  [[nodiscard]] auto watch() const -> const detail::Watch * override { return sub_.sub_.watch(); }
+  [[nodiscard]] auto channel() const -> const flux_channel * override { return sub_.channel(); }
+  [[nodiscard]] auto watch() const -> const flux_watch * override { return sub_.sub_.watch(); }
   [[nodiscard]] auto endpoint() const -> const void * override { return sub_.endpoint(); }
 
   static auto covering(QoS qos, std::uint32_t queue) -> QoS

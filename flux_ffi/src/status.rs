@@ -62,6 +62,12 @@ pub(crate) fn in_use() -> flux_status {
     flux_status::FLUX_IN_USE
 }
 
+/// A call on a subscription its caller must not make: the text says which.
+pub(crate) fn misuse(m: flux_core::Misuse) -> flux_status {
+    set_last_error(CString::new(m.to_string()).unwrap_or_default());
+    flux_status::FLUX_IN_USE
+}
+
 // A call from a thread-exit destructor can come after this thread's storage is torn down.
 fn set_last_error(msg: CString) {
     let _ = LAST_ERROR.try_with(|l| *l.borrow_mut() = msg);

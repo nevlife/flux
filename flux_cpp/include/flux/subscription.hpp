@@ -57,9 +57,8 @@ public:
     const SubscriptionOptions & options, std::uint64_t fingerprint = kNoSchema);
 
   auto take() -> Frame { return sub_.take(); }
-  // With no publisher yet it also waits for one. A negative timeout waits forever. Empty once the
-  // node's context is shut down, as rclcpp::wait_for_message, and at once while max_borrow views
-  // are held.
+  // Waits for a publisher too; a negative timeout waits forever. Empty once the node's context is
+  // shut down, as rclcpp::wait_for_message, and at once while max_borrow views are held.
   auto take_blocking(std::chrono::nanoseconds timeout = std::chrono::nanoseconds(-1)) -> Frame;
 
   // Served by the executor serving `group` (null: default group), which it outlives. Not add()ed.
@@ -86,20 +85,10 @@ public:
   // The declared cudaStream_t, as each frame's; null on a host channel.
   [[nodiscard]] auto stream() const noexcept -> void * { return sub_.stream().native(); }
   // The attached publisher's slots: their size, count and aux bytes; 0 while not attached.
-  [[nodiscard]] auto slot_size() const noexcept -> std::uint32_t
-  {
-    return sub_.channel() != nullptr ? sub_.channel()->slot_size() : 0;
-  }
-  [[nodiscard]] auto slot_count() const noexcept -> std::uint32_t
-  {
-    return sub_.channel() != nullptr ? sub_.channel()->slot_count() : 0;
-  }
-  [[nodiscard]] auto aux_size() const noexcept -> std::uint32_t
-  {
-    return sub_.channel() != nullptr ? sub_.channel()->aux_size() : 0;
-  }
-  // Why the publisher refused this subscription's attach, empty when it did not. Takes are empty
-  // until the publisher restarts.
+  [[nodiscard]] auto slot_size() const noexcept -> std::uint32_t { return sub_.slot_size(); }
+  [[nodiscard]] auto slot_count() const noexcept -> std::uint32_t { return sub_.slot_count(); }
+  [[nodiscard]] auto aux_size() const noexcept -> std::uint32_t { return sub_.aux_size(); }
+  // Why the publisher refused this, empty when it did not; takes are empty until it restarts.
   [[nodiscard]] auto refusal() const noexcept -> const std::string & { return sub_.refusal(); }
   // Releases that could not wait for the stream, each holding its slot; as of the last take.
   [[nodiscard]] auto fence_failed() const noexcept -> std::uint64_t { return sub_.fence_failed(); }
@@ -117,8 +106,8 @@ private:
   // The executor's, through detail::Source: a take of one's own would split the frames.
   auto attach() -> bool override;
   auto deliver_one(const CallbackHook & hook) -> bool override;
-  [[nodiscard]] auto channel() const -> const detail::Channel * override { return sub_.channel(); }
-  [[nodiscard]] auto watch() const -> const detail::Watch * override { return sub_.watch(); }
+  [[nodiscard]] auto channel() const -> const flux_channel * override { return sub_.channel(); }
+  [[nodiscard]] auto watch() const -> const flux_watch * override { return sub_.watch(); }
   [[nodiscard]] auto endpoint() const -> const void * override { return this; }
 
   template <class Adapter>

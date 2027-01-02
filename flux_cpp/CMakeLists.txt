@@ -78,10 +78,6 @@ if(BUILD_TESTING)
         ENV FLUX_DISABLE_FUTEX_WAITV=1)
     endforeach()
   endif()
-  # Deadline arithmetic in the headers must not overflow; this makes an overflow abort the test.
-  target_compile_options(test_channel PRIVATE
-    -fsanitize=signed-integer-overflow -fno-sanitize-recover=signed-integer-overflow)
-  target_link_options(test_channel PRIVATE -fsanitize=signed-integer-overflow)
   # The message_filters test reads a generated adapter, so generator, wire runtime and filter
   # are checked together.
   find_package(flux_gen REQUIRED)

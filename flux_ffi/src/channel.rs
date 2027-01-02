@@ -37,7 +37,7 @@ pub const FLUX_MEMORY_PRECOMMIT: i32 = 1;
 /// Payload pages locked in RAM; PRECOMMIT only reserves them when made.
 pub const FLUX_MEMORY_LOCK: i32 = 2;
 
-fn memory_of(m: i32) -> flux_core::Result<MemoryPolicy> {
+pub(crate) fn memory_of(m: i32) -> flux_core::Result<MemoryPolicy> {
     match m {
         FLUX_MEMORY_DEFAULT => Ok(MemoryPolicy::default()),
         FLUX_MEMORY_PRECOMMIT => Ok(MemoryPolicy {
@@ -82,6 +82,31 @@ pub struct flux_fence_wait {
     pub release_ns: u64,
     pub release_waits: u64,
     pub release_max_ns: u64,
+}
+
+impl From<flux_core::Refused> for flux_refused {
+    fn from(r: flux_core::Refused) -> Self {
+        flux_refused {
+            max_borrow: r.max_borrow,
+            no_reader: r.no_reader,
+            contended: r.contended,
+            bad_frame: r.bad_frame,
+            fence: r.fence,
+        }
+    }
+}
+
+impl From<flux_core::gpu::FenceWait> for flux_fence_wait {
+    fn from(w: flux_core::gpu::FenceWait) -> Self {
+        flux_fence_wait {
+            commit_ns: w.commit_ns,
+            commit_waits: w.commit_waits,
+            commit_max_ns: w.commit_max_ns,
+            release_ns: w.release_ns,
+            release_waits: w.release_waits,
+            release_max_ns: w.release_max_ns,
+        }
+    }
 }
 
 /// Same bytes as the frame header in shared memory; `dtype` is a `FLUX_DTYPE_*`.
@@ -286,7 +311,7 @@ pub(crate) unsafe fn watch_ref<'a>(p: *const flux_watch) -> &'a PublisherWatch {
     unsafe { &(*p).w }
 }
 
-unsafe fn view<'a>(p: *mut flux_frame) -> &'a mut Stored<Frame> {
+pub(crate) unsafe fn view<'a>(p: *mut flux_frame) -> &'a mut Stored<Frame> {
     // SAFETY: flux_frame is sized and aligned for Stored<Frame> (asserted above).
     unsafe { stored(p) }
 }
@@ -347,14 +372,42 @@ pub(crate) unsafe fn bytes<'a>(data: *const u8, len: usize) -> &'a [u8] {
     unsafe { std::slice::from_raw_parts(data, len) }
 }
 
+impl flux_channel {
+    fn new(ch: Channel) -> flux_channel {
+        flux_channel {
+            ch: UnsafeCell::new(ch),
+            busy: AtomicBool::new(false),
+            wait: AtomicBool::new(false),
+            turn: PiMutex::new(()),
+            born: flux_core::fork_generation(),
+        }
+    }
+}
+
 fn boxed(ch: Channel) -> *mut flux_channel {
-    Box::into_raw(Box::new(flux_channel {
-        ch: UnsafeCell::new(ch),
-        busy: AtomicBool::new(false),
-        wait: AtomicBool::new(false),
-        turn: PiMutex::new(()),
-        born: flux_core::fork_generation(),
-    }))
+    Box::into_raw(Box::new(flux_channel::new(ch)))
+}
+
+/// A `flux_subscriber`'s channel, in the form its callers and an executor are handed it.
+pub(crate) struct Attached(pub(crate) Box<flux_channel>);
+
+impl From<Channel> for Attached {
+    fn from(ch: Channel) -> Self {
+        Attached(Box::new(flux_channel::new(ch)))
+    }
+}
+
+impl AsRef<Channel> for Attached {
+    fn as_ref(&self) -> &Channel {
+        // SAFETY: as chan_ref: readers race a holder only on the counters.
+        unsafe { &*self.0.ch.get() }
+    }
+}
+
+impl AsMut<Channel> for Attached {
+    fn as_mut(&mut self) -> &mut Channel {
+        self.0.ch.get_mut()
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -635,6 +688,18 @@ pub struct flux_watch {
     w: PublisherWatch,
 }
 
+// watch_raw hands out the field as the handle.
+const _: () = {
+    assert!(offset_of!(flux_watch, w) == 0);
+    assert!(size_of::<flux_watch>() == size_of::<PublisherWatch>());
+    assert!(align_of::<flux_watch>() == align_of::<PublisherWatch>());
+};
+
+/// A watch a `flux_subscriber` holds, as a handle on it.
+pub(crate) fn watch_raw(w: &PublisherWatch) -> *const flux_watch {
+    std::ptr::from_ref(w).cast::<flux_watch>()
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_watch_open(
     name: *const c_char,
@@ -726,7 +791,7 @@ pub extern "C" fn flux_qos_default() -> flux_qos {
     qos_to_c(QoS::default())
 }
 
-fn qos_of(q: flux_qos) -> flux_core::Result<QoS> {
+pub(crate) fn qos_of(q: flux_qos) -> flux_core::Result<QoS> {
     QoS::new(q.depth)
         .and_then(|x| x.max_borrow(q.max_borrow))
         .map(|x| x.transient_local(q.replay))
@@ -988,7 +1053,7 @@ pub unsafe extern "C" fn flux_loan_valid(l: *const flux_loan) -> bool {
     unsafe { &*l.cast::<LoanCell>() }.slot.get().is_some()
 }
 
-fn taken(slot: &mut Stored<Frame>, v: Option<Frame>) -> flux_status {
+pub(crate) fn taken(slot: &mut Stored<Frame>, v: Option<Frame>) -> flux_status {
     slot.put(v);
     if slot.get().is_some() {
         flux_status::FLUX_OK
@@ -1190,14 +1255,7 @@ pub unsafe extern "C" fn flux_channel_qos(ch: *const flux_channel) -> flux_qos {
 pub unsafe extern "C" fn flux_channel_refused(ch: *const flux_channel) -> flux_refused {
     // SAFETY: valid handle.
     let ch = unsafe { peek(ch) };
-    let r = ch.refused();
-    flux_refused {
-        max_borrow: r.max_borrow,
-        no_reader: r.no_reader,
-        contended: r.contended,
-        bad_frame: r.bad_frame,
-        fence: r.fence,
-    }
+    (*ch.refused()).into()
 }
 
 /// Commits and releases that could not wait for the stream; each holds its slot (see `flux_channel_set_fence_timeout`).
@@ -1210,15 +1268,7 @@ pub unsafe extern "C" fn flux_channel_fence_failed(ch: *const flux_channel) -> u
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_channel_fence_wait(ch: *const flux_channel) -> flux_fence_wait {
     // SAFETY: valid handle.
-    let w = unsafe { peek(ch) }.fence_wait();
-    flux_fence_wait {
-        commit_ns: w.commit_ns,
-        commit_waits: w.commit_waits,
-        commit_max_ns: w.commit_max_ns,
-        release_ns: w.release_ns,
-        release_waits: w.release_waits,
-        release_max_ns: w.release_max_ns,
-    }
+    unsafe { peek(ch) }.fence_wait().into()
 }
 
 /// 0 = no bound (default). One that runs out is a failed fence until its work is done.
@@ -1274,18 +1324,20 @@ pub unsafe extern "C" fn flux_channel_set_release_mode(
     ch: *const flux_channel,
     mode: i32,
 ) -> flux_status {
-    let mode = match mode {
-        FLUX_RELEASE_WAIT => ReleaseMode::Wait,
-        FLUX_RELEASE_DEFERRED => ReleaseMode::Deferred,
-        _ => {
-            return status(Err(Error::InvalidArgument(format!(
-                "release mode {mode} is neither FLUX_RELEASE_WAIT nor FLUX_RELEASE_DEFERRED"
-            ))));
-        }
-    };
-    // SAFETY: valid handle.
-    unsafe { peek(ch) }.set_release_mode(mode);
-    flux_status::FLUX_OK
+    status(release_mode_of(mode).map(|mode| {
+        // SAFETY: valid handle.
+        unsafe { peek(ch) }.set_release_mode(mode);
+    }))
+}
+
+pub(crate) fn release_mode_of(mode: i32) -> flux_core::Result<ReleaseMode> {
+    match mode {
+        FLUX_RELEASE_WAIT => Ok(ReleaseMode::Wait),
+        FLUX_RELEASE_DEFERRED => Ok(ReleaseMode::Deferred),
+        _ => Err(Error::InvalidArgument(format!(
+            "release mode {mode} is neither FLUX_RELEASE_WAIT nor FLUX_RELEASE_DEFERRED"
+        ))),
+    }
 }
 
 pub const FLUX_ALLOC_ARENA: i32 = 0;

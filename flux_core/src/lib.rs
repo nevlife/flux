@@ -20,6 +20,7 @@ mod segment;
 mod sizing;
 #[cfg(test)]
 mod storm;
+mod subscriber;
 mod sys;
 pub mod trace;
 
@@ -50,6 +51,7 @@ pub use sizing::{
     START_SLOTS, UNTYPED_SLOT_SIZE, max_slots, plan, slot_count, slot_size, start_slots,
     typed_slot_size,
 };
+pub use subscriber::{Misuse, Subscriber, SubscriberShared, SubscriberStats, Taker, Turn};
 pub use sys::{PiGuard, PiMutex};
 
 /// Changes in every forked child: what was made under another value is the parent's.
