@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64};
 
 pub const MAGIC: u32 = 0x464C_5832; // 'FLX2'
 pub const SIGNPOST_MAGIC: u32 = 0x464C_5350; // 'FLSP'
-pub const LAYOUT_VERSION: u32 = 12;
+pub const LAYOUT_VERSION: u32 = 13;
 pub const CACHE_LINE: usize = 64;
 // One page, so a subscriber can drop the payload to read-only while the headers it writes stay
 // writable. Fixed rather than read from the kernel: the layout must match across processes.
@@ -163,6 +163,52 @@ impl FrameMeta {
     }
 }
 
+/// An arena block a frame owns: its position (`arena::HEAP_POS`, `GPU_POS`) and length.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BlockRef {
+    pub pos: u64,
+    pub len: u64,
+}
+
+/// Blocks a slot header lists itself; a frame with more keeps its list in the arena, which costs
+/// the commit an allocation. A `PointCloud2` of n fields has n + 2, and lidar drivers send up to 10.
+pub const INLINE_BLOCKS: usize = 12;
+/// `FrameBlocks::arenas`: blocks, or the list, in the publisher's host arena.
+pub const IN_HOST_ARENA: u32 = 1;
+/// `FrameBlocks::arenas`: blocks in its GPU arena.
+pub const IN_GPU_ARENA: u32 = 2;
+
+/// The arena blocks of a frame. All 0 for a frame without one.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameBlocks {
+    /// The arenas they are in, named by the control header.
+    pub arenas: u32,
+    pub count: u32,
+    /// The GPU arena's chunks when the frame was committed: its blocks are inside them.
+    pub gpu_chunks: u32,
+    pub(crate) _reserved: u32,
+    /// Position of the list of a frame with more than `INLINE_BLOCKS`; else 0, and it is `list`.
+    pub list_pos: u64,
+    pub list: [BlockRef; INLINE_BLOCKS],
+}
+
+pub const ARENA_NAME_BYTES: usize = 40;
+pub const GPU_ARENA_BYTES: usize = 64;
+
+/// The arenas a publisher's frames have blocks in: one host arena per process, one GPU arena per
+/// channel. Each is written once, before the first frame that uses it is committed, and read only
+/// for a frame whose `FrameBlocks::arenas` says so.
+#[repr(C)]
+pub struct ArenaNames {
+    /// The host arena's file name, NUL-terminated.
+    pub(crate) host: UnsafeCell<[u8; ARENA_NAME_BYTES]>,
+    _reserved: [u8; 24],
+    /// `gpu::arena::GpuFrame::encode`.
+    pub(crate) gpu: UnsafeCell<[u8; GPU_ARENA_BYTES]>,
+}
+
 /// Followed in the segment by `max_subscribers` reader counters, sixteen to a cache line: a claim
 /// reads the counters below `readers_high`, and packed they span fewer lines. Measured with three
 /// subscribers, one line per subscriber gained nothing at 1 kHz and lowered the publish rate of a
@@ -172,10 +218,11 @@ pub struct SlotHeader {
     /// The frame's ticket, `TICKET_EMPTY`, or `TICKET_CLAIMED` while the publisher owns the
     /// slot. The publisher alone writes it; the rest of the header is written only while claimed.
     pub commit_ticket: AtomicU64,
-    pub(crate) meta: UnsafeCell<FrameMeta>,
     /// `CLOCK_MONOTONIC` at commit.
     pub publish_ns: AtomicU64,
-    _reserved: [u8; 32],
+    pub(crate) meta: UnsafeCell<FrameMeta>,
+    pub(crate) blocks: UnsafeCell<FrameBlocks>,
+    _reserved: [u8; 8],
 }
 
 #[repr(C, align(64))]
@@ -219,6 +266,7 @@ pub struct ControlHeader {
     /// executor.
     pub waiters: AtomicI32,
     _reserved3: [u8; 60],
+    pub arenas: ArenaNames,
 }
 
 const NOTE: [u8; 32] = *b"hello world!\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
@@ -254,6 +302,11 @@ impl ControlHeader {
             note: NOTE,
             waiters: AtomicI32::new(0),
             _reserved3: [0; 60],
+            arenas: ArenaNames {
+                host: UnsafeCell::new([0; ARENA_NAME_BYTES]),
+                _reserved: [0; 24],
+                gpu: UnsafeCell::new([0; GPU_ARENA_BYTES]),
+            },
         }
     }
 }
@@ -465,13 +518,19 @@ const _: () = {
     assert!(offset_of!(FrameMeta, itemsize) == 4);
     assert!(MAX_AUX_SIZE < u16::MAX as u32);
 
-    assert!(size_of::<SlotHeader>() == 128);
+    assert!(size_of::<BlockRef>() == 16);
+    assert!(size_of::<FrameBlocks>() == 216);
+    assert!(offset_of!(FrameBlocks, list_pos) == 16);
+    assert!(offset_of!(FrameBlocks, list) == 24);
+
+    assert!(size_of::<SlotHeader>() == 320);
     assert!(align_of::<SlotHeader>() == CACHE_LINE);
     assert!(offset_of!(SlotHeader, commit_ticket) == 0);
-    assert!(offset_of!(SlotHeader, meta) == 8);
-    assert!(offset_of!(SlotHeader, publish_ns) == 88);
+    assert!(offset_of!(SlotHeader, publish_ns) == 8);
+    assert!(offset_of!(SlotHeader, meta) == 16);
+    assert!(offset_of!(SlotHeader, blocks) == 96);
 
-    assert!(size_of::<ControlHeader>() == 192);
+    assert!(size_of::<ControlHeader>() == 320);
     assert!(align_of::<ControlHeader>() == CACHE_LINE);
     assert!(offset_of!(ControlHeader, init_state) == 0);
     assert!(offset_of!(ControlHeader, magic) == 4);
@@ -490,6 +549,8 @@ const _: () = {
     assert!(offset_of!(ControlHeader, image_height) == 92);
     assert!(offset_of!(ControlHeader, note) == 96);
     assert!(offset_of!(ControlHeader, waiters) == 128);
+    assert!(offset_of!(ControlHeader, arenas) == 192);
+    assert!(offset_of!(ArenaNames, gpu) == 64);
 
     assert!(size_of::<Signpost>() == CACHE_LINE);
     assert!(offset_of!(Signpost, init_state) == 0);

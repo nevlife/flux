@@ -74,7 +74,7 @@ def write_bag(path, topic, n, step_ns, nbytes=16, ros_topic=None, ros_n=None):
                 id=1, name=ros_topic, type="std_msgs/msg/Int32", serialization_format="cdr"
             )
         )
-    f = FluxFrame(format_version=1)
+    f = FluxFrame(format_version=2)
     f.flux_topic = topic
     f.fingerprint = FINGERPRINT
     f.codec = "raw"

@@ -18,7 +18,9 @@ use crate::gpu::arena::{GpuArena, GpuArenaImport, gpu_arena};
 use crate::gpu::{
     self, DevicePayload, FenceStats, Fenced, Late, Route, Seam, SlotRegistrations, Stream, ledger,
 };
-use crate::layout::{FrameMeta, SlotHeader, TICKET_CLAIMED, TICKET_EMPTY, reader_lock_byte};
+use crate::layout::{
+    BlockRef, FrameMeta, SlotHeader, TICKET_CLAIMED, TICKET_EMPTY, reader_lock_byte,
+};
 use crate::reader::ReaderLease;
 use crate::segment::{ControlArea, Segment};
 use crate::sys::{self, PiMutex};
@@ -186,26 +188,24 @@ impl SlotCopy {
 
 /// Arena memory a frame owns. Each host block has its arena offset and length.
 pub enum Owned {
-    Block(u64, u32),
+    Block(u64, u64),
     /// Memory a binding allocated in the arena and keeps alive until `release(ctx)`.
-    Adopted(unsafe extern "C" fn(*mut c_void), *mut c_void, u64, u32),
+    Adopted(unsafe extern "C" fn(*mut c_void), *mut c_void, u64, u64),
     /// A block of the GPU arena: its offset and length.
-    Gpu(&'static GpuArena, u64, u32),
+    Gpu(&'static GpuArena, u64, u64),
 }
 
 impl Owned {
-    /// The block's trailer entry: its descriptor offset and length. Blocks start on a `UNIT`
-    /// boundary, so every one has a descriptor offset.
-    pub(super) fn entry(&self) -> [u8; arena::BLOCK_BYTES] {
+    /// The block's entry in its frame's list.
+    pub(super) fn entry(&self) -> BlockRef {
         let (base, off, len) = match *self {
             Owned::Block(off, len) | Owned::Adopted(_, _, off, len) => (arena::HEAP_POS, off, len),
             Owned::Gpu(_, off, len) => (arena::GPU_POS, off, len),
         };
-        let mut e = [0u8; arena::BLOCK_BYTES];
-        let wire = arena::wire(base + off).unwrap_or_default();
-        e[..4].copy_from_slice(&wire.to_le_bytes());
-        e[4..].copy_from_slice(&len.to_le_bytes());
-        e
+        BlockRef {
+            pos: base + off,
+            len,
+        }
     }
 }
 
@@ -311,7 +311,7 @@ impl ChannelShared {
         }
     }
 
-    /// The frame `ticket` in `slot` with its GPU blocks (from `list`, the trailer's) copied from
+    /// The frame `ticket` in `slot` with its GPU blocks (from `list`, the frame's) copied from
     /// `m` to this subscriber's pinned memory, once per frame. The view's borrow keeps the
     /// publisher from freeing the blocks meanwhile. None when the list names bytes `m` has not
     /// imported, or the driver refused.
@@ -430,14 +430,17 @@ impl ChannelShared {
             c.ticket = 0;
             c.blocks.clear();
             let mut total = 0usize;
-            for (off, len) in arena::entries_in(list, src.from, src.to, src.size)? {
+            for e in arena::entries_in(list, src.from, src.to, src.size) {
+                let (off, len) = e?;
                 c.blocks.push(GpuBlock {
                     off,
                     len,
                     host: std::ptr::null(),
                     device: 0,
                 });
-                total = total.next_multiple_of(COPY_ALIGN) + usize::try_from(len).ok()?;
+                total = total
+                    .checked_next_multiple_of(COPY_ALIGN)?
+                    .checked_add(usize::try_from(len).ok()?)?;
             }
             c.reserve(total, make)?;
             let mut place = 0usize;
@@ -485,7 +488,6 @@ impl ChannelShared {
             return None;
         }
         let size = m.bytes().len();
-        let entries = || arena::entries_in(list, arena::HEAP_POS, arena::GPU_POS, size);
         let held = |copies: &mut Vec<SlotCopy>| {
             if copies.is_empty() {
                 copies.resize_with(self.seg.layout().slot_count as usize, SlotCopy::default);
@@ -500,7 +502,11 @@ impl ChannelShared {
         if let Some(h) = held(&mut self.copies.lock()) {
             return Some(h);
         }
-        let end = entries()?
+        // Read once: the addresses handed out are of the blocks the registration was made for.
+        let blocks: Vec<_> = arena::entries_in(list, arena::HEAP_POS, arena::GPU_POS, size)
+            .collect::<Option<_>>()?;
+        let end = blocks
+            .iter()
             .map(|(off, len)| off - arena::HEAP_POS + len)
             .max();
         let base = m.device_reach(usize::try_from(end.unwrap_or(0)).ok()?, g.stream.device());
@@ -514,7 +520,7 @@ impl ChannelShared {
         let c = copies.get_mut(slot as usize)?;
         c.ticket = 0;
         c.blocks.clear();
-        for (off, len) in entries()? {
+        for (off, len) in blocks {
             c.blocks.push(GpuBlock {
                 off,
                 len,
@@ -542,6 +548,26 @@ impl ChannelShared {
                 .inspect_err(|e| eprintln!("flux: no GPU arena, so device fields are refused: {e}"))
                 .ok()
         })
+    }
+
+    /// Names the host arena in the control header, once: before the commit of the first frame with
+    /// a block there, whose ticket a subscriber reads first. Under `owned`, as `name_gpu_arena`.
+    pub(super) fn name_host_arena(&self, a: &arena::Arena) {
+        let at = self.seg.ctrl().arenas.host.get();
+        // SAFETY: only this publisher writes it, under `owned`.
+        if unsafe { (*at)[0] } == 0 {
+            // SAFETY: as above, and no subscriber reads it before a frame says it is there.
+            unsafe { at.write(a.key()) };
+        }
+    }
+
+    pub(super) fn name_gpu_arena(&self, g: &GpuArena) {
+        let at = self.seg.ctrl().arenas.gpu.get();
+        // SAFETY: only this publisher writes it, under `owned`.
+        if unsafe { *at }.iter().all(|&b| b == 0) {
+            // SAFETY: as `name_host_arena`'s.
+            unsafe { at.write(g.frame().encode()) };
+        }
     }
 
     pub(super) fn own(&self, slot: u32, o: Owned) {
@@ -646,6 +672,11 @@ impl ChannelShared {
             _ => return,
         };
         self.owned_slots.fetch_sub(1, Ordering::Relaxed);
+        // The next frame here may own none. Only a slot that owns blocks has any listed.
+        // SAFETY: the claim makes this the only access to the slot's header fields.
+        let listed = unsafe { &mut *self.seg.slot(slot).blocks.get() };
+        listed.arenas = 0;
+        listed.count = 0;
         free_all(&mut list);
         // Back with its capacity, so the slot's next frame records its blocks without allocating.
         // Nothing owns this slot meanwhile: its claim is this call's.

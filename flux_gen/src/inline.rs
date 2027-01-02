@@ -9,7 +9,10 @@
 use crate::cdr::Unreadable;
 use crate::flatten::LeafKind;
 use crate::layout::{Block, DESC_ALIGN, DESC_SIZE, Layout};
-use crate::wire::{GPU_POS, HEAP_POS};
+use crate::wire::{GPU_POS, HEAP_POS, desc, read_desc};
+
+/// What a slot can be, in whole pages, and so a played frame.
+const MAX_FRAME: usize = u32::MAX as usize & !4095;
 
 struct Inline<'a> {
     heap: &'a [u8],
@@ -29,11 +32,6 @@ impl<'a> Inline<'a> {
         ))
     }
 
-    fn u32_at(&self, off: usize) -> Result<u32, Unreadable> {
-        let b = self.out.get(off..off + 4).ok_or_else(|| self.bad())?;
-        Ok(u32::from_ne_bytes(b.try_into().map_err(|_| self.bad())?))
-    }
-
     /// The descriptor at `off` pointing at its `esize`-byte elements in the frame, after copying
     /// them out of the arena when they are there; their position and count.
     fn relocate(
@@ -42,9 +40,8 @@ impl<'a> Inline<'a> {
         esize: usize,
         align: usize,
     ) -> Result<(usize, usize), Unreadable> {
-        let wire = self.u32_at(off)?;
-        let n = self.u32_at(off + 4)? as usize;
-        let pos = crate::wire::position(wire);
+        let d = self.out.get(off..).and_then(|b| b.first_chunk());
+        let (pos, n) = d.and_then(|d| read_desc(*d)).ok_or_else(|| self.bad())?;
         let bytes = n.checked_mul(esize).ok_or_else(|| self.bad())?;
         if pos < HEAP_POS {
             let fits =
@@ -55,7 +52,11 @@ impl<'a> Inline<'a> {
             self.gpu_bytes(pos, bytes, align)?
         } else {
             let at = pos - HEAP_POS;
-            if !at.is_multiple_of(align) || at > self.heap.len() || bytes > self.heap.len() - at {
+            if self.heap.is_empty()
+                || !at.is_multiple_of(align)
+                || at > self.heap.len()
+                || bytes > self.heap.len() - at
+            {
                 return Err(self.bad());
             }
             &self.heap[at..at + bytes]
@@ -69,10 +70,10 @@ impl<'a> Inline<'a> {
         let to = self.out.len().next_multiple_of(align.max(1));
         let end = to
             .checked_add(bytes)
-            .filter(|&e| e < HEAP_POS)
+            .filter(|&e| e <= MAX_FRAME)
             .ok_or_else(|| {
                 Unreadable(format!(
-                    "flux: {}: the frame with its arena fields passes 2 GiB",
+                    "flux: {}: the frame with its arena fields passes 4 GiB",
                     self.type_name
                 ))
             })?;
@@ -80,7 +81,7 @@ impl<'a> Inline<'a> {
         self.out.extend_from_slice(src);
         debug_assert_eq!(self.out.len(), end);
         #[allow(clippy::cast_possible_truncation)]
-        self.out[off..off + 4].copy_from_slice(&(to as u32).to_ne_bytes());
+        self.out[off..off + DESC_SIZE].copy_from_slice(&desc(to, n as u32));
         Ok((to, n))
     }
 
@@ -135,9 +136,9 @@ impl<'a> Inline<'a> {
     }
 }
 
-/// `body`, a frame without its arena trailers, with every field in `heap` (its arena) and in
+/// `body`, a frame, with every field in `heap` (its arena) and in
 /// `gpu` (host copies of GPU arena blocks, each at its position) copied in. Fails for a frame
-/// that does not match the schema, names GPU memory with no copy here, or would pass 2 GiB.
+/// that does not match the schema, names GPU memory with no copy here, or would pass 4 GiB.
 pub fn inline_arena(
     layout: &Layout,
     body: &[u8],
@@ -208,20 +209,19 @@ pub fn with_data(layout: &Layout, aux: &[u8], data: &[u8]) -> Result<Vec<u8>, Un
         .iter()
         .find(|p| p.kind() == LeafKind::Column && p.name() == "data")
         .ok_or_else(bad)?;
-    if aux.len() < layout.root.stride || p.offset + 8 > aux.len() {
+    if aux.len() < layout.root.stride || p.offset + DESC_SIZE > aux.len() {
         return Err(bad());
     }
     let mut out = aux.to_vec();
     let at = out.len().next_multiple_of(8);
-    if at.checked_add(data.len()).is_none_or(|e| e >= HEAP_POS) {
+    if at.checked_add(data.len()).is_none_or(|e| e > MAX_FRAME) {
         return Err(bad());
     }
     out.resize(at, 0);
     out.extend_from_slice(data);
     #[allow(clippy::cast_possible_truncation)]
     {
-        out[p.offset..p.offset + 4].copy_from_slice(&(at as u32).to_ne_bytes());
-        out[p.offset + 4..p.offset + 8].copy_from_slice(&(data.len() as u32).to_ne_bytes());
+        out[p.offset..p.offset + DESC_SIZE].copy_from_slice(&desc(at, data.len() as u32));
     }
     if crate::cdr::cdr_size(layout, &out).is_err() {
         return Err(bad());

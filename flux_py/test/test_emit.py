@@ -323,7 +323,7 @@ def test_py_bridge_raises_on_a_fixed_length_mismatch(built):
             buf = bytearray(8192)
             w = Writer(buf, m.SCALAR_BYTES__)
             w.put_strs(0, ["x"] * n_names)
-            pair_at = w.alloc_elems(8, n_pair, m.PairElem.STRIDE__, m.PairElem.ALIGN__)
+            pair_at = w.alloc_elems(12, n_pair, m.PairElem.STRIDE__, m.PairElem.ALIGN__)
             for i in range(n_pair):
                 e = m.PairElemBuilder(w, pair_at + i * m.PairElem.STRIDE__)
                 e.alloc__shape(1)[:] = [1]
@@ -821,7 +821,7 @@ def test_cpp_bridge_refuses_a_descriptor_that_runs_past_the_frame(tmp_path):
         "  PointCloud2::Builder b(buf, sizeof(buf));\n"
         "  sensor_msgs::flux_msg::msg_to_frame(pc, b);\n"
         f"  const std::uint32_t bad = {_BAD_FIELDS_LEN};\n"
-        f"  std::memcpy(buf + {_fields_desc_offset(cpp)} + 4, &bad, sizeof(bad));\n"
+        f"  std::memcpy(buf + {_fields_desc_offset(cpp)} + 8, &bad, sizeof(bad));\n"
         "  PointCloud2::View v(buf, b.size__());\n"
         '  std::printf("%zu\\n", v.fields__size());\n'
         '  std::printf("%d\\n", v.ok__() ? 1 : 0);\n'
@@ -881,7 +881,7 @@ def test_py_bridge_refuses_a_slot_too_small_and_a_descriptor_past_the_frame(tmp_
         buf = bytearray(4096)
         b = pc2_ros.Builder(buf)
         pc2_ros.msg_to_frame(pc, b)
-        at = _fields_desc_offset(cpp) + 4
+        at = _fields_desc_offset(cpp) + 8
         buf[at : at + 4] = _BAD_FIELDS_LEN.to_bytes(4, "little")
         with pytest.raises(WireError):
             pc2_ros.frame_to_msg(pc2_ros.View(memoryview(buf)[: b.size__]))
@@ -911,11 +911,11 @@ def test_py_bridge_refuses_a_frame_that_reads_the_same_bytes_twice(tmp_path):
         pc2_ros.msg_to_frame(pc, b)
         frame = memoryview(buf)[: b.size__]
         at = _fields_desc_offset(cpp)
-        elems = int.from_bytes(buf[at : at + 4], "little")
+        elems = int.from_bytes(buf[at : at + 8], "little")
         stride = pc2_ros.View(frame).fields[0].STRIDE__
         last = elems + (n - 1) * stride  # each element starts with its name's descriptor
         for i in range(n - 1):
-            buf[elems + i * stride : elems + i * stride + 8] = buf[last : last + 8]
+            buf[elems + i * stride : elems + i * stride + 12] = buf[last : last + 12]
         with pytest.raises(WireError, match="reads the same bytes twice"):
             pc2_ros.frame_to_msg(pc2_ros.View(frame))
     finally:
@@ -1129,15 +1129,15 @@ def test_cpp_builder_refuses_to_commit_after_a_failed_write(built, tmp_path):
     cpp_root, _ = built
     src, exe = tmp_path / "too_large.cpp", tmp_path / "too_large"
     src.write_text(
-        '#include "test/flux/point_cloud.hpp"\n'
+        '#include "test/flux/labeled.hpp"\n'
         '#include "flux/channel.hpp"\n'
         "#include <cstdio>\n"
+        "#include <string>\n"
         "int main()\n"
         "{\n"
         "  flux::detail::Channel ch(64, 2);\n"
-        "  auto b = test::flux_msg::PointCloud::build__(ch);\n"
-        "  b.set__width(3);\n"
-        "  b.alloc__x(1000);\n"
+        "  auto b = test::flux_msg::Labeled::build__(ch);\n"
+        "  b.set__label(std::string(1000, 'a'));\n"
         '  std::printf("%d\\n", b.ok__() ? 1 : 0);\n'
         '  std::printf("%d\\n", b.commit__() == flux::Published::TooLarge ? 1 : 0);\n'
         '  std::printf("%d\\n", static_cast<bool>(ch.take()) ? 1 : 0);\n'

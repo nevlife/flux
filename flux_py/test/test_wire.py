@@ -22,9 +22,9 @@ def test_a_dtype_a_frame_cannot_hold_is_refused():
 
 def test_a_zero_stride_or_align_is_refused():
     buf = bytearray(64)
-    struct.pack_into("<II", buf, 0, 8, 2)
+    struct.pack_into("<QI", buf, 0, 12, 2)
     r = wire.Reader(buf)
-    w = wire.Writer(bytearray(64), 8)
+    w = wire.Writer(bytearray(64), 12)
     for stride, align in ((0, 1), (8, 0)):
         with pytest.raises(ValueError):
             r.elems(0, stride, align)
@@ -45,13 +45,13 @@ def test_a_dtype_named_at_run_time_is_not_kept():
 
 def test_a_string_field_takes_only_str_as_in_rclpy():
     for bad in (b"ab", bytearray(b"ab"), memoryview(b"ab"), np.arange(3, dtype=np.uint8)):
-        w = wire.Writer(bytearray(256), 16)
+        w = wire.Writer(bytearray(256), 24)
         with pytest.raises(TypeError):
             w.put_str(0, bad)
         with pytest.raises(TypeError):
-            w.put_strs(8, ["a", bad])
+            w.put_strs(12, ["a", bad])
     with pytest.raises(TypeError):
-        wire.Writer(bytearray(256), 16).put_strs(8, "ab")
+        wire.Writer(bytearray(256), 24).put_strs(12, "ab")
     with pytest.raises(UnicodeEncodeError):
         wire.Writer(bytearray(256), 16).put_str(0, "\ud800")
 
@@ -89,12 +89,12 @@ def test_a_write_that_raises_latches_bad():
         lambda w: w.put(0, np.uint32, None),
         lambda w: w.put(0, np.float32, "x"),
         lambda w: w.put_str(0, None),
-        lambda w: w.put_strs(8, ["a", "b", "c"], 2),
-        lambda w: w.put_strs(8, (s for s in ["a", 1])),
-        lambda w: w.alloc(8, -1, np.float32),
-        lambda w: w.alloc_elems(8, "2", 8, 8),
+        lambda w: w.put_strs(12, ["a", "b", "c"], 2),
+        lambda w: w.put_strs(12, (s for s in ["a", 1])),
+        lambda w: w.alloc(12, -1, np.float32),
+        lambda w: w.alloc_elems(12, "2", 8, 8),
     ):
-        w = wire.Writer(bytearray(256), 16)
+        w = wire.Writer(bytearray(256), 24)
         with pytest.raises((TypeError, ValueError, OverflowError)):
             put(w)
         assert w.bad
@@ -102,22 +102,22 @@ def test_a_write_that_raises_latches_bad():
 
 def test_a_string_ends_at_its_first_nul_as_in_rclpy():
     buf = bytearray(256)
-    w = wire.Writer(buf, 16)
+    w = wire.Writer(buf, 24)
     w.put_str(0, "a\0b")
-    w.put_strs(8, ["c\0d", "e"])
+    w.put_strs(12, ["c\0d", "e"])
     r = wire.Reader(buf)
-    assert r.string(0) == "a" and r.strings(8) == ["c", "e"]
+    assert r.string(0) == "a" and r.strings(12) == ["c", "e"]
     other = bytearray(64)
-    struct.pack_into("<II", other, 0, 8, 3)
-    other[8:11] = b"x\0y"
+    struct.pack_into("<QI", other, 0, 12, 3)
+    other[12:15] = b"x\0y"
     assert wire.Reader(other).string(0) == "x"
 
 
 def test_string_array_entries_that_share_bytes_are_refused():
-    n, blob = 64, 8 + 8 * 64
+    n, blob = 64, 12 + 12 * 64
     buf = bytearray(blob + 256)
-    struct.pack_into("<II", buf, 0, 8, n)
+    struct.pack_into("<QI", buf, 0, 12, n)
     for i in range(n):
-        struct.pack_into("<II", buf, 8 + 8 * i, blob, 256)
+        struct.pack_into("<QI", buf, 12 + 12 * i, blob, 256)
     with pytest.raises(flux.WireError, match="same bytes"):
         wire.Reader(buf).strings(0)

@@ -21,7 +21,7 @@
 * 외장 GPU에서 CPU와 GPU의 네 조합을 모두 받는다. GPU 메모리 채널의 CPU 구독과 호스트 메모리 채널의 GPU 구독은 구독자가 take마다 한 번 복사한다. GPU 메모리 채널의 `publish(호스트 배열)`은 슬롯으로 복사해 발행한다. 전에는 각각 `MISMATCH`, `INVALID_ARGUMENT`, `WrongDevice`였다
 * 개발 모드. 환경 변수 `FLUX_DEV=1`로 시작한 프로세스는 프로토콜상 발생 불가능한 상태(view의 두 번 반납, 슬롯 범위를 벗어난 프레임, 멈춘 GPU)에서 한 줄을 출력하고 `abort()`하고, 반환값으로만 알리던 publish, loan, commit, take의 실패를 발생마다 stderr에 출력한다([qos.md](../qos.md))
 * C ABI가 기본값 상수 `FLUX_DEFAULT_SLOT_SIZE`, `FLUX_DEFAULT_SLOT_COUNT`, `FLUX_DEFAULT_TURN_NS`를 내보낸다
-* C ABI가 arena trailer의 크기와 GPU arena의 최대 크기를 `FLUX_ARENA_TRAILER_BYTES`, `FLUX_GPU_ARENA_TRAILER_BYTES`, `FLUX_MAX_GPU_ARENA_BYTES`로 내보낸다. C++ `flux/wire.hpp`의 같은 상수가 이 값과 다르면 컴파일되지 않는다
+* C ABI가 arena와 GPU arena의 위치를 나타내는 값과 GPU arena의 최대 크기를 `FLUX_ARENA_POS`, `FLUX_GPU_ARENA_POS`, `FLUX_MAX_GPU_ARENA_BYTES`로 내보낸다. C++ `flux/wire.hpp`의 같은 상수가 이 값과 다르면 컴파일되지 않는다
 * `record_flux`와 `play_flux`가 `ros2 bag record`, `ros2 bag play`의 옵션을 모두 받는다. 인자의 정의, 검사, 변환은 설치된 `ros2bag`의 것이다. bag 나누기(`-b`, `-d`), rosbag2 압축(`--compression-mode`, `--storage-preset-profile zstd_fast`), snapshot, 반복(`-l`), remap, `--start-offset`, `--playback-duration` 등이 flux 채널에도 적용된다. 옵션마다 flux 채널에 적용되는 방식은 [ros2_tools.md](../ros2_tools.md#flux_bag)에 있다
 * `ros2 bag convert_to_flux BAG -o OUT --topics ...`가 DDS로 녹화한 bag의 PointCloud2, Image, CompressedImage 토픽을 flux 채널로 바꾼다. `play_flux`로 재생하면 flux 구독자가 받는다([ros2_tools.md](../ros2_tools.md#ros-토픽을-flux-채널로-변환))
 * `flux_bag`이 `record_flux`의 `FluxFrame` 만들기를 라이브러리 `flux_bag::flux_bag_frames`(`flux_bag::FrameEncoder`)로 내보낸다. 다른 녹화기도 같은 형식의 bag을 쓴다
@@ -138,6 +138,10 @@
 * 슬롯 크기를 바꾼 발행자가 구독의 다음 take 전에 종료되면, 구독이 발행자의 종료를 알지 못했다. C `flux_channel_orphaned()`가 계속 `false`였고, 구독은 새 발행자가 시작될 때까지 이전 공유 메모리를 매핑하고 있었다. 이제 다음 take부터 100 ms에 한 번까지 확인해 알아챈다 (#32)
 * `flux_wrapper`의 ROS 경로에서 한 `Device::Cuda` 발행자의 loan 둘을 동시에 보유하면, 첫 loan의 메시지가 둘째 loan의 `data`로 발행되었다. Python에서 둘째가 더 크면 첫 loan의 publish가 `device_error`였다. 이제 loan마다 GPU 버퍼가 따로 있고, 발행하거나 버린 loan의 버퍼를 다음 loan이 다시 사용한다. 여러 스레드가 이 발행자에서 동시에 발행 가능하고, 발행자가 먼저 없어져도 loan의 버퍼는 유효하다. Python에서 `alloc_buffer(n)`이 반환한 객체는 그 loan을 발행하면 `valid`가 `False`가 된다 (#10)
 * arena 배열이 있는 loan을 2^64에 가까운 길이로 commit하면(C++ `Loan::commit(nbytes)`, Python `Loan.commit(nbytes)`, C `flux_loan_commit_len`), 슬롯의 앞부분이 덮인 프레임이 발행되었다. 이제 슬롯보다 긴 다른 길이처럼 `TooLarge`를 반환한다
+* 길이나 모양을 지정한 loan에 arena 배열을 할당하면, 그 길이 그대로 commit해도 `TooLarge`였다. 이제 발행된다. 프레임의 길이에는 사용자가 쓴 bytes만 들어간다
+* GPU 스트림을 선언하고 타입과 `slot_size`를 지정하지 않은 발행자가 arena 배열이 있는 프레임을 보내면, 프레임이 슬롯보다 커도 슬롯이 커지지 않고 계속 거절되었다. 이제 배열이 없는 프레임처럼 슬롯이 커진다
+* 슬롯에 2 GiB 이상을 쓰고 arena 배열도 할당한 프레임에서 GPU 구독이 배열을 빈 값으로 받았다. 이제 배열을 그대로 받는다
+* 고정 필드의 크기가 4 GiB에 가까운 타입의 발행자를 `slot_size` 없이 생성하면 작은 슬롯으로 생성되었다. 이제 `InvalidArgument`로 거절한다
 
 ### 리팩터링
 
@@ -204,7 +208,7 @@
     사용자가 고쳐야 하는 것마다 번호를 매기고, 고치기 전과 후를 코드로 보인다.
 -->
 
-1. 공유 메모리 배치 버전이 6에서 12로, C ABI 버전이 3에서 7로 올랐다. 슬롯에 aux 영역이 생겼고, arena를 가리키는 위치의 단위가 16 B가 되었고, 헤더에 메모리가 있는 슬롯 수, 구독자 depth의 최대값이 생겼고, 이름에 ROS domain이 들어갔기 때문이다. 버전이 다른 프로세스는 서로의 채널을 찾지 못하므로, 한 호스트의 flux 프로그램을 모두 다시 빌드한다. `libflux_ffi.so.3`에 링크한 바이너리도 다시 빌드한다.
+1. 공유 메모리 배치 버전이 6에서 13으로, C ABI 버전이 3에서 8로 올랐다. 슬롯에 aux 영역이 생겼고, 배열의 위치를 64-bit로 적고, 배열 정보가 프레임의 끝에서 슬롯 헤더로 이동했고, 헤더에 메모리가 있는 슬롯 수, 구독자 depth의 최대값이 생겼고, 이름에 ROS domain이 들어갔기 때문이다. 버전이 다른 프로세스는 서로의 채널을 찾지 못하므로, 한 호스트의 flux 프로그램을 모두 다시 빌드한다. `libflux_ffi.so.3`에 링크한 바이너리도 다시 빌드한다.
 2. C ABI가 바뀌었다. `flux_frame_meta.reserved0[2]`는 `uint16_t aux_len`이 되었다.
    * `flux_channel_create`는 설정을 `flux_publisher_config`로 받는다. 위치 인자 판과 `_create_config`는 없어졌다. 메모리 정책은 `flux_memory_policy` 대신 `FLUX_MEMORY_*` 정수다. 생성자와 `flux_channel_open`, `_open_watched`의 `stamp_offset` 인자는 없어졌다. 라이브러리가 생성 타입이 등록한 값을 fingerprint로 찾는다.
    * `flux_publisher_config`과 `flux_source`의 첫 필드는 `size`다. `flux_publisher_config_default()`로 채우거나 `size = sizeof(...)`로 둔다. `flux_executor_add`는 `flux_source`를 포인터로 받는다.
@@ -242,7 +246,7 @@
    auto sub = flux::create_subscription(*node, "image", flux::QoS{}, [](flux::Frame && f) {});
    ```
 
-6. arena가 기본으로 활성화된다. 생성된 어댑터의 배열과 메시지 배열은 크기와 상관없이 arena에 저장된다. 전에는 슬롯에 들어가지 않으면 `commit__()`이 `TooLarge`였다. 메시지 자신의 문자열은 슬롯에 남고, 넘치면 전처럼 `TooLarge`다. arena가 활성화된 `Builder`는 슬롯의 마지막 71 B를 문자열에 쓰지 않는다. `flux_bridge`, ROS 2 mirror, `record_flux`는 그 필드를 프레임 안으로 복사한 사본을 다룬다. 사본을 만들려면 그 타입이 설치되어 있어야 한다. 전처럼 동작하게 하려면 arena를 비활성화한다.
+6. arena가 기본으로 활성화된다. 생성된 어댑터의 배열과 메시지 배열은 크기와 상관없이 arena에 저장된다. 전에는 슬롯에 들어가지 않으면 `commit__()`이 `TooLarge`였다. 메시지 자신의 문자열은 슬롯에 남고, 넘치면 전처럼 `TooLarge`다. `flux_bridge`, ROS 2 mirror, `record_flux`는 그 필드를 프레임 안으로 복사한 사본을 다룬다. 사본을 만들려면 그 타입이 설치되어 있어야 한다. 전처럼 동작하게 하려면 arena를 비활성화한다.
 
    ```bash
    # 전: 설정 없음
@@ -252,7 +256,7 @@
 
 7. C++에서 생성된 어댑터 헤더를 포함한 프로세스가 그 타입의 fingerprint로 `Device::Cuda`(또는 `gpu::Stream`)를 선언해 발행자를 만들면, 외장 GPU에서도 슬롯이 호스트 메모리다. 전에는 GPU 메모리 채널이었고, `Builder`는 사용 불가능했지만 원시 loan의 `device_ptr()`은 GPU 주소였다. 이제 그 loan의 `device_ptr()`은 0이다. 원시 GPU loan에는 `kNoSchema`나 생성 타입이 아닌 fingerprint를 쓴다. Python도 생성 모듈을 import한 프로세스에서 같다. 그 타입의 `device="cuda"` 발행자는 `device_backed`가 false이고 `mirror_to_ros=True`를 받는다. 전에는 `flux.Error`였다.
 
-8. 발행자의 `slot_size` 기본값이 0이 되었다(`FLUX_DEFAULT_SLOT_SIZE`, `flux.DEFAULT_SLOT_SIZE`). 생성된 어댑터 타입의 발행자는 그 타입의 크기(고정 필드, 문자열 자리 4096 B, arena trailer를 4 KiB 단위로 올림)를 받는다. 예를 들어 `sensor_msgs/Image`는 8 KiB다. 타입이 없는 발행자는 전처럼 8 MiB(`FLUX_UNTYPED_SLOT_SIZE`)다. arena를 비활성화하고 생성된 어댑터 타입을 기본 슬롯 크기로 발행하던 코드는 배열이 들어가지 않으므로 `slot_size`를 지정한다.
+8. 발행자의 `slot_size` 기본값이 0이 되었다(`FLUX_DEFAULT_SLOT_SIZE`, `flux.DEFAULT_SLOT_SIZE`). 생성된 어댑터 타입의 발행자는 그 타입의 크기(고정 필드와 문자열 자리 4096 B를 4 KiB 단위로 올림)를 받는다. 예를 들어 `sensor_msgs/Image`는 8 KiB다. 타입이 없는 발행자는 전처럼 8 MiB(`FLUX_UNTYPED_SLOT_SIZE`)다. arena를 비활성화하고 생성된 어댑터 타입을 기본 슬롯 크기로 발행하던 코드는 배열이 들어가지 않으므로 `slot_size`를 지정한다.
 
    ```cpp
    // 전: 8 MiB 슬롯
@@ -467,4 +471,14 @@
     ```python
     # 전의 동작
     pub = flux.create_publisher(node, "image", concurrent_publish=False)
+    ```
+
+31. flux bag의 `FluxFrame` 배치가 2가 되었다. 프레임 안의 배열 위치가 바뀌었기 때문이다. `play_flux`와 `convert_flux`는 배치가 0이나 1인 bag을 거절하고 그 번호를 오류로 출력한다. 전에 녹화한 flux bag은 다시 녹화한다.
+32. C ABI의 `FLUX_ARENA_BASE`, `FLUX_GPU_ARENA_BASE`, `FLUX_ARENA_UNIT`, `FLUX_ARENA_TRAILER_BYTES`, `FLUX_GPU_ARENA_TRAILER_BYTES`가 없어졌다. 프레임에 arena의 위치를 직접 적는 C 코드는 `FLUX_ARENA_POS`에 `flux_arena_alloc`이 준 offset을 더한 64-bit 값을 적는다.
+
+    ```c
+    // 전
+    uint32_t pos = FLUX_ARENA_BASE + off / FLUX_ARENA_UNIT;
+    // 후
+    uint64_t pos = FLUX_ARENA_POS + off;
     ```

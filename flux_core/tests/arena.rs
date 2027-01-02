@@ -1,4 +1,4 @@
-use flux_core::arena::{BLOCK_BYTES, HEAP_BASE, TRAILER_BYTES};
+use flux_core::arena::HEAP_POS;
 use flux_core::gpu::Stream;
 use flux_core::{
     Alloc, Channel, DEFAULT_MAX_SUBSCRIBERS, MemoryPolicy, NO_SCHEMA, Published, PublisherConfig,
@@ -31,7 +31,7 @@ fn publish(p: &mut Channel, fill: u8, n: usize) -> u64 {
     let (dst, off) = unsafe { heap.alloc(n, 64) }.unwrap();
     // SAFETY: heap_alloc handed out n writable bytes.
     unsafe { std::ptr::write_bytes(dst, fill, n) };
-    w.data_mut()[..8].copy_from_slice(&(HEAP_BASE + off).to_le_bytes());
+    w.data_mut()[..8].copy_from_slice(&(HEAP_POS + off).to_le_bytes());
     assert_eq!(w.commit_len(8), Published::Ok);
     off
 }
@@ -41,9 +41,9 @@ fn a_frame_carries_a_run_past_its_slot_and_frees_it_when_the_slot_comes_back() {
     let (mut p, mut s) = pair("run", 2);
     let off = publish(&mut p, 7, 1 << 20);
     let v = s.take().unwrap();
-    assert_eq!(v.data().len(), 8 + BLOCK_BYTES + TRAILER_BYTES);
-    let heap = v.heap().expect("the trailer names the arena");
-    let at = u64::from_le_bytes(v.data()[..8].try_into().unwrap()) - HEAP_BASE;
+    assert_eq!(v.data().len(), 8);
+    let heap = v.heap().expect("the channel names the arena");
+    let at = u64::from_le_bytes(v.data()[..8].try_into().unwrap()) - HEAP_POS;
     assert_eq!(at, off);
     let run = &heap[usize::try_from(at).unwrap()..][..1 << 20];
     assert!(run.iter().all(|&b| b == 7));
@@ -458,7 +458,7 @@ fn a_forked_child_dropping_an_inherited_publisher_leaves_its_frames_and_blocks()
         let v = s
             .take()
             .expect("the frame the child's copy held is still there");
-        let heap = v.heap().expect("the trailer names the arena");
+        let heap = v.heap().expect("the channel names the arena");
         let run = &heap[usize::try_from(off).unwrap()..][..1 << 16];
         assert!(
             run.iter().all(|&b| b == 5),

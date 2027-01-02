@@ -6,11 +6,11 @@
 //! [ scalar block: compile-time offsets ][ var region: bump-allocated per frame ]
 //! ```
 //!
-//! The scalar block holds fixed values inline and, for every variable leaf, an 8-byte descriptor
-//! `{u32 off, u32 len}`, `off` measured from the blob start. Record and jagged arrays are the
+//! The scalar block holds fixed values inline and, for every variable leaf, a 12-byte descriptor
+//! `{u64 pos, u32 len}`, `pos` measured from the blob start. Record and jagged arrays are the
 //! same mechanism one level down: an array of fixed-stride element blocks in the var region,
-//! whose blocks may hold descriptors pointing further out. Offsets are u32, so one frame of a
-//! generated schema is capped at 4 GiB regardless of `slot_size`.
+//! whose blocks may hold descriptors pointing further out. `wire` has the positions of fields
+//! in an arena.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -20,8 +20,8 @@ use crate::fingerprint::fingerprint;
 use crate::flatten::{DYNAMIC_COUNT, FlatResult, Leaf, LeafKind, PathPart};
 use crate::model::Constant;
 
-/// `{u32 off, u32 len}`
-pub const DESC_SIZE: usize = 8;
+/// `{u64 pos, u32 len}`, packed: on a 4-byte boundary, as most fixed fields are.
+pub const DESC_SIZE: usize = 12;
 pub const DESC_ALIGN: usize = 4;
 /// `{i32 sec, u32 nanosec}`
 pub const STAMP_SIZE: usize = 8;

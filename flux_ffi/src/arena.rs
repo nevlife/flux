@@ -25,8 +25,7 @@ impl flux_arena {
     }
 }
 
-/// A frame's fields across `PCIe`: the GPU arena's offset 0 (0 for none) and reach, the frame's
-/// device address, and this subscriber's copies of `count` blocks (`FLUX_GPU_ARENA_POS`).
+/// A frame's fields across `PCIe`: the GPU arena (0: none), the frame on the device, copied blocks.
 #[repr(C)]
 pub struct flux_gpu_arena {
     pub device: u64,

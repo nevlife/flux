@@ -233,7 +233,7 @@ pub fn cdr_size(layout: &Layout, frame: &[u8]) -> Result<usize, Unreadable> {
     cdr_size_in(layout, frame, &[])
 }
 
-/// `cdr_size` of a frame whose fields may be in `heap`, the arena its trailer names.
+/// `cdr_size` of a frame whose fields may be in `heap`, its publisher's arena.
 pub fn cdr_size_in(layout: &Layout, frame: &[u8], heap: &[u8]) -> Result<usize, Unreadable> {
     walk(layout, frame, heap, Counter(0)).map(|c| c.0)
 }

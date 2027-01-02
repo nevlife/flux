@@ -192,15 +192,10 @@ pub unsafe extern "C" fn flux_schema_inline_arena(
     let f = unsafe { frame(data, len) };
     // SAFETY: arena holds arena_len bytes while the call runs.
     let h = unsafe { frame(arena, arena_len) };
-    let Some(body) = flux_core::arena::body(f) else {
-        return status(Err(Error::Mismatch(
-            "flux: a frame shorter than its trailer".into(),
-        )));
-    };
     // SAFETY: gpu is NULL or a flux_gpu_arena whose memory is valid while the call runs.
     let copies = unsafe { gpu_copies(gpu) };
     // SAFETY: s is a live schema.
-    let v = match inline_arena(&unsafe { &*s }.layout, body, h, &copies) {
+    let v = match inline_arena(&unsafe { &*s }.layout, f, h, &copies) {
         Ok(v) => v,
         Err(e) => return unreadable(&e),
     };

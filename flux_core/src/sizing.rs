@@ -31,30 +31,27 @@ pub const HOST_BOUND: Bound = Bound {
     max_slots: 256,
 };
 
-/// The slot of a generated type with `scalar_bytes` of scalar block: that, the string room and the
-/// arena trailer the Writer keeps clear (GPU one when the channel declares a stream), in pages.
-// The trailers and the page are constants far below u32::MAX.
-#[allow(clippy::cast_possible_truncation)]
+/// The slot of a generated type with `scalar_bytes` of scalar block: that and the string room, in
+/// pages. None past what a slot can be.
 #[must_use]
-pub const fn typed_slot_size(scalar_bytes: u32, gpu: bool) -> u32 {
-    let trailer = if gpu {
-        crate::arena::GPU_TRAILER_BYTES
-    } else {
-        crate::arena::TRAILER_BYTES
-    };
-    // The Writer keeps the trailer on an 8-byte boundary: up to 7 bytes before it.
-    let bytes = scalar_bytes + SLOT_STRING_BYTES + trailer as u32 + 7;
-    let page = PAYLOAD_ALIGN as u32;
-    bytes.div_ceil(page) * page
+pub const fn typed_slot_size(scalar_bytes: u32) -> Option<u32> {
+    match scalar_bytes.checked_add(SLOT_STRING_BYTES) {
+        #[allow(clippy::cast_possible_truncation, reason = "one page")]
+        Some(n) => n.checked_next_multiple_of(PAYLOAD_ALIGN as u32),
+        None => None,
+    }
 }
 
 /// `asked`, or for 0 the slot of the generated type with `scalar_bytes` (None: not one).
-#[must_use]
-pub const fn slot_size(asked: u32, scalar_bytes: Option<u32>, gpu_stream: bool) -> u32 {
+pub fn slot_size(asked: u32, scalar_bytes: Option<u32>) -> Result<u32> {
     match (asked, scalar_bytes) {
-        (0, Some(scalar)) => typed_slot_size(scalar, gpu_stream),
-        (0, None) => UNTYPED_SLOT_SIZE,
-        (n, _) => n,
+        (0, Some(scalar)) => typed_slot_size(scalar).ok_or_else(|| {
+            Error::InvalidArgument(format!(
+                "a message with {scalar} bytes of fixed fields does not fit a slot"
+            ))
+        }),
+        (0, None) => Ok(UNTYPED_SLOT_SIZE),
+        (n, _) => Ok(n),
     }
 }
 
@@ -131,7 +128,7 @@ pub fn plan(
 ) -> Result<Plan> {
     let fixed = alloc == Alloc::Slot || (gpu_stream && scalar_bytes.is_none());
     if !fixed {
-        let slot_size = slot_size(size, scalar_bytes, gpu_stream);
+        let slot_size = slot_size(size, scalar_bytes)?;
         let slot_count = slot_count(count, slot_size);
         return Ok(Plan {
             slot_size,
@@ -335,16 +332,23 @@ mod tests {
             Growth::default(),
         )
         .unwrap();
-        assert_eq!(arena.slot_size, slot_size(0, Some(100), false));
+        assert_eq!(arena.slot_size, slot_size(0, Some(100)).unwrap());
         assert_eq!(arena.start, START_SLOTS);
         assert!(!arena.fixed);
     }
 
     #[test]
     fn a_size_of_zero_is_the_types_or_the_untyped_one() {
-        assert_eq!(slot_size(0, Some(100), false), typed_slot_size(100, false));
-        assert_eq!(slot_size(0, None, true), UNTYPED_SLOT_SIZE);
-        assert_eq!(slot_size(4096, Some(100), false), 4096);
+        assert_eq!(
+            slot_size(0, Some(100)).unwrap(),
+            typed_slot_size(100).unwrap()
+        );
+        assert_eq!(slot_size(0, None).unwrap(), UNTYPED_SLOT_SIZE);
+        assert_eq!(slot_size(4096, Some(100)).unwrap(), 4096);
+        // The room past the fixed fields is added in u32: one that wrapped gave a small slot.
+        for scalar in [u32::MAX, u32::MAX - 4096, u32::MAX - 8190] {
+            assert!(slot_size(0, Some(scalar)).is_err(), "{scalar}");
+        }
     }
 
     /// The table the defaults were chosen by: an Imu, a ZED 1920x1200 bgr8 frame, the untyped slot.

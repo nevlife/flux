@@ -1,6 +1,6 @@
 use std::os::fd::AsRawFd;
 
-use flux_core::arena::{BLOCK_BYTES, HEAP_BASE, TRAILER_BYTES, UNIT, blocks, trailer};
+use flux_core::arena::HEAP_POS;
 use flux_core::{
     Channel, DEFAULT_MAX_SUBSCRIBERS, MemoryPolicy, NO_SCHEMA, Published, fuzz, read_channel_stats,
     signpost_name,
@@ -56,7 +56,7 @@ fn publish_run(p: &mut Channel, fill: u8, n: usize) -> u64 {
     let (dst, off) = unsafe { heap.alloc(n, 64) }.unwrap();
     // SAFETY: alloc handed out n writable bytes.
     unsafe { std::ptr::write_bytes(dst, fill, n) };
-    w.data_mut()[..8].copy_from_slice(&(HEAP_BASE + off).to_le_bytes());
+    w.data_mut()[..8].copy_from_slice(&(HEAP_POS + off).to_le_bytes());
     assert_eq!(w.commit_len(8), Published::Ok);
     off
 }
@@ -115,18 +115,17 @@ fn a_block_borrowed_by_a_later_subscriber_number_outlives_its_publisher() {
     );
 }
 
-/// The block list of a frame with more blocks than its slot has room to list goes to the arena,
+/// The block list of a frame with more blocks than its header has room to list goes to the arena,
 /// arrives with the frame, and goes back with the frame's blocks each time the slot is claimed
 /// again: an arena of 1 MiB holds the lists of far fewer frames than are published here.
 #[test]
-fn a_block_list_too_long_for_its_slot_is_kept_in_the_arena_and_freed_with_its_frame() {
+fn a_block_list_too_long_for_its_header_is_kept_in_the_arena_and_freed_with_its_frame() {
     const BLOCKS: usize = 40;
     in_child(
-        "a_block_list_too_long_for_its_slot_is_kept_in_the_arena_and_freed_with_its_frame",
+        "a_block_list_too_long_for_its_header_is_kept_in_the_arena_and_freed_with_its_frame",
         1 << 20,
         || {
             let name = topic("list");
-            // The list (320 bytes) and the trailer do not fit after 8 bytes of a 256-byte slot.
             let mut p = publisher(&name, 256);
             let mut s = subscriber(&name);
             for round in 0..4000u32 {
@@ -139,52 +138,20 @@ fn a_block_list_too_long_for_its_slot_is_kept_in_the_arena_and_freed_with_its_fr
                     let (dst, off) = unsafe { heap.alloc(len, 16) }.expect("arena full");
                     // SAFETY: alloc handed out len writable bytes.
                     unsafe { std::ptr::write_bytes(dst, 7, len) };
-                    let wire = u32::try_from(HEAP_BASE + off / UNIT).unwrap();
-                    want.push((wire, u32::try_from(len).unwrap()));
+                    want.push((HEAP_POS + off, len as u64));
                 }
                 w.data_mut()[..4].copy_from_slice(&round.to_le_bytes());
                 assert_eq!(w.commit_len(4), Published::Ok, "round {round}");
                 let v = s.take().unwrap();
-                // Only the 4 bytes rounded up to 8, then the trailer: no list in the slot.
-                assert_eq!(v.data().len(), 8 + TRAILER_BYTES, "round {round}");
-                assert_eq!(v.data()[..4], round.to_le_bytes());
-                let arena = v.heap().expect("the trailer names the arena");
-                let list = blocks(v.data(), Some(arena)).expect("a list the reader finds");
-                let range = arena.as_ptr_range();
-                assert!(
-                    range.contains(&list.as_ptr()),
-                    "the list is not in the arena"
-                );
-                let got: Vec<(u32, u32)> = list
-                    .as_chunks::<BLOCK_BYTES>()
-                    .0
-                    .iter()
-                    .map(|e| {
-                        let [o0, o1, o2, o3, l0, l1, l2, l3] = *e;
-                        (
-                            u32::from_le_bytes([o0, o1, o2, o3]),
-                            u32::from_le_bytes([l0, l1, l2, l3]),
-                        )
-                    })
-                    .collect();
+                assert_eq!(v.data(), round.to_le_bytes());
+                let got = v.block_list();
                 assert_eq!(got, want, "round {round}");
             }
         },
     );
 }
 
-/// A list at the arena's first byte is read from the arena, not from the frame.
-#[test]
-fn a_block_list_at_the_start_of_the_arena_is_read_from_the_arena() {
-    let mut heap = vec![0u8; 64];
-    heap[..4].copy_from_slice(&u32::try_from(HEAP_BASE + 1).unwrap().to_le_bytes());
-    heap[4..8].copy_from_slice(&16u32.to_le_bytes());
-    let mut frame = vec![0u8; 8];
-    frame.extend_from_slice(&trailer(None, false, u32::try_from(HEAP_BASE).unwrap(), 1));
-    assert_eq!(blocks(&frame, Some(&heap)), Some(&heap[..BLOCK_BYTES]));
-}
-
-/// A commit puts its block list in the arena when the slot has no room for it. With the arena
+/// A commit puts its block list in the arena when the header has no room for it. With the arena
 /// full, that too first frees the blocks of a dropped publisher's frame its reader let go of.
 #[test]
 fn a_commit_whose_list_finds_the_arena_full_frees_a_dropped_publishers_blocks() {
@@ -200,7 +167,7 @@ fn a_commit_whose_list_finds_the_arena_full_frees_a_dropped_publishers_blocks() 
             let mut q = publisher(&topic("listfull"), 256);
             let mut w = q.loan().unwrap();
             let heap = w.heap().unwrap();
-            // More blocks than the 256 byte slot has room to list.
+            // More blocks than the slot's header has room to list.
             for _ in 0..24 {
                 // SAFETY: w is live.
                 unsafe { heap.alloc(16, 16) }.unwrap();

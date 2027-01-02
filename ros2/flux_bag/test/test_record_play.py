@@ -28,6 +28,7 @@ from flux_msgs.msg import FluxFrame
 
 FINGERPRINT = 0xBA6
 FRAME_TYPE = "flux_msgs/msg/FluxFrame"
+FORMAT = 2
 
 
 def program(name):
@@ -132,7 +133,7 @@ def write_bag_channels(path, channels, step_ns=100_000_000):
         )
         # A sixth item is the aux tail after the raw meta.
         for i, (slot_size, slot_count, dtype, shape, data, *tail) in enumerate(frame_list):
-            f = FluxFrame(format_version=1)
+            f = FluxFrame(format_version=FORMAT)
             f.flux_topic = topic
             f.fingerprint = FINGERPRINT
             f.codec = "raw"
@@ -398,7 +399,7 @@ def test_a_frame_of_another_codec_is_skipped(node, tmp_path):
         )
     )
     for i, codec in enumerate(["raw", "jpeg", "raw"]):
-        f = FluxFrame(format_version=1)
+        f = FluxFrame(format_version=FORMAT)
         f.flux_topic, f.fingerprint, f.codec = k, FINGERPRINT, codec
         f.meta = struct.pack("<IIBBQ", 4096, 4, 0, 1, 16)
         f.data = bytes([i]) * 16
@@ -851,6 +852,35 @@ def test_a_compressed_bag_holds_every_frame_and_plays_back(node, tmp_path, mode)
     assert played and all(p in left for p in played)
 
 
+@pytest.mark.parametrize("version", [0, 1])
+def test_a_bag_of_an_older_format_is_refused_by_name(tmp_path, version):
+    k = key("older")
+    bag = str(tmp_path / "bag")
+    writer = rosbag2_py.SequentialWriter()
+    writer.open(rosbag2_py.StorageOptions(uri=bag), rosbag2_py.ConverterOptions("cdr", "cdr"))
+    writer.create_topic(
+        rosbag2_py.TopicMetadata(
+            id=0, name=k + "/flux", type=FRAME_TYPE, serialization_format="cdr"
+        )
+    )
+    f = FluxFrame(format_version=version)
+    f.flux_topic, f.fingerprint, f.codec = k, FINGERPRINT, "raw"
+    f.meta = struct.pack("<IIBBQ", 4096, 4, 0, 1, 16)
+    f.data = bytes(16)
+    writer.write(k + "/flux", serialize_message(f), 1_000_000_000)
+    del writer
+    why = f"recorded in FluxFrame format {version}, and this flux_bag reads format {FORMAT} only"
+    play = subprocess.run(command("play", bag), capture_output=True, text=True, timeout=60)
+    assert why in play.stdout + play.stderr
+    convert = subprocess.run(
+        [program("convert"), bag, "-o", str(tmp_path / "out")],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert convert.returncode != 0 and why in convert.stdout + convert.stderr
+
+
 def frame_bag(path, k, count=10):
     """A bag of `count` frames on `k`, the i-th of byte i, 100 ms apart."""
     write_bag(path, k, [(4096, 4, 0, [16], bytes([i]) * 16) for i in range(count)])
@@ -920,7 +950,7 @@ def write_bag_with_ros(path, k, topic, count, frame_after_ns=0):
     for i in range(count):
         at = 1_000_000_000 + i * 100_000_000
         writer.write(topic, serialize_message(Int32(data=i)), at)
-        f = FluxFrame(format_version=1)
+        f = FluxFrame(format_version=FORMAT)
         f.flux_topic, f.fingerprint, f.codec = k, FINGERPRINT, "raw"
         f.meta = struct.pack("<IIBBQ", 4096, 4, 0, 1, 16)
         f.data = bytes([i]) * 16

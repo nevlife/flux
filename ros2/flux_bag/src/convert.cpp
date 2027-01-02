@@ -133,7 +133,9 @@ private:
     // A ROS message has no place for the aux bytes; a frame kept as a FluxFrame keeps them.
     flux_bag::AuxTail aux;
     if (!flux_bag::read_frame(raw.buffer, raw.buffer_length, f, meta, aux)) {
-      throw std::runtime_error(msg->topic_name + ": a FluxFrame that does not parse");
+      const std::string why = flux_bag::other_format(f);
+      throw std::runtime_error(
+        msg->topic_name + ": " + (why.empty() ? "a FluxFrame that does not parse" : why));
     }
     Route & r = route(msg->topic_name, std::string(f.flux_topic), f.fingerprint);
     if (!r.type) {

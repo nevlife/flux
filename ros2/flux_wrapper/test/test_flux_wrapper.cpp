@@ -2017,7 +2017,7 @@ TEST_F(WrapperTest, AHeaderPastTheAuxIsLoggedOnceWithItsField)
   EXPECT_EQ(
     Logs::count(
       "over_logged: a message did not go out on Device::Cuda: header.frame_id (5000 B) did not "
-      "fit the aux (4096 B, 48 B used before it); header.stamp 5.000000007"),
+      "fit the aux (4096 B, 60 B used before it); header.stamp 5.000000007"),
     1);
   EXPECT_EQ(
     Logs::count("over_logged_cloud: a message did not go out on Device::Cuda: fields (200 entries, "
@@ -2047,7 +2047,7 @@ TEST_F(WrapperTest, AStringPastTheSlotIsLoggedOnceWithItsField)
   EXPECT_EQ(
     Logs::count(
       "slot_over_logged: a message did not go out: header.frame_id (9000 B) did not fit the slot "
-      "(8192 B, 48 B used before it); header.stamp 5.000000007"),
+      "(8192 B, 60 B used before it); header.stamp 5.000000007"),
     1);
   msg.header.frame_id = std::string(4096, 'f');
   std::optional<Image> got;

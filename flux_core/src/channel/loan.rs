@@ -3,9 +3,12 @@
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use crate::arena::{self, BLOCK_BYTES, GPU_TRAILER_BYTES, TRAILER_BYTES};
+use crate::arena::{self, BLOCK_BYTES};
+use crate::gpu::arena::GpuArena;
 use crate::gpu::{self, Fenced, Seam, Stream};
-use crate::layout::{DType, FrameMeta, MAX_DIMS, SegmentLayout};
+use crate::layout::{
+    BlockRef, DType, FrameMeta, IN_GPU_ARENA, IN_HOST_ARENA, INLINE_BLOCKS, MAX_DIMS, SegmentLayout,
+};
 use crate::segment::Mapped;
 use crate::trace::{self, event};
 
@@ -69,10 +72,9 @@ impl Heap {
     pub unsafe fn alloc_device(&self, bytes: usize, align: usize) -> Option<(u64, u64)> {
         // SAFETY: the live loan holds the channel.
         let sh = unsafe { &*self.sh };
-        let len = u32::try_from(bytes).ok()?;
         let a = sh.gpu_arena()?;
         let off = alloc_or_sweep(|| a.alloc(bytes, align).ok_or(())).ok()?;
-        sh.own(self.slot, Owned::Gpu(a, off, len));
+        sh.own(self.slot, Owned::Gpu(a, off, bytes as u64));
         Some((a.device_ptr(off), off))
     }
 
@@ -81,12 +83,11 @@ impl Heap {
     /// # Safety
     /// The loan this came from is live.
     pub unsafe fn alloc(&self, bytes: usize, align: usize) -> Option<(*mut u8, u64)> {
-        let len = u32::try_from(bytes).ok()?;
         let a = arena::arena()?;
         // SAFETY: the live loan holds the channel.
         let sh = unsafe { &*self.sh };
         let off = sh.arena_block(alloc_or_sweep(|| a.alloc(bytes, align)), a, bytes)?;
-        sh.own(self.slot, Owned::Block(off, len));
+        sh.own(self.slot, Owned::Block(off, bytes as u64));
         Some((a.ptr(off), off))
     }
 
@@ -103,12 +104,9 @@ impl Heap {
         release: unsafe extern "C" fn(*mut c_void),
         ctx: *mut c_void,
     ) -> Option<u64> {
-        let len = u32::try_from(bytes).ok()?;
-        let off = arena::existing()?
-            .offset_of(p, bytes)
-            .filter(|o| o.is_multiple_of(arena::UNIT))?;
+        let off = arena::existing()?.offset_of(p, bytes)?;
         // SAFETY: the live loan holds the channel.
-        unsafe { &*self.sh }.own(self.slot, Owned::Adopted(release, ctx, off, len));
+        unsafe { &*self.sh }.own(self.slot, Owned::Adopted(release, ctx, off, bytes as u64));
         Some(off)
     }
 }
@@ -250,6 +248,11 @@ impl Loan {
             self.refuse();
             return self.failed((Published::TooLarge, trace::LOAN_TOO_LARGE));
         }
+        // Claiming the slot freed what its last frame owned, so anything owned now is this one's.
+        if self.sh.may_own() && !self.list_blocks() {
+            self.refuse();
+            return self.failed((Published::TooLarge, trace::LOAN_TOO_LARGE));
+        }
         match self.sh.fence(Seam::Commit) {
             Fenced::Done => {}
             // Not an abort: that would hand the slot to the next claim while the producing kernel
@@ -294,20 +297,9 @@ impl Loan {
 
     /// Shrinks a one-dimensional loan to `nbytes`. Any other rank would need the shape restated.
     pub fn commit_len(mut self, nbytes: usize) -> Published {
-        // A forked child's copy: `commit` refuses it, and no trailer goes into its parent's slot.
+        // A forked child's copy: the slot is its parent's, and `commit` refuses it.
         if self.sh.inherited() {
             return self.commit();
-        }
-        let mut nbytes = nbytes;
-        // Claiming the slot freed what its last frame owned, so anything owned now is this one's.
-        if self.sh.may_own() {
-            let Some(n) = self.write_trailer(nbytes) else {
-                self.refuse();
-                self.end(trace::LOAN_TOO_LARGE);
-                self.sh.publish_failed(Published::TooLarge);
-                return Published::TooLarge;
-            };
-            nbytes = n;
         }
         let m = &mut self.meta;
         let n = nbytes as u64;
@@ -330,113 +322,75 @@ impl Loan {
 }
 
 impl Loan {
-    /// Writes past the frame's `nbytes` the list of its blocks, the GPU arena's trailer when it
-    /// has GPU blocks, then the host one. A list the slot has no room for goes to the arena, as a
-    /// block of the frame. The frame's new length, `nbytes` when it owns no block; None when they
-    /// do not fit.
-    fn write_trailer(&self, nbytes: usize) -> Option<usize> {
+    /// Lists the frame's arena blocks in the slot's header, or in the arena, as a block of the
+    /// frame, when it has more than the header holds. False when the arena had no room for that.
+    fn list_blocks(&self) -> bool {
         let mut full = false;
-        let written = self.trailer(nbytes, &mut full);
-        // The list's block is asked for under `owned`, which a sweep's releases stay out of. A
-        // refusal has written nothing, so it is asked again once the lock is let go.
-        if written.is_none() && full && sweep_orphans() {
-            return self.trailer(nbytes, &mut full);
-        }
-        written
+        // The list's block is asked for under `owned`, which a sweep's releases stay out of, so
+        // it is asked again once the lock is let go.
+        self.try_list_blocks(&mut full)
+            || (full && sweep_orphans() && self.try_list_blocks(&mut full))
     }
 
     /// `full`: the arena had no room for the list.
-    fn trailer(&self, nbytes: usize, full: &mut bool) -> Option<usize> {
-        let cap = self.capacity();
-        let base = self.sh.seg.payload(self.slot);
-        // The one hold of `owned` a commit takes: what the frame owns, and its list written.
-        let (host, gpu, blocks, list_at, end) = {
-            let mut owned = self.sh.owned.lock();
-            let Some(v) = owned.get_mut(self.slot as usize).filter(|v| !v.is_empty()) else {
-                return Some(nbytes);
-            };
-            let gpu = v.iter().find_map(|o| match o {
-                Owned::Gpu(a, ..) => Some(*a),
-                _ => None,
-            });
-            let host = v.iter().any(|o| !matches!(o, Owned::Gpu(..)));
-            let blocks = u32::try_from(v.len()).ok()?;
-            let tail = if gpu.is_some() {
-                GPU_TRAILER_BYTES
-            } else {
-                TRAILER_BYTES
-            };
-            let list = BLOCK_BYTES * v.len();
-            // Before the rounding, which wraps for a length near `usize::MAX`.
-            if nbytes > cap {
-                return None;
-            }
-            let at = nbytes.next_multiple_of(8);
-            if at + tail > cap {
-                return None;
-            }
-            if at + list + tail <= cap {
-                // SAFETY: at + list <= capacity, inside the slot.
-                let dst = unsafe { base.add(at) };
-                // SAFETY: list bytes at dst, which the claim makes ours.
-                unsafe { write_list(v, dst) };
-                (host, gpu, blocks, at as u64, at + list)
-            } else {
-                let len = u32::try_from(list).ok()?;
-                let a = arena::arena()?;
-                let Ok(off) = a.alloc(list, 8) else {
-                    *full = true;
-                    return None;
-                };
-                // SAFETY: list bytes of the arena, this frame's from here.
-                unsafe { write_list(v, a.ptr(off)) };
-                v.push(Owned::Block(off, len));
-                (
-                    true,
-                    gpu,
-                    blocks,
-                    u64::from(arena::wire(arena::HEAP_POS + off)?),
-                    at,
-                )
-            }
+    fn try_list_blocks(&self, full: &mut bool) -> bool {
+        // The one hold of `owned` a commit takes.
+        let mut owned = self.sh.owned.lock();
+        let Some(v) = owned.get_mut(self.slot as usize).filter(|v| !v.is_empty()) else {
+            return true;
         };
-        let host = if host { arena::existing() } else { None };
-        if host.is_none() && gpu.is_none() {
-            return None;
+        let Ok(count) = u32::try_from(v.len()) else {
+            return false;
+        };
+        let at = self.sh.seg.slot(self.slot).blocks.get();
+        let (mut arenas, mut gpu) = (0, None);
+        for o in v.iter() {
+            if let Owned::Gpu(a, ..) = o {
+                gpu = Some(*a);
+                arenas |= IN_GPU_ARENA;
+            } else {
+                arenas |= IN_HOST_ARENA;
+            }
         }
-        let tail = if gpu.is_some() {
-            GPU_TRAILER_BYTES
+        let (list, list_pos) = if v.len() <= INLINE_BLOCKS {
+            // SAFETY: the claim makes this the only access to the slot's header fields.
+            (unsafe { &raw mut (*at).list }.cast::<BlockRef>(), 0)
         } else {
-            TRAILER_BYTES
+            let len = BLOCK_BYTES * v.len();
+            let Some(a) = arena::arena() else {
+                return false;
+            };
+            let Ok(off) = a.alloc(len, BLOCK_BYTES) else {
+                *full = true;
+                return false;
+            };
+            v.push(Owned::Block(off, len as u64));
+            arenas |= IN_HOST_ARENA;
+            (a.ptr(off).cast(), arena::HEAP_POS + off)
         };
-        // SAFETY: end + tail <= capacity, checked under the lock.
-        let dst = unsafe { base.add(end) };
-        if let Some(g) = gpu {
-            let t = g.frame().encode();
-            // SAFETY: the first 64 of the tail bytes at dst.
-            unsafe { std::ptr::copy_nonoverlapping(t.as_ptr(), dst, TRAILER_BYTES) };
+        for (i, o) in v.iter().take(count as usize).enumerate() {
+            // SAFETY: `list` holds count entries: the header's array, or this frame's own block.
+            let to = unsafe { list.add(i) };
+            // SAFETY: as above, aligned for one, and nothing else accesses it meanwhile.
+            unsafe { to.write(o.entry()) };
         }
-        #[allow(clippy::cast_possible_truncation)]
-        let host_t = arena::trailer(host, gpu.is_some(), list_at as u32, blocks);
-        // SAFETY: the last 64 of the tail bytes at dst.
-        let last = unsafe { dst.add(tail - TRAILER_BYTES) };
-        // SAFETY: as above.
-        unsafe { std::ptr::copy_nonoverlapping(host_t.as_ptr(), last, TRAILER_BYTES) };
-        Some(end + tail)
-    }
-}
-
-/// Writes `blocks` at `dst` as a trailer's list.
-///
-/// # Safety
-/// `dst` holds `BLOCK_BYTES` bytes for each block, and nothing else accesses them meanwhile.
-unsafe fn write_list(blocks: &[Owned], dst: *mut u8) {
-    for (i, o) in blocks.iter().enumerate() {
-        let e = o.entry();
-        // SAFETY: entry i is inside what the caller holds.
-        let to = unsafe { dst.add(i * BLOCK_BYTES) };
-        // SAFETY: as above.
-        unsafe { std::ptr::copy_nonoverlapping(e.as_ptr(), to, e.len()) };
+        if arenas & IN_HOST_ARENA != 0 {
+            let Some(a) = arena::existing() else {
+                return false;
+            };
+            self.sh.name_host_arena(a);
+        }
+        if let Some(g) = gpu {
+            self.sh.name_gpu_arena(g);
+        }
+        // Not the whole struct: most frames list one or two of its entries.
+        // SAFETY: the claim makes this the only access to the slot's header fields.
+        let b = unsafe { &mut *at };
+        b.arenas = arenas;
+        b.count = count;
+        b.gpu_chunks = gpu.map_or(0, GpuArena::chunks);
+        b.list_pos = list_pos;
+        true
     }
 }
 

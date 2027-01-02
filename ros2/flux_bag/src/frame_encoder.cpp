@@ -67,6 +67,8 @@ auto FrameEncoder::encode(
     meta_.ndim = 1;
     meta_.shape.fill(0);
     meta_.shape[0] = size;
+    // The largest slot in whole pages, which is the most inline_arena makes.
+    constexpr std::uint64_t kMostSlot = 0xFFFFF000;
     std::uint64_t slot = 4096;
     while (slot < size) {
       slot *= 2;
@@ -74,7 +76,7 @@ auto FrameEncoder::encode(
     inlined_slot_ = std::max(inlined_slot_, slot);
     meta_.slot_size = std::max<std::uint32_t>(
       meta_.slot_size,
-      static_cast<std::uint32_t>(std::min<std::uint64_t>(inlined_slot_, 1u << 31)));
+      static_cast<std::uint32_t>(std::min<std::uint64_t>(inlined_slot_, kMostSlot)));
   }
 
   f.sec = static_cast<std::int32_t>(sent_ns / 1'000'000'000);

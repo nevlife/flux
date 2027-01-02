@@ -217,7 +217,7 @@ mod tests {
     #[test]
     fn a_forked_childs_commit_is_printed_in_development_mode() {
         says(
-            "channel::trailer::a_forked_childs_commit_writes_no_list_into_its_parents_slot",
+            "channel::blocks::a_forked_childs_commit_writes_no_list_into_its_parents_slot",
             "gave NotPublisher",
             &[],
         );

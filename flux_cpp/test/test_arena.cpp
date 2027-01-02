@@ -1,5 +1,5 @@
-// Experimental arena: fields past the slot, read through the frame's trailer. Run once plain and
-// once under LD_PRELOAD=libflux_heaphook.so, which the adopting test needs.
+// Experimental arena: fields past the slot, read through the arena the channel names. Run once
+// plain and once under LD_PRELOAD=libflux_heaphook.so, which the adopting test needs.
 #include "flux/publisher.hpp"
 #include "flux/subscription.hpp"
 #include "flux_test/flux/blob.hpp"
@@ -122,16 +122,16 @@ TEST_F(Arena, AVariableFieldGoesWhereItsKindSaysNotWhereItFits)
   ASSERT_EQ(b.commit__(), flux::Published::Ok);
   const flux::Frame f = sub.take();
   ASSERT_TRUE(f.valid());
-  // The descriptors of the scalar block: name at 0, data at 8, tags at 16, items at 24.
+  // The descriptors of the scalar block: name at 0, data at 12, tags at 24, items at 36.
   const auto desc = [&](std::size_t at) {
-    std::uint32_t off = 0;
+    std::uint64_t off = 0;
     std::memcpy(&off, static_cast<const std::uint8_t *>(f.data()) + at, sizeof off);
     return off;
   };
-  EXPECT_LT(desc(0), flux::wire::kWireHeap) << "name in the slot";
-  EXPECT_GE(desc(8), flux::wire::kWireHeap) << "data in the arena";
-  EXPECT_GE(desc(16), flux::wire::kWireHeap) << "tags in the arena";
-  EXPECT_GE(desc(24), flux::wire::kWireHeap) << "items in the arena";
+  EXPECT_LT(desc(0), flux::wire::kHeapBase) << "name in the slot";
+  EXPECT_GE(desc(12), flux::wire::kHeapBase) << "data in the arena";
+  EXPECT_GE(desc(24), flux::wire::kHeapBase) << "tags in the arena";
+  EXPECT_GE(desc(36), flux::wire::kHeapBase) << "items in the arena";
   const Blob::View v(f);
   EXPECT_EQ(v.name(), "blob");
   EXPECT_EQ(v.data()[3], 9);
@@ -146,12 +146,12 @@ TEST_F(Arena, AVariableFieldGoesWhereItsKindSaysNotWhereItFits)
   EXPECT_NE(long_name.commit__(), flux::Published::Ok);
 }
 
-// With no slot size a publisher of a generated type gets the type's: its scalar block, string room
-// and the arena trailer, in pages. One no generated header registered gets the untyped size.
+// With no slot size a publisher of a generated type gets the type's: its scalar block, string room,
+// in pages. One no generated header registered gets the untyped size.
 TEST_F(Arena, ASlotSizeOfZeroIsTheTypes)
 {
   const flux::Publisher typed(*node_, topic("typed"), flux::PublisherOptions(), Blob::kFingerprint);
-  EXPECT_EQ(typed.slot_size(), 8192U) << "32 + 4096 + 71, in 4 KiB pages";
+  EXPECT_EQ(typed.slot_size(), 8192U) << "48 + 4096, in 4 KiB pages";
   const flux::Publisher untyped(*node_, topic("untyped"), flux::PublisherOptions());
   EXPECT_EQ(untyped.slot_size(), FLUX_UNTYPED_SLOT_SIZE);
   const flux::Publisher sized(*node_, topic("sized"), slots(4096, 4), Blob::kFingerprint);
@@ -170,12 +170,12 @@ TEST_F(Arena, AnArenaOffsetPastTheArenaIsRefused)
   // The same frame read with an arena one byte short of the run.
   const auto heap = f.heap();
   const flux::wire::Reader r(f.data(), f.size(), {heap.data(), 0});
-  EXPECT_TRUE(r.span<std::uint8_t>(8).empty());
+  EXPECT_TRUE(r.span<std::uint8_t>(12).empty());
   EXPECT_TRUE(r.bad());
 }
 
-// A descriptor past 1 GiB of the arena: offsets count 16-byte units, so a reader finds the run
-// at its byte position. The arena here is sparse anonymous memory, touched at one page.
+// A descriptor past 1 GiB of the arena, where its offset was once no byte position. The arena here
+// is sparse anonymous memory, touched at one page.
 TEST(ArenaWire, AFieldPastOneGibIsReadAtItsPosition)
 {
   using flux::wire::Desc;
@@ -188,11 +188,7 @@ TEST(ArenaWire, AFieldPastOneGibIsReadAtItsPosition)
   for (std::size_t i = 0; i < 64; ++i) {
     heap[kAt + i] = static_cast<std::byte>(i);
   }
-  std::uint32_t w = 0;
-  ASSERT_TRUE(flux::wire::wire(flux::wire::kHeapBase + kAt, &w));
-  EXPECT_EQ(w, flux::wire::kWireHeap + kAt / flux::wire::kArenaUnit);
-  EXPECT_FALSE(flux::wire::wire(flux::wire::kHeapBase + kAt + 8, &w)) << "off a unit";
-  const Desc d{w, 64};
+  const Desc d{flux::wire::kHeapBase + kAt, 64};
   std::vector<std::byte> frame(sizeof(Desc));
   std::memcpy(frame.data(), &d, sizeof(d));
   const flux::wire::Reader r(frame.data(), frame.size(), {heap, kSize});

@@ -384,7 +384,7 @@ fn check_slot_count(slot_count: u32) -> Result<()> {
 impl Channel {
     /// A process-private channel on the heap. A size or count of 0 is `sizing`'s.
     pub fn new(slot_size: u32, slot_count: u32) -> Result<Channel> {
-        let slot_size = sizing::slot_size(slot_size, None, false);
+        let slot_size = sizing::slot_size(slot_size, None)?;
         let slot_count = sizing::slot_count(slot_count, slot_size);
         check_slot_count(slot_count)?;
         Ok(Channel::from_segment(
@@ -1659,6 +1659,8 @@ pub mod hold;
 #[cfg(test)]
 pub(crate) use filler::{loan_soon, soon};
 #[cfg(test)]
+mod blocks;
+#[cfg(test)]
 mod fork_start;
 #[cfg(test)]
 mod grow;
@@ -1675,6 +1677,4 @@ mod race;
 mod release_twice;
 mod resize;
 mod shared;
-#[cfg(test)]
-mod trailer;
 mod view;

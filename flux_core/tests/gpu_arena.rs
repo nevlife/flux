@@ -6,7 +6,7 @@
 
 use std::ffi::{CStr, c_void};
 
-use flux_core::arena::{BLOCK_BYTES, GPU_POS, HEAP_POS, TRAILER_BYTES};
+use flux_core::arena::{GPU_POS, HEAP_POS};
 use flux_core::gpu::arena::{CHUNK, GpuArena, GpuArenaImport, Place};
 use flux_core::gpu::{Route, Stream, probe};
 use flux_core::{
@@ -229,7 +229,7 @@ fn subscribe_runs(cu: &Cuda) {
         assert_eq!(word(1), len as u64);
         let g = v
             .gpu_heap()
-            .expect("the trailer names a GPU arena this process imports");
+            .expect("the channel names a GPU arena this process imports");
         assert_ne!(g.device, 0);
         let off = word(0) - GPU_POS;
         assert!(off + len as u64 <= g.size as u64);
@@ -282,10 +282,43 @@ fn a_frame_names_its_device_run_to_a_subscriber_in_another_process() {
     in_child(test, &[("FLUX_GPU_ARENA_CHANNEL", name.clone())]);
 }
 
+/// A frame says how many chunks of the GPU arena it needs: one committed after the subscriber
+/// imported the arena, in a chunk made since, is reached all the same.
+#[test]
+fn a_frame_in_a_chunk_made_after_the_import_is_reached() {
+    if cuda().is_none() {
+        return;
+    }
+    let name = signpost_name(&format!("/g{}_later", std::process::id()), FINGERPRINT).unwrap();
+    let mem = MemoryPolicy::default();
+    let subs = DEFAULT_MAX_SUBSCRIBERS;
+    let stream = Stream::create().unwrap();
+    let host = Some(0);
+    let mut publisher =
+        Channel::create_on(&name, 4096, 4, subs, 0, FINGERPRINT, mem, stream, -1, host).unwrap();
+    let mut sub = Channel::open_on(&name, FINGERPRINT, mem, Stream::create().unwrap(), -1).unwrap();
+    let mut held = Vec::new();
+    for len in [3 << 20, 40 << 20, 70 << 20] {
+        let w = publisher.loan().unwrap();
+        // SAFETY: w is live.
+        let (_, off) = unsafe { w.heap().unwrap().alloc_device(len, 256) }.unwrap();
+        assert_eq!(w.commit_len(16), Published::Ok);
+        let v = sub.take().unwrap();
+        let g = v
+            .gpu_heap()
+            .expect("the channel names a GPU arena this process imports");
+        assert!(
+            off + len as u64 <= g.size as u64,
+            "{len}: {off} past {}",
+            g.size
+        );
+        held.push(v);
+    }
+}
+
 /// The other way: a CPU publisher's frame, one field in its slot and one run in the host arena,
 /// read on the device by a subscriber on a stream. The slot comes with the take's copy of the
-/// frame; the run is copied by the view's first `gpu_heap`. The second frame fills its slot, so
-/// its block list goes to the arena.
+/// frame; the run is copied by the view's first `gpu_heap`. The second frame fills its slot.
 #[test]
 fn a_gpu_subscriber_reads_a_cpu_frames_arena_run_on_the_device() {
     let Some(cu) = cuda() else { return };
@@ -314,7 +347,7 @@ fn a_gpu_subscriber_reads_a_cpu_frames_arena_run_on_the_device() {
     )
     .unwrap();
     let len = 3 << 20;
-    for (fill, used) in [(0x61u8, 16), (0x62, 4096 - TRAILER_BYTES)] {
+    for (fill, used) in [(0x61u8, 16), (0x62, 4096)] {
         let mut w = publisher.loan().unwrap();
         let heap = w.heap().unwrap();
         // SAFETY: w is live.
@@ -327,8 +360,7 @@ fn a_gpu_subscriber_reads_a_cpu_frames_arena_run_on_the_device() {
         assert_eq!(w.commit_len(used), Published::Ok);
 
         let v = sub.take().unwrap();
-        let list = if used == 16 { BLOCK_BYTES } else { 0 };
-        assert_eq!(v.data().len(), used + list + TRAILER_BYTES);
+        assert_eq!(v.data().len(), used);
         let g = v.gpu_heap().expect("a GPU subscriber's view of the frame");
         assert_eq!(g.frame, v.device_ptr());
         assert_eq!(g.count, 1, "the run, copied");

@@ -805,7 +805,7 @@ def test_a_header_past_the_aux_is_logged_once_with_its_field(node, monkeypatch):
     assert not clouds.publish(loan)
     want = (
         'over_logged: a message did not go out on device="cuda": header.frame_id (5000 B) did '
-        "not fit the aux (4096 B, 48 B used before it); header.stamp 5.000000007"
+        "not fit the aux (4096 B, 60 B used before it); header.stamp 5.000000007"
     )
     assert sum(want in line for line in logs.lines) == 1, logs.lines
     want = (
@@ -852,7 +852,7 @@ def test_a_string_past_the_slot_is_logged_once_with_its_field(node, monkeypatch)
     assert not pub.publish(m)
     want = (
         "slot_over_logged: a message did not go out: header.frame_id (9000 B) did not fit the slot "
-        "(8192 B, 48 B used before it); header.stamp 5.000000007"
+        "(8192 B, 60 B used before it); header.stamp 5.000000007"
     )
     assert sum(want in line for line in logs.lines) == 1, logs.lines
     m.header = header(5, "f" * 4096)
@@ -910,7 +910,7 @@ def test_gpu_frame_with_a_bad_aux_is_skipped(node, monkeypatch):
     good = bytearray(pack(Image, Image(header=header(1, "ok"))))
     # frame_id's descriptor (at 8) pointed past the aux.
     far = bytearray(good)
-    struct.pack_into("=I", far, 8, 1 << 20)
+    struct.pack_into("=Q", far, 8, 1 << 20)
 
     def send(aux):
         loan = raw.loan((0,))

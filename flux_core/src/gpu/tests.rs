@@ -1580,6 +1580,39 @@ mod channel {
         assert_eq!(segment_mappings(&name), 0, "kept after the device was done");
     }
 
+    /// A frame with arena blocks asks for larger slots as one without does, and arrives once the
+    /// publisher is on them, with its list.
+    #[test]
+    fn a_frame_with_blocks_past_the_slot_grows_it() {
+        if gpu().is_none() {
+            return;
+        }
+        let _route = Forced::route(super::Route::ShmDirect);
+        let name = topic("blockgrow");
+        let config = crate::PublisherConfig::default();
+        let stream = Stream::create().unwrap();
+        let mem = MemoryPolicy::default();
+        let mut publisher =
+            Channel::create_config(&name, &config, NO_SCHEMA, mem, stream, -1, None).unwrap();
+        let mut sub = subscriber(&name, Stream::default()).unwrap();
+        let want = publisher.slot_size() as usize + 1;
+        for _ in 0..500 {
+            let loan = publisher.loan().unwrap();
+            let heap = loan.heap().expect("the arena is on");
+            // SAFETY: loan is live.
+            assert!(unsafe { heap.alloc(64, 16) }.is_some());
+            // SAFETY: as above.
+            assert!(unsafe { heap.alloc_device(64, 16) }.is_some());
+            if loan.commit_len(want) == Published::Ok {
+                let v = sub.take().expect("the frame");
+                assert_eq!((v.data().len(), v.block_list().len()), (want, 2));
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the slot stayed at {}", publisher.slot_size());
+    }
+
     /// An aborted loan of a slot with device blocks waits for its stream. The publisher dropped
     /// meanwhile still gives the blocks back once the stream passes: 48 MiB of a 64 MiB arena fits
     /// again only then.

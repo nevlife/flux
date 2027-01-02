@@ -65,7 +65,7 @@ mod corpus {
         *s
     }
 
-    /// Per layout: frames of each length filled with one byte or with one (offset, count) pair over
+    /// Per layout: frames of each length filled with one byte or with one descriptor over
     /// and over, so descriptors point at aligned bytes in the frame and a fixed array can hold its
     /// N, and bit flips on each. Each layout must convert some, or the corpus never reaches the
     /// writer.
@@ -74,13 +74,14 @@ mod corpus {
         let mut seed = 0x9E37_79B9_7F4A_7C15;
         for pick in 0..u8::try_from(layouts().len()).unwrap() {
             let mut converted = 0;
-            for len in (0..=512).step_by(8) {
-                let pairs = (8..=64)
+            for len in (0..=528).step_by(12) {
+                let pairs = (0..=96)
                     .step_by(8)
-                    .flat_map(|at| (0..=3).map(move |n| [at, n]));
+                    .flat_map(|at| (0..=4).map(move |n| [at, n]));
                 let fills = [[0u32, 0], [u32::MAX, u32::MAX]].into_iter().chain(pairs);
                 for pair in fills {
-                    let bytes: Vec<u8> = pair.iter().flat_map(|w| w.to_ne_bytes()).collect();
+                    let [at, n] = pair;
+                    let bytes = crate::wire::desc(at as usize, n);
                     let mut buf = vec![pick];
                     buf.extend(bytes.iter().cycle().take(len));
                     converted += usize::from(cdr(&buf));

@@ -12,7 +12,7 @@ use std::sync::atomic::Ordering;
 use crate::arena::{self};
 use crate::gpu::arena::{GpuFrame, Place, import_for};
 use crate::gpu::{Fenced, Seam, Stream, ledger};
-use crate::layout::FrameMeta;
+use crate::layout::{FrameBlocks, FrameMeta, IN_GPU_ARENA, IN_HOST_ARENA};
 use crate::trace::event;
 
 use super::ChannelShared;
@@ -88,23 +88,54 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// The arena the frame's trailer names, read-only. None for a frame without one.
+    /// What the slot's header says of the frame's arena blocks. Another process can write it, so it
+    /// is copied once and the copy is what is checked and read.
+    fn blocks(&self) -> FrameBlocks {
+        // SAFETY: the borrow keeps the publisher off this slot.
+        unsafe { self.sh.seg.slot(self.slot).blocks.get().read_volatile() }
+    }
+
+    /// The arenas the frame has blocks in. Apart from `blocks`, which most frames' readers never
+    /// need: it is four more cache lines.
+    fn arenas(&self) -> u32 {
+        let at = self.sh.seg.slot(self.slot).blocks.get();
+        // SAFETY: a field of the slot's header, which the mapping holds.
+        let arenas = unsafe { &raw const (*at).arenas };
+        // SAFETY: the borrow keeps the publisher off this slot.
+        unsafe { arenas.read_volatile() }
+    }
+
+    /// The publisher's arena, read-only. None for a frame with no block in it.
     pub fn heap(&self) -> Option<&[u8]> {
-        let data = self.data();
+        if self.arenas() & IN_HOST_ARENA == 0 {
+            return None;
+        }
         let m = if let Some(m) = self.sh.arena_map.get() {
             m
         } else {
-            let m = arena::map_for(data)?;
+            // SAFETY: written before the first frame that says so was committed, never again.
+            let name = unsafe { self.sh.seg.ctrl().arenas.host.get().read_volatile() };
+            let m = arena::map_for(&name)?;
             self.sh.arena_map.get_or_init(|| m)
         };
-        m.names(data).then(|| m.bytes())
+        Some(m.bytes())
+    }
+
+    /// The frame's block list; for tests and the fuzzer.
+    #[doc(hidden)]
+    pub fn block_list(&self) -> Vec<(u64, u64)> {
+        let b = self.blocks();
+        let list = arena::blocks(&b, self.heap()).unwrap_or_default();
+        arena::entries_in(list, 0, u64::MAX, usize::MAX)
+            .flatten()
+            .collect()
     }
 
     /// How this subscriber reaches the frame's fields across `PCIe`. None for a CPU subscriber
     /// of a frame without GPU blocks, and while they cannot be imported or copied. Blocks on the
     /// other side are copied by the first call, and the view's later calls read the copy.
     pub fn gpu_heap(&self) -> Option<GpuHeap> {
-        let data = self.data();
+        let arenas = self.arenas();
         let stream = self
             .sh
             .gpu
@@ -112,8 +143,10 @@ impl Frame {
             .map(|g| &g.stream)
             .filter(|s| s.declared());
         let mut h = GpuHeap::default();
-        if let Some(t) = arena::gpu_trailer(data) {
-            let f = GpuFrame::decode(t)?;
+        if arenas & IN_GPU_ARENA != 0 {
+            // SAFETY: written before the first frame that says so was committed, never again.
+            let named = unsafe { self.sh.seg.ctrl().arenas.gpu.get().read_volatile() };
+            let f = GpuFrame::decode(&named)?;
             let m = self
                 .sh
                 .gpu_import
@@ -129,11 +162,12 @@ impl Frame {
             // shortcut: the process's first frame of an arena waits here, up to 1 s, for the
             // chunks made before it asked; ask when the channel attaches once a late reader is
             // seen to stall on it.
-            if m.id() != f.id || m.reach(f.chunks).is_err() {
+            let blocks = self.blocks();
+            if m.id() != f.id || m.reach(blocks.gpu_chunks).is_err() {
                 return None;
             }
             if f.place == Place::Device && stream.is_none() {
-                let list = arena::blocks(data, self.heap())?;
+                let list = arena::blocks(&blocks, self.heap())?;
                 return self.sh.copy_gpu_blocks(self.slot, self.ticket, m, list);
             }
             h.device = stream
@@ -147,7 +181,8 @@ impl Frame {
         if stream.is_some() {
             h.frame = self.device_ptr();
             if let Some(heap) = self.heap() {
-                let list = arena::blocks(data, Some(heap))?;
+                let b = self.blocks();
+                let list = arena::blocks(&b, Some(heap))?;
                 // A discrete GPU copies the host arena blocks to the device; registered host
                 // slots read them in place, and unregistered slots' fields have no device address.
                 let c = if self.sh.stages_to_device() {

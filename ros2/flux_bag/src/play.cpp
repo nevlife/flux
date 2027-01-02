@@ -447,8 +447,10 @@ private:
     flux_bag::RawMeta meta;
     flux_bag::AuxTail aux;
     if (!decode(msg, f, meta, aux)) {
+      const std::string why = flux_bag::other_format(f);
       RCLCPP_ERROR_ONCE(
-        node_.get_logger(), "%s: not a raw FluxFrame, skipped", msg.topic_name.c_str());
+        node_.get_logger(), "%s: %s, skipped", msg.topic_name.c_str(),
+        why.empty() ? "not a raw FluxFrame" : why.c_str());
       return;
     }
     if (meta.nbytes() != f.data_size) {

@@ -31,6 +31,7 @@ use super::ledger::{self, Held};
 use super::vmm;
 use crate::arena::{self as host_arena, Heap};
 use crate::error::{Error, Result};
+use crate::layout::GPU_ARENA_BYTES;
 use crate::sys::{self, PiMutex};
 
 /// One allocation each, and the publisher keeps one descriptor per chunk for later subscribers:
@@ -106,23 +107,21 @@ fn endpoint_of(id: u64) -> String {
     format!("/dev/shm/{ENDPOINT_PREFIX}arena-{id:016x}")
 }
 
-/// What a frame's GPU trailer says about the arena its blocks are in.
+/// What a control header says of the GPU arena its channel's frames have blocks in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GpuFrame {
     pub id: u64,
     pub uuid: [u8; 16],
     pub place: Place,
     pub size: usize,
-    /// Chunks made when the frame was committed: its blocks are inside them.
-    pub chunks: u32,
 }
 
 const DEVICE_TAG: u8 = 1;
 const HOST_NUMA_TAG: u8 = 2;
 
 impl GpuFrame {
-    pub fn encode(&self) -> [u8; host_arena::TRAILER_BYTES] {
-        let mut t = [0u8; host_arena::TRAILER_BYTES];
+    pub fn encode(&self) -> [u8; GPU_ARENA_BYTES] {
+        let mut t = [0u8; GPU_ARENA_BYTES];
         t[..8].copy_from_slice(&self.id.to_le_bytes());
         t[8..24].copy_from_slice(&self.uuid);
         let (tag, node) = match self.place {
@@ -132,15 +131,12 @@ impl GpuFrame {
         t[24] = tag;
         t[28..32].copy_from_slice(&node.to_le_bytes());
         t[32..40].copy_from_slice(&(self.size as u64).to_le_bytes());
-        t[40..44].copy_from_slice(&self.chunks.to_le_bytes());
         t
     }
 
-    /// None for a trailer no publisher of this build writes: another process wrote it.
-    pub fn decode(t: &[u8]) -> Option<GpuFrame> {
-        let t: &[u8; host_arena::TRAILER_BYTES] = t.try_into().ok()?;
+    /// None for bytes no publisher of this build writes: another process wrote it.
+    pub fn decode(t: &[u8; GPU_ARENA_BYTES]) -> Option<GpuFrame> {
         let u64_at = |i: usize| u64::from_le_bytes(t[i..i + 8].try_into().unwrap_or_default());
-        let u32_at = |i: usize| u32::from_le_bytes(t[i..i + 4].try_into().unwrap_or_default());
         let node = i32::from_le_bytes(t[28..32].try_into().ok()?);
         let place = match t[24] {
             DEVICE_TAG => Place::Device,
@@ -148,17 +144,13 @@ impl GpuFrame {
             _ => return None,
         };
         let size = usize::try_from(u64_at(32)).ok()?;
-        let chunks = u32_at(40);
-        let fits = size > 0
-            && size <= host_arena::MAX_GPU_ARENA_BYTES
-            && size.is_multiple_of(CHUNK)
-            && chunks as usize <= size / CHUNK;
+        let fits =
+            size > 0 && size <= host_arena::MAX_GPU_ARENA_BYTES && size.is_multiple_of(CHUNK);
         fits.then(|| GpuFrame {
             id: u64_at(0),
             uuid: t[8..24].try_into().unwrap_or_default(),
             place,
             size,
-            chunks,
         })
     }
 }
@@ -421,14 +413,13 @@ impl GpuArena {
         self.ordinal
     }
 
-    /// What a frame with blocks of this arena, committed now, says of it.
+    /// What the control header of a channel with blocks of this arena says of it.
     pub fn frame(&self) -> GpuFrame {
         GpuFrame {
             id: self.id,
             uuid: self.uuid,
             place: self.target.place,
             size: self.size,
-            chunks: self.chunks(),
         }
     }
 }
@@ -991,12 +982,11 @@ mod tests {
             uuid: [7; 16],
             place,
             size: 8 * CHUNK,
-            chunks: 3,
         }
     }
 
     #[test]
-    fn a_gpu_trailer_reads_back_as_written() {
+    fn a_named_gpu_arena_reads_back_as_written() {
         for place in [Place::Device, Place::HostNuma(1)] {
             let f = frame(place);
             assert_eq!(GpuFrame::decode(&f.encode()), Some(f));
@@ -1004,13 +994,13 @@ mod tests {
     }
 
     #[test]
-    fn a_gpu_trailer_no_publisher_writes_is_refused() {
+    fn a_gpu_arena_no_publisher_names_is_refused() {
         let mut t = frame(Place::Device).encode();
         t[24] = 9;
         assert_eq!(GpuFrame::decode(&t), None, "an unknown place");
         let bad = [
             GpuFrame {
-                chunks: 9,
+                size: 0,
                 ..frame(Place::Device)
             },
             GpuFrame {
@@ -1027,68 +1017,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn only_a_frame_whose_trailer_says_so_has_a_gpu_trailer() {
-        let mut frame = vec![0u8; 256];
-        let end = frame.len();
-        frame[end - 64..end].copy_from_slice(&host_arena::trailer(None, false, 0, 0));
-        assert!(host_arena::gpu_trailer(&frame).is_none());
-        frame[end - 64..end].copy_from_slice(&host_arena::trailer(None, true, 0, 0));
-        let t = host_arena::gpu_trailer(&frame).expect("a GPU trailer");
-        assert_eq!(t.as_ptr(), frame[end - 128..].as_ptr());
-        assert!(
-            host_arena::gpu_trailer(&frame[end - 100..]).is_none(),
-            "too short for both"
-        );
-    }
-
-    /// A list in the frame ends before its trailers; one in the arena is read from its mapping.
-    #[test]
-    fn a_block_list_is_where_the_trailer_says() {
-        let mut frame = vec![0u8; 256];
-        let end = frame.len();
-        let heap = vec![0u8; 4096];
-        let put = |frame: &mut Vec<u8>, gpu, at: u64, n| {
-            let t = host_arena::trailer(None, gpu, u32::try_from(at).unwrap(), n);
-            frame[end - 64..end].copy_from_slice(&t);
-        };
-        for (gpu, behind) in [(true, 128), (false, 64)] {
-            let fits = u32::try_from((end - behind) / host_arena::BLOCK_BYTES).unwrap();
-            put(&mut frame, gpu, 0, fits);
-            let l = host_arena::blocks(&frame, None).expect("a list up to the trailers");
-            assert_eq!((l.as_ptr(), l.len()), (frame.as_ptr(), end - behind));
-            put(&mut frame, gpu, 8, fits);
-            assert!(
-                host_arena::blocks(&frame, None).is_none(),
-                "into the trailer"
-            );
-            put(&mut frame, gpu, 0, u32::MAX);
-            assert!(host_arena::blocks(&frame, None).is_none());
-        }
-        // Descriptor offsets count UNITs: 4 is arena byte 64.
-        let at = host_arena::HEAP_BASE + 4;
-        put(&mut frame, false, at, 2);
-        assert!(
-            host_arena::blocks(&frame, None).is_none(),
-            "an arena not mapped"
-        );
-        let l = host_arena::blocks(&frame, Some(&heap)).expect("in the arena");
-        assert_eq!((l.as_ptr(), l.len()), (heap[64..].as_ptr(), 16));
-        put(&mut frame, false, at + (4096 - 64) / host_arena::UNIT, 2);
-        assert!(host_arena::blocks(&frame, Some(&heap)).is_none(), "past it");
-        put(&mut frame, false, host_arena::GPU_BASE, 1);
-        assert!(host_arena::blocks(&frame, Some(&heap)).is_none());
-        frame[end - 64] = b'x';
-        assert!(
-            host_arena::blocks(&frame, Some(&heap)).is_none(),
-            "no trailer"
-        );
-    }
-
-    /// Past the 1 GiB the arena once stopped at: a block there is mapped and named by a descriptor.
+    /// Past the 1 GiB the arena once stopped at: a block there is mapped.
     /// Uses about 1.1 GB of device memory while it runs.
     #[test]
-    fn a_block_past_one_gib_of_the_gpu_arena_is_mapped_and_named() {
+    fn a_block_past_one_gib_of_the_gpu_arena_is_mapped() {
         let Ok((core, _)) = vmm::vmm() else { return };
         if vmm::device_handle(core, 0).is_none() {
             return;
@@ -1098,8 +1030,6 @@ mod tests {
         let far = a.alloc(4096, 256).expect("a block past 1 GiB");
         assert!(far > 1 << 30, "{far:#x}");
         assert_ne!(a.device_ptr(far), 0);
-        let pos = host_arena::GPU_POS + far;
-        assert_eq!(host_arena::position(host_arena::wire(pos).unwrap()), pos);
         let f = a.frame();
         assert_eq!(
             GpuFrame::decode(&f.encode()).map(|g| g.size),

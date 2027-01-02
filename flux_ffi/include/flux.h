@@ -16,7 +16,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-#define FLUX_ABI_VERSION 7
+#define FLUX_ABI_VERSION 8
 
 #define FLUX_MAX_DIMS 8
 
@@ -47,17 +47,9 @@
 
 #define FLUX_NO_STAMP -1
 
-#define FLUX_ARENA_BASE 2147483648
+#define FLUX_ARENA_POS 72057594037927936
 
-#define FLUX_GPU_ARENA_BASE 3221225472
-
-#define FLUX_ARENA_UNIT 16
-
-#define FLUX_GPU_ARENA_POS 19327352832
-
-#define FLUX_ARENA_TRAILER_BYTES 64
-
-#define FLUX_GPU_ARENA_TRAILER_BYTES 128
+#define FLUX_GPU_ARENA_POS 144115188075855872
 
 #define FLUX_MAX_GPU_ARENA_BYTES 17179869184
 
@@ -250,8 +242,7 @@ typedef struct flux_gpu_block {
   uint64_t device;
 } flux_gpu_block;
 
-// A frame's fields across `PCIe`: the GPU arena's offset 0 (0 for none) and reach, the frame's
-// device address, and this subscriber's copies of `count` blocks (`FLUX_GPU_ARENA_POS`).
+// A frame's fields across `PCIe`: the GPU arena (0: none), the frame on the device, copied blocks.
 typedef struct flux_gpu_arena {
   uint64_t device;
   const uint8_t *host;

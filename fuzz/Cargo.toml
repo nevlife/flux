@@ -41,8 +41,8 @@ doc = false
 bench = false
 
 [[bin]]
-name = "trailer"
-path = "fuzz_targets/trailer.rs"
+name = "blocks"
+path = "fuzz_targets/blocks.rs"
 test = false
 doc = false
 bench = false

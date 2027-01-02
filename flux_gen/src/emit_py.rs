@@ -422,7 +422,7 @@ from flux import _check_adapter, _register_layout, _register_stamp_offset
 from flux._wire import ElemArray as _ElemArray, NullWriter as _NullWriter
 from flux._wire import Reader as _Reader, Writer as _Writer
 
-_check_adapter(1)
+_check_adapter(2)
 
 # Private names, so that no field or message name can rebind what the classes below call.
 _property = property

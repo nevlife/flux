@@ -22,9 +22,9 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <array>
 #include <cstdint>
 #include <cstring>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -253,26 +253,26 @@ auto overlapping_frame() -> Frame
   Frame f = frame_of<sensor_msgs::flux_msg::PointCloud2>(m);
   auto * bytes = static_cast<std::uint8_t *>(f.data());
   std::vector<std::size_t> names;
-  std::uint32_t longest = 0;
-  for (std::size_t at = 0; at + 8 <= f.size; at += 4) {
-    std::array<std::uint32_t, 2> desc{};
-    std::memcpy(desc.data(), bytes + at, sizeof desc);
+  std::uint64_t longest = 0;
+  for (std::size_t at = 0; at + sizeof(flux::wire::Desc) <= f.size; at += 4) {
+    flux::wire::Desc desc{};
+    std::memcpy(&desc, bytes + at, sizeof desc);
     const bool is_name =
-      desc[1] >= 1 && desc[1] <= n && desc[0] + desc[1] <= f.size &&
+      desc.len >= 1 && desc.len <= n && desc.off <= f.size - desc.len &&
       std::all_of(
-        bytes + desc[0], bytes + desc[0] + desc[1], [](std::uint8_t b) { return b == 'a'; });
+        bytes + desc.off, bytes + desc.off + desc.len, [](std::uint8_t b) { return b == 'a'; });
     if (!is_name) {
       continue;
     }
     names.push_back(at);
-    if (desc[1] == n) {
-      longest = desc[0];
+    if (desc.len == n) {
+      longest = desc.off;
     }
   }
   EXPECT_EQ(names.size(), n);
-  const std::array<std::uint32_t, 2> to{longest, n};
+  const flux::wire::Desc to{longest, n};
   for (const std::size_t at : names) {
-    std::memcpy(bytes + at, to.data(), sizeof to);
+    std::memcpy(bytes + at, &to, sizeof to);
   }
   return f;
 }
@@ -299,6 +299,88 @@ TEST(Cdr, FrameToMsgRefusesAFrameThatReadsTheSameBytesTwice)
   } catch (const std::runtime_error & e) {
     EXPECT_NE(std::string(e.what()).find("same bytes twice"), std::string::npos) << e.what();
   }
+}
+
+// The frame layout is read twice, in Rust (Type::write_cdr) and in C++ (the generated View): a
+// frame one of them takes, the other takes too, with the same message in it.
+template <class Adapter, class Msg>
+void expect_both_readers_agree(const Msg & m, std::uint32_t seed)
+{
+  const Frame good = frame_of<Adapter>(m);
+  const flux::Schemas::Type type = schemas().at(Adapter::kFingerprint);
+  std::mt19937 rng(seed);
+  std::size_t taken = 0;
+  std::size_t refused = 0;
+  for (int round = 0; round < 4000; ++round) {
+    Frame f;
+    f.words.assign(good.words.data(), good.words.data() + good.size / 8 + 1);
+    f.size = good.size;
+    auto * bytes = static_cast<std::uint8_t *>(f.data());
+    for (std::uint32_t n = rng() % 3; n != 0; --n) {
+      bytes[rng() % f.size] ^= static_cast<std::uint8_t>(1U << (rng() % 8));
+    }
+    if (rng() % 8 == 0) {
+      f.size = rng() % f.size;
+    }
+    std::vector<std::uint8_t> rust;
+    try {
+      rust.resize(type.cdr_size(f.data(), f.size));
+      type.write_cdr(f.data(), f.size, rust.data(), rust.size());
+    } catch (const flux::Error &) {
+      rust.clear();
+    }
+    bool cpp = true;
+    Msg out;
+    try {
+      frame_to_msg(typename Adapter::View(f.data(), f.size), out);
+    } catch (const std::runtime_error &) {
+      cpp = false;
+    }
+    ASSERT_EQ(!rust.empty(), cpp) << Adapter::kTypeName << " round " << round;
+    if (!cpp) {
+      ++refused;
+      continue;
+    }
+    ++taken;
+    // The same message again, as a frame of its own: no bit of the first one's layout left.
+    const Frame again = frame_of<Adapter>(out);
+    std::vector<std::uint8_t> back(type.cdr_size(again.words.data(), again.size));
+    type.write_cdr(again.words.data(), again.size, back.data(), back.size());
+    ASSERT_EQ(back, rust) << Adapter::kTypeName << " round " << round;
+  }
+  EXPECT_GT(taken, 200U);
+  EXPECT_GT(refused, 200U);
+}
+
+TEST(Cdr, RustAndCppTakeTheSameFrames)
+{
+  // An empty array said to be in an arena, of a frame read without one.
+  const sensor_msgs::msg::Image empty;
+  Frame f = frame_of<sensor_msgs::flux_msg::Image>(empty);
+  const flux::wire::Desc in_arena{flux::wire::kHeapBase, 0};
+  std::memcpy(static_cast<std::uint8_t *>(f.data()) + 48, &in_arena, sizeof in_arena);
+  EXPECT_THROW(
+    sensor_msgs::flux_msg::frame_to_msg(sensor_msgs::flux_msg::Image::View(f.data(), f.size)),
+    std::runtime_error);
+  EXPECT_THROW(
+    schemas().at(sensor_msgs::flux_msg::Image::kFingerprint).cdr_size(f.data(), f.size),
+    flux::Error);
+  sensor_msgs::msg::Image image;
+  image.header = header("camera");
+  image.encoding = "rgb8";
+  image.data = {1, 2, 3, 4, 5};
+  expect_both_readers_agree<sensor_msgs::flux_msg::Image>(image, 1);
+  sensor_msgs::msg::PointCloud2 cloud;
+  cloud.header = header("lidar");
+  cloud.fields.resize(2);
+  cloud.fields[0].name = "x";
+  cloud.fields[1].name = "intensity";
+  cloud.data = {1, 2, 3};
+  expect_both_readers_agree<sensor_msgs::flux_msg::PointCloud2>(cloud, 2);
+  sensor_msgs::msg::LaserScan scan;
+  scan.ranges = {1.0F, 2.0F};
+  scan.intensities = {3.0F};
+  expect_both_readers_agree<sensor_msgs::flux_msg::LaserScan>(scan, 3);
 }
 
 TEST(Cdr, AShortBufferIsRefusedInsteadOfAborting)

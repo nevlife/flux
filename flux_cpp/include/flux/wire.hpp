@@ -14,7 +14,7 @@
 // Hand-written code can use it; the offsets are the generated constants.
 //
 // A frame is [ scalar block | var region ]. Fixed values sit inline in the scalar block;
-// everything variable is an 8-byte descriptor {offset, length} pointing into the var region,
+// everything variable is a 12-byte descriptor {position, length} pointing into the var region,
 // offsets measured from the frame start so the blob stays pointer-free.
 //
 // A frame is written by another process, so Reader trusts none of it: every descriptor is
@@ -32,72 +32,26 @@ namespace flux::wire
 // Typed views over frame bytes, each made only after region() checked its bounds and alignment.
 // NOLINTBEGIN(cppcoreguidelines-pro-type-reinterpret-cast)
 
-struct Desc
+// What generated adapters expect of this header; raised with any change to it that one generated
+// before would read wrongly, such as the size of a descriptor. Python's is flux._ADAPTER_ABI.
+constexpr int kAdapterAbi = 2;
+
+// Where a variable-length field is, and its elements. A position's top byte says where its low 56
+// bits count from: 0 the frame's start, kHeapBase the publisher's arena, a shm file the channel
+// names (FLUX_ARENA_POS), kGpuBase its GPU arena (FLUX_GPU_ARENA_POS). Frames stay pointer-free.
+// Packed to 12 bytes on a 4-byte boundary: copied out to be read.
+struct __attribute__((packed, aligned(4))) Desc
 {
-  std::uint32_t off;
+  std::uint64_t off;
   std::uint32_t len;
 };
 
-static_assert(sizeof(Desc) == 8);
+static_assert(sizeof(Desc) == 12 && alignof(Desc) == 4);
 
-constexpr std::size_t kMaxFrameBytes = 0xFFFFFFFFu;  // descriptors are uint32
-
-// A descriptor offset at or past kWireHeap is kWireHeap + an offset into the publisher's arena in
-// kArenaUnit bytes, a shm file the frame's trailer names (FLUX_ARENA_BASE); from kWireGpu up the
-// same into its GPU arena (FLUX_GPU_ARENA_BASE). Frames stay pointer-free. Readers and writers
-// work in positions, bytes from 0: a slot's below kHeapBase, the arena's from it, the GPU
-// arena's from kGpuBase (FLUX_GPU_ARENA_POS). position() and wire() convert.
-constexpr std::uint32_t kWireHeap = std::uint32_t{1} << 31;
-constexpr std::uint32_t kWireGpu = std::uint32_t{3} << 30;
-constexpr std::size_t kArenaUnit = 16;
-constexpr std::size_t kHeapBase = kWireHeap;
-// Room the commit needs at the frame's end to name the arena: 64 bytes on an 8-byte boundary. The
-// list of the frame's arena blocks goes there too while the slot has room, else to the arena.
-constexpr std::size_t kHeapTrailer = 64 + 7;
-constexpr std::size_t kGpuBase = kHeapBase + std::size_t{kWireGpu - kWireHeap} * kArenaUnit;
+constexpr std::size_t kMaxFrameBytes = 0xFFFFFFFFu;  // the most a slot can be
+constexpr std::size_t kHeapBase = std::size_t{1} << 56;
+constexpr std::size_t kGpuBase = std::size_t{2} << 56;
 constexpr std::size_t kGpuArenaSpan = std::size_t{16} << 30;
-
-// A descriptor as readers and writers use it: `off` a position.
-struct Ref
-{
-  std::size_t off;
-  std::uint32_t len;
-};
-
-constexpr auto position(std::uint32_t w) noexcept -> std::size_t
-{
-  if (w >= kWireGpu) {
-    return kGpuBase + std::size_t{w - kWireGpu} * kArenaUnit;
-  }
-  if (w >= kWireHeap) {
-    return kHeapBase + std::size_t{w - kWireHeap} * kArenaUnit;
-  }
-  return w;
-}
-
-// False for an arena position off a kArenaUnit boundary, and past the range.
-constexpr auto wire(std::size_t pos, std::uint32_t * w) noexcept -> bool
-{
-  std::size_t base = 0;
-  std::size_t at = pos;
-  if (pos >= kGpuBase) {
-    base = kWireGpu;
-    at = pos - kGpuBase;
-  } else if (pos >= kHeapBase) {
-    base = kWireHeap;
-    at = pos - kHeapBase;
-  } else {
-    *w = static_cast<std::uint32_t>(pos);
-    return true;
-  }
-  if (at % kArenaUnit != 0 || at / kArenaUnit > 0xFFFFFFFFu - base) {
-    return false;
-  }
-  *w = static_cast<std::uint32_t>(base + at / kArenaUnit);
-  return true;
-}
-// A frame with GPU arena blocks has that arena's trailer too: 128 bytes on an 8-byte boundary.
-constexpr std::size_t kGpuTrailer = 128 + 7;
 // Device blocks start on this boundary, as cudaMalloc's do.
 constexpr std::size_t kDeviceAlign = 256;
 
@@ -362,7 +316,7 @@ class Reader
 {
 public:
   Reader() = default;
-  // `heap` is the arena the frame's trailer names, if any (flux::Frame::heap()), and `gpu`
+  // `heap` is the publisher's arena, if the frame has fields there (flux::Frame::heap()), and `gpu`
   // its GPU arena (flux::Frame::gpu_heap()).
   Reader(
     const void * base, std::size_t size, Span<const std::byte> heap = {},
@@ -414,16 +368,12 @@ public:
     return p != nullptr ? Span<const T>(reinterpret_cast<const T *>(p), n) : Span<const T>();
   }
 
-  auto desc(std::size_t off) const noexcept -> Ref
-  {
-    const Desc d = get<Desc>(off);
-    return {position(d.off), d.len};
-  }
+  auto desc(std::size_t off) const noexcept -> Desc { return get<Desc>(off); }
   // Element count of a variable array. 0 (and bad()) if its `esize`-byte elements do not fit, so
   // a loop bounded by it never indexes past the frame.
   auto len(std::size_t off, std::size_t esize, std::size_t align) const noexcept -> std::size_t
   {
-    const Ref d = desc(off);
+    const Desc d = desc(off);
     return region(d.off, d.len, esize, align) != nullptr ? d.len : 0;
   }
 
@@ -432,7 +382,7 @@ public:
   template <class T>
   auto span(std::size_t off) const noexcept -> Span<const T>
   {
-    const Ref d = desc(off);
+    const Desc d = desc(off);
     const std::byte * p = region(d.off, d.len, sizeof(T), alignof(T));
     return p != nullptr ? Span<const T>(reinterpret_cast<const T *>(p), d.len) : Span<const T>();
   }
@@ -443,7 +393,7 @@ public:
   template <class T>
   auto device(std::size_t off) const noexcept -> DeviceSpan<const T>
   {
-    const Ref d = desc(off);
+    const Desc d = desc(off);
     std::uint64_t base = gpu_.frame;
     std::size_t at = d.off;
     std::size_t size = size_;
@@ -473,7 +423,7 @@ public:
 
   auto str(std::size_t off) const noexcept -> std::string_view
   {
-    const Ref d = desc(off);
+    const Desc d = desc(off);
     const std::byte * p = region(d.off, d.len, 1, 1);
     return p != nullptr ? std::string_view(reinterpret_cast<const char *>(p), d.len)
                         : std::string_view();
@@ -482,7 +432,7 @@ public:
   // Entry `i` of a string array whose descriptor is at `off`.
   auto str_at(std::size_t off, std::size_t i) const noexcept -> std::string_view
   {
-    const Ref d = desc(off);
+    const Desc d = desc(off);
     if (region(d.off, d.len, sizeof(Desc), alignof(Desc)) == nullptr || i >= d.len) {
       bad_ = true;
       return {};
@@ -494,7 +444,7 @@ public:
   auto elem(std::size_t off, std::size_t i, std::size_t stride, std::size_t align) const noexcept
     -> std::size_t
   {
-    const Ref d = desc(off);
+    const Desc d = desc(off);
     if (region(d.off, d.len, stride, align) == nullptr || i >= d.len) {
       bad_ = true;
       return 0;
@@ -593,9 +543,7 @@ public:
     cap_(capacity),
     used_(scalar_bytes),
     scalar_(scalar_bytes),
-    trailer_(heap.alloc_device != nullptr ? kGpuTrailer : kHeapTrailer),
-    // No room for the trailer that names the arena: the slot alone it is.
-    heap_(scalar_bytes + trailer_ <= capacity ? heap : Heap{}),
+    heap_(heap),
     bad_(base == nullptr || scalar_bytes > capacity)
   {
     if (!bad_) {
@@ -662,17 +610,14 @@ public:
     std::uint64_t p = 0;
     if (n != 0) {
       std::uint64_t aoff = 0;
-      if (heap_.alloc_device != nullptr && n <= kGpuArenaSpan / sizeof(T)) {
+      if (heap_.alloc_device != nullptr && n <= 0xFFFFFFFFu && n <= kGpuArenaSpan / sizeof(T)) {
         p = heap_.alloc_device(heap_, n * sizeof(T), kDeviceAlign, &aoff);
       }
       if (p == 0) {
         bad_ = true;
         return {};
       }
-      if (!wire(kGpuBase + static_cast<std::size_t>(aoff), &d.off)) {
-        bad_ = true;
-        return {};
-      }
+      d.off = kGpuBase + aoff;
       d.len = static_cast<std::uint32_t>(n);
     }
     std::memcpy(dp, &d, sizeof(d));
@@ -747,7 +692,7 @@ public:
       bad_ = true;
       return false;
     }
-    return put_str(position(d.off) + i * sizeof(Desc), s);
+    return put_str(d.off + i * sizeof(Desc), s);
   }
 
   // Reserve n element blocks of `stride` bytes and return the first one's frame offset;
@@ -777,10 +722,7 @@ public:
     if (heap_.base == nullptr) {
       heap_.base = static_cast<std::byte *>(const_cast<void *>(p)) - aoff;  // NOLINT
     }
-    Desc d{0, static_cast<std::uint32_t>(n)};
-    if (!wire(kHeapBase + static_cast<std::size_t>(aoff), &d.off)) {
-      return false;
-    }
+    const Desc d{kHeapBase + aoff, static_cast<std::uint32_t>(n)};
     std::memcpy(dp, &d, sizeof(d));
     return true;
   }
@@ -846,17 +788,15 @@ private:
       return nullptr;
     }
     const bool heap = heap_.alloc != nullptr;
-    const std::size_t cap = heap && cap_ >= trailer_ ? cap_ - trailer_ : cap_;
-    const std::size_t limit = heap ? kHeapBase : kMaxFrameBytes;
     const std::size_t start = detail::align_up(used_, align);
     std::byte * p = nullptr;
     std::size_t where = 0;
     if (!heap || in_slot || n == 0) {
-      if (start <= cap && n <= (cap - start) / esize && start + n * esize <= limit) {
+      if (start <= cap_ && n <= (cap_ - start) / esize) {
         p = base_ + start;
         where = start;
         used_ = start + n * esize;
-      } else if (!heap && start <= limit && n <= (limit - start) / esize) {
+      } else if (!heap && start <= kMaxFrameBytes && n <= (kMaxFrameBytes - start) / esize) {
         // Past the slot: size() keeps counting, and the commit asks for that many bytes.
         used_ = start + n * esize;
       }
@@ -872,11 +812,7 @@ private:
       bad_ = true;
       return nullptr;
     }
-    Desc d{0, static_cast<std::uint32_t>(n)};
-    if (!wire(where, &d.off)) {
-      bad_ = true;
-      return nullptr;
-    }
+    const Desc d{where, static_cast<std::uint32_t>(n)};
     std::memcpy(dp, &d, sizeof(d));
     if (zero) {
       std::memset(p, 0, n * esize);
@@ -891,7 +827,6 @@ private:
   std::size_t cap_ = 0;
   std::size_t used_ = 0;
   std::size_t scalar_ = 0;
-  std::size_t trailer_ = kHeapTrailer;
   Heap heap_;
   bool bad_ = false;
 };

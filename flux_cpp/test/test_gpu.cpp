@@ -15,6 +15,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -687,7 +688,9 @@ void expect_cpu_fields_on_device(
   const auto data = b.alloc__data(std::size_t{3} << 20);
   ASSERT_EQ(data.size(), std::size_t{3} << 20);
   std::memset(data.data(), 0x5a, data.size());
-  const std::array<std::size_t, 3> lens{10, 100'000, 20};
+  // More blocks than a slot's header lists, so the list is in the arena too.
+  std::array<std::size_t, 16> lens{10, 100'000, 20};
+  std::fill(lens.begin() + 3, lens.end(), 5);
   const auto items = b.alloc__items(lens.size());
   for (std::size_t i = 0; i < lens.size(); ++i) {
     const auto ids = items[i].alloc__ids(lens.at(i));

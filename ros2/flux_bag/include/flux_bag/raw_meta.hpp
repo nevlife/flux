@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <string>
 
 namespace flux_bag
 {
@@ -128,17 +129,28 @@ struct AuxTail
 };
 
 // A recorded FluxFrame of codec "raw" and the aux tail of its meta. The fields of `f` and aux.aux
-// point into `in`.
+// point into `in`. False for a frame of another format too, whose bytes are laid out otherwise;
+// `other_format` then says so.
 inline auto read_frame(
   const std::uint8_t * in, std::size_t size, FluxFrameFields & f, RawMeta & meta,
   AuxTail & aux) -> bool
 {
-  if (!FluxFrameCdr::read(in, size, f) || f.codec != "raw") {
+  if (!FluxFrameCdr::read(in, size, f) || f.format_version != kFormatVersion || f.codec != "raw") {
     return false;
   }
   const std::size_t used = meta.read(f.meta, f.meta_size);
   return used != 0 &&
          aux.read(static_cast<const std::uint8_t *>(f.meta) + used, f.meta_size - used);
+}
+
+// That `f`, which read_frame refused, is of another format; empty when it is not.
+inline auto other_format(const FluxFrameFields & f) -> std::string
+{
+  if (f.format_version == kFormatVersion) {
+    return {};
+  }
+  return "recorded in FluxFrame format " + std::to_string(f.format_version) +
+         ", and this flux_bag reads format " + std::to_string(kFormatVersion) + " only";
 }
 
 }  // namespace flux_bag

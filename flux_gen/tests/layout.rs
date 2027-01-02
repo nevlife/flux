@@ -23,15 +23,21 @@ const GOLDEN: &[Golden] = &[
     ("Pose", 48, &[("position__x", 0), ("orientation__z", 40)]),
     (
         "PointCloud",
-        32,
-        &[("x", 0), ("y", 8), ("z", 16), ("width", 24), ("height", 28)],
+        44,
+        &[
+            ("x", 0),
+            ("y", 12),
+            ("z", 24),
+            ("width", 36),
+            ("height", 40),
+        ],
     ),
-    ("Labeled", 16, &[("label", 0), ("values", 8)]),
-    ("Trajectory", 8, &[("poses", 0)]),
-    ("TensorList", 8, &[("tensors", 0)]),
-    ("Tensor", 16, &[("shape", 0), ("data", 8)]),
-    ("Event", 24, &[("stamp", 0), ("tags", 8), ("values", 16)]),
-    ("Names", 16, &[("fixed_tags", 0), ("dyn_tags", 8)]),
+    ("Labeled", 24, &[("label", 0), ("values", 12)]),
+    ("Trajectory", 12, &[("poses", 0)]),
+    ("TensorList", 12, &[("tensors", 0)]),
+    ("Tensor", 24, &[("shape", 0), ("data", 12)]),
+    ("Event", 32, &[("stamp", 0), ("tags", 8), ("values", 20)]),
+    ("Names", 24, &[("fixed_tags", 0), ("dyn_tags", 12)]),
 ];
 
 fn try_build(msg: &Message, reg: &Registry) -> Result<Layout, LayoutError> {

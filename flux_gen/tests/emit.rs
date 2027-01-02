@@ -310,7 +310,7 @@ fn a_one_element_array_gets_the_accessors_of_an_array() {
         "flux::wire::Span<const double> part__v() const noexcept { return r_.block<double>(",
         "flux::wire::Span<double> part_one__0__v() noexcept { return w_.block<double>(",
         "flux::wire::Span<const double> v() const noexcept { return r_->block<double>(at_ + 0, 1); }",
-        "flux::wire::Span<std::uint16_t> code() noexcept { return w_->block<std::uint16_t>(at_ + 8, 1); }",
+        "flux::wire::Span<std::uint16_t> code() noexcept { return w_->block<std::uint16_t>(at_ + 12, 1); }",
     ] {
         assert!(cpp.contains(line), "{line}");
     }
@@ -332,7 +332,7 @@ fn a_one_element_array_gets_the_accessors_of_an_array() {
         "        return self._r.block(4, np.float32, 1)\n",
         "        return self._w.block_view(4, np.float32, 1)\n",
         "        return self._r.block(self._at + 0, np.float64, 1)\n",
-        "        return self._w.block_view(self._at + 8, np.uint16, 1)\n",
+        "        return self._w.block_view(self._at + 12, np.uint16, 1)\n",
     ] {
         assert!(py.contains(line), "{line}");
     }

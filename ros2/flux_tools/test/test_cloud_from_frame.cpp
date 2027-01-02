@@ -87,7 +87,7 @@ TEST(CloudFromFrame, RefusesFieldNamesThatShareBytes)
   ASSERT_TRUE(b.ok__());
   const std::size_t size = b.size__();
   flux::wire::Desc fields{};
-  std::memcpy(&fields, buf.data() + 24, sizeof fields);
+  std::memcpy(&fields, buf.data() + 28, sizeof fields);
   const flux::wire::Desc whole{0, static_cast<std::uint32_t>(size)};
   for (std::size_t i = 0; i < n; ++i) {
     std::memcpy(buf.data() + fields.off + i * Cloud::FieldsElem::kStride, &whole, sizeof whole);

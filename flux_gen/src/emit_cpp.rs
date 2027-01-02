@@ -488,6 +488,7 @@ namespace {ns}::flux_msg
 // {type_name} as a flux flat frame ({tier} tier).
 struct {name}
 {{
+  static_assert(flux::wire::kAdapterAbi == 2, "regenerate this header against this flux");
   static constexpr const char * kTypeName = "{type_name}";
   static constexpr std::uint64_t kFingerprint = 0x{fp:016X}ull;
   static constexpr std::size_t kScalarBytes = {scalar};

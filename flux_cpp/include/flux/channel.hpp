@@ -569,7 +569,7 @@ public:
   {
     return flux_frame_publish_ns(raw());
   }
-  // The arena the frame's trailer names, read-only; empty for none.
+  // The publisher's arena, read-only; empty for a frame with no field in it.
   [[nodiscard]] auto heap() const noexcept -> wire::Span<const std::byte>
   {
     std::size_t n = 0;
@@ -584,11 +584,7 @@ public:
     if (!flux_frame_gpu_arena(raw(), &g)) {
       return {};
     }
-    static_assert(wire::kWireHeap == FLUX_ARENA_BASE && wire::kWireGpu == FLUX_GPU_ARENA_BASE);
-    static_assert(wire::kArenaUnit == FLUX_ARENA_UNIT && wire::kGpuBase == FLUX_GPU_ARENA_POS);
-    // The trailers, padded to their 8-byte boundary.
-    static_assert(wire::kHeapTrailer == FLUX_ARENA_TRAILER_BYTES + 7);
-    static_assert(wire::kGpuTrailer == FLUX_GPU_ARENA_TRAILER_BYTES + 7);
+    static_assert(wire::kHeapBase == FLUX_ARENA_POS && wire::kGpuBase == FLUX_GPU_ARENA_POS);
     static_assert(wire::kGpuArenaSpan == FLUX_MAX_GPU_ARENA_BYTES);
     static_assert(sizeof(wire::GpuBlock) == sizeof(flux_gpu_block));
     static_assert(offsetof(wire::GpuBlock, host) == offsetof(flux_gpu_block, host));

@@ -13,7 +13,7 @@ namespace flux_bag
 // The fields of one flux_msgs/msg/FluxFrame, referenced rather than owned, so the frame bytes
 // go from the flux slot into the serialized buffer with one copy and no message object.
 // The FluxFrame layout this writes and reads.
-inline constexpr std::uint32_t kFormatVersion = 1;
+inline constexpr std::uint32_t kFormatVersion = 2;
 
 struct FluxFrameFields
 {

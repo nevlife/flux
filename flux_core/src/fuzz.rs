@@ -14,8 +14,8 @@ use crate::channel::{Channel, Frame};
 use crate::discovery::{SignpostView, map_validate, segment_name};
 use crate::gpu::arena::{CHUNK, GpuFrame};
 use crate::layout::{
-    ControlHeader, INIT_READY, LAYOUT_VERSION, MAGIC, NO_SCHEMA, SIGNPOST_BYTES, SegmentLayout,
-    SignpostPage, layout_config_ok,
+    ControlHeader, FrameBlocks, GPU_ARENA_BYTES, INIT_READY, LAYOUT_VERSION, MAGIC, NO_SCHEMA,
+    SIGNPOST_BYTES, SegmentLayout, SignpostPage, layout_config_ok,
 };
 use crate::manifest::{parse_signpost, read_entry, read_key};
 use crate::qos::{MemoryPolicy, QoS};
@@ -73,39 +73,39 @@ pub fn frame(data: &[u8]) {
     }
 }
 
-/// Whatever a publisher leaves at a frame's end, the block list read from it is inside the frame
-/// or the arena mapping, a GPU trailer that decodes names a sound arena, and every entry kept is
-/// inside its arena. The first two bytes split the rest into the frame and a stand-in arena.
-pub fn trailer(data: &[u8]) {
-    let Some((&[a, b], rest)) = data.split_first_chunk::<2>() else {
+/// Whatever a publisher leaves in the headers, the block list read from them is inside the slot
+/// header or the arena mapping, a GPU arena that decodes is a sound one, and every entry kept is
+/// inside its arena. The input is the frame's blocks, the GPU arena's name and a stand-in arena.
+pub fn blocks(data: &[u8]) {
+    let Some((head, rest)) = data.split_first_chunk::<{ size_of::<FrameBlocks>() }>() else {
         return;
     };
-    let (frame, heap) = rest.split_at(usize::from(u16::from_le_bytes([a, b])).min(rest.len()));
+    let Some((gpu, heap)) = rest.split_first_chunk::<GPU_ARENA_BYTES>() else {
+        return;
+    };
+    // SAFETY: plain integers, for which any bytes are a value, read unaligned.
+    let b: FrameBlocks = unsafe { std::ptr::read_unaligned(head.as_ptr().cast()) };
     let mut gpu_size = heap.len();
-    if let Some(f) = arena::gpu_trailer(frame).and_then(GpuFrame::decode) {
+    if let Some(f) = GpuFrame::decode(gpu) {
         assert!(f.size.is_multiple_of(CHUNK) && f.size <= arena::MAX_GPU_ARENA_BYTES);
-        assert!(f.chunks as usize <= f.size / CHUNK, "chunks past the arena");
         gpu_size = f.size;
     }
-    let Some(list) = arena::blocks(frame, Some(heap)) else {
+    let Some(list) = arena::blocks(&b, Some(heap)) else {
         return;
     };
-    let inside = |r: &[u8]| {
-        r.as_ptr_range().start <= list.as_ptr() && list.as_ptr_range().end <= r.as_ptr_range().end
+    let inside = |from: *const u8, len: usize| {
+        from <= list.as_ptr() && list.as_ptr_range().end <= from.wrapping_add(len)
     };
     assert!(
-        inside(frame) || inside(heap),
-        "a list outside the frame and the arena"
+        inside((&raw const b).cast(), size_of_val(&b)) || inside(heap.as_ptr(), heap.len()),
+        "a list outside the header and the arena"
     );
     touch(list);
     for (from, to, size) in [
         (arena::HEAP_POS, arena::GPU_POS, heap.len()),
         (arena::GPU_POS, u64::MAX, gpu_size),
     ] {
-        for (off, len) in arena::entries_in(list, from, to, size)
-            .into_iter()
-            .flatten()
-        {
+        for (off, len) in arena::entries_in(list, from, to, size).flatten() {
             assert!((from..to).contains(&off) && off - from + len <= size as u64);
         }
     }
@@ -234,10 +234,13 @@ pub fn lag(view: &Frame) -> u64 {
 
 #[cfg(test)]
 mod corpus {
-    use super::{attach, frame, roster, trailer};
-    use crate::arena::{self, GPU_BASE, HEAP_BASE};
+    use super::{attach, blocks, frame, roster};
+    use crate::arena::{GPU_POS, HEAP_POS};
     use crate::gpu::arena::{CHUNK, GpuFrame, Place};
-    use crate::layout::{ControlHeader, SegmentLayout, StorageKind};
+    use crate::layout::{
+        BlockRef, ControlHeader, FrameBlocks, GPU_ARENA_BYTES, INLINE_BLOCKS, SegmentLayout,
+        StorageKind,
+    };
 
     // Deterministic, so a failure names one seed.
     fn next(s: &mut u64) -> u64 {
@@ -286,51 +289,58 @@ mod corpus {
         run(roster, crate::layout::SIGNPOST_BYTES + 64, 512);
     }
 
-    /// Sound trailers, with the list in the frame and in the arena, and a GPU trailer or none;
-    /// then their bits flipped. Random blobs almost never carry the magic.
+    /// Sound block lists, in the header and in the arena, and a GPU arena or none; then their bits
+    /// flipped. Random blobs almost never name a list in range.
     #[test]
-    fn trailer_corpus() {
-        run(trailer, 600, 512);
+    fn blocks_corpus() {
+        run(blocks, 600, 512);
         let mut seed = 0x51F1_5EED_0BAD_CAFE;
         for round in 0..2048u32 {
-            let gpu = round % 2 == 0;
-            let n = u32::try_from(below(&mut seed, 6)).unwrap();
             let in_arena = round % 4 >= 2;
-            let tail = if gpu { 128 } else { 64 };
-            let body = 8 * below(&mut seed, 8);
-            let list_len = 8 * n as usize;
-            let frame_len = body + if in_arena { 0 } else { list_len } + tail;
-            let heap_len = 64 + below(&mut seed, 512);
-            let mut buf = vec![0u8; 2 + frame_len + heap_len];
-            buf[..2].copy_from_slice(&u16::try_from(frame_len).unwrap().to_le_bytes());
-            let list_at = if in_arena { HEAP_BASE + 1 } else { body as u64 };
-            let entry_at = if in_arena {
-                2 + frame_len + 16
-            } else {
-                2 + body
+            let n = below(&mut seed, INLINE_BLOCKS + 1);
+            let entry = |i: usize| BlockRef {
+                pos: if i.is_multiple_of(2) {
+                    HEAP_POS
+                } else {
+                    GPU_POS
+                } + 16 * i as u64,
+                len: 16,
             };
-            for i in 0..list_len / 8 {
-                let off = if i % 2 == 0 { HEAP_BASE } else { GPU_BASE } + 8 * i as u64;
-                let e = &mut buf[entry_at + 8 * i..entry_at + 8 * i + 8];
-                e[..4].copy_from_slice(&u32::try_from(off).unwrap().to_le_bytes());
-                e[4..].copy_from_slice(&8u32.to_le_bytes());
+            let mut b = FrameBlocks {
+                count: u32::try_from(n).unwrap(),
+                ..FrameBlocks::default()
+            };
+            let mut heap = vec![0u8; 512 + below(&mut seed, 512)];
+            if in_arena {
+                b.list_pos = HEAP_POS + 16;
+                for i in 0..n {
+                    let at = 16 + 16 * i;
+                    heap[at..at + 8].copy_from_slice(&entry(i).pos.to_ne_bytes());
+                    heap[at + 8..at + 16].copy_from_slice(&entry(i).len.to_ne_bytes());
+                }
+            } else {
+                for i in 0..n {
+                    b.list[i] = entry(i);
+                }
             }
-            let end = 2 + frame_len;
-            if gpu {
+            let mut buf = vec![0u8; size_of::<FrameBlocks>()];
+            // SAFETY: buf holds the struct's size, and its bytes are all initialized integers.
+            unsafe { std::ptr::write_unaligned(buf.as_mut_ptr().cast(), b) };
+            if round % 2 == 0 {
                 let f = GpuFrame {
                     id: next(&mut seed),
                     uuid: [3; 16],
                     place: Place::Device,
                     size: CHUNK,
-                    chunks: 1,
                 };
-                buf[end - 128..end - 64].copy_from_slice(&f.encode());
+                buf.extend_from_slice(&f.encode());
+            } else {
+                buf.extend_from_slice(&[0; GPU_ARENA_BYTES]);
             }
-            let t = arena::trailer(None, gpu, u32::try_from(list_at).unwrap(), n);
-            buf[end - 64..end].copy_from_slice(&t);
-            trailer(&buf);
+            buf.extend_from_slice(&heap);
+            blocks(&buf);
             let span = buf.len();
-            flips(&mut seed, &mut buf, span, trailer);
+            flips(&mut seed, &mut buf, span, blocks);
         }
     }
 

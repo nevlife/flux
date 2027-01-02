@@ -1,11 +1,10 @@
 //! The process's arena: one shm file a frame's fields can live in past its slot.
 //!
-//! A frame names arena bytes by offset, never by pointer, so a subscriber maps the file wherever
-//! it lands and a Python reader reads it as it reads a slot. A descriptor offset at or past
-//! `HEAP_BASE` and below `GPU_BASE` is `HEAP_BASE` + an arena offset in `UNIT`s; the frame ends
-//! in a trailer naming the file. Offsets from `GPU_BASE` up are the GPU arena's (`gpu::arena`).
-//! Readers work in positions, bytes from 0: a slot's below `HEAP_POS`, the arena's from it, the
-//! GPU arena's from `GPU_POS`. `position` and `wire` convert.
+//! A frame names arena bytes by position, never by pointer, so a subscriber maps the file wherever
+//! it lands and a Python reader reads it as it reads a slot. A position's top byte says where its
+//! low 56 bits count from: 0 the frame's first byte, `HEAP_POS` this arena, `GPU_POS` the GPU
+//! arena (`gpu::arena`). The slot header lists the blocks a frame owns (`FrameBlocks`), and the
+//! control header names the arenas.
 //! The publisher frees what a frame owns when it claims that frame's slot again, so the slot's
 //! reader counts guard the arena bytes too.
 //!
@@ -29,7 +28,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use crate::discovery::name_still_bound;
 use crate::error::{Error, Result};
 use crate::gpu::MappingRegistration;
-use crate::layout::LAYOUT_VERSION;
+use crate::layout::{ARENA_NAME_BYTES as NAME_BYTES, BlockRef, FrameBlocks, LAYOUT_VERSION};
 use crate::qos::MemoryPolicy;
 use crate::sys::{self, LiveFd, PiMutex};
 
@@ -37,56 +36,13 @@ mod heap;
 
 pub(crate) use heap::Heap;
 
-pub const HEAP_BASE: u64 = 1 << 31;
-pub const GPU_BASE: u64 = 3 << 30;
-/// Descriptors are u32: the arena has the third quarter of their range, the GPU arena the fourth,
-/// each value one `UNIT`. Every block starts on a `UNIT` boundary (the allocator's grain).
-pub const UNIT: u64 = 16;
+pub const HEAP_POS: u64 = 1 << 56;
+pub const GPU_POS: u64 = 2 << 56;
 pub const MAX_ARENA_BYTES: usize = 16 << 30;
 /// The GPU arena reserves this much address space; chunks are mapped into it as blocks need them.
 pub const MAX_GPU_ARENA_BYTES: usize = MAX_ARENA_BYTES;
-pub const HEAP_POS: u64 = HEAP_BASE;
-pub const GPU_POS: u64 = HEAP_POS + (GPU_BASE - HEAP_BASE) * UNIT;
-
-/// The position a descriptor offset names.
-pub fn position(wire: u32) -> u64 {
-    let w = u64::from(wire);
-    if w >= GPU_BASE {
-        GPU_POS + (w - GPU_BASE) * UNIT
-    } else if w >= HEAP_BASE {
-        HEAP_POS + (w - HEAP_BASE) * UNIT
-    } else {
-        w
-    }
-}
-
-/// The descriptor offset of a position; None for an arena position off a `UNIT` boundary or
-/// past the range.
-pub fn wire(pos: u64) -> Option<u32> {
-    let (base, at) = if pos >= GPU_POS {
-        (GPU_BASE, pos - GPU_POS)
-    } else if pos >= HEAP_POS {
-        (HEAP_BASE, pos - HEAP_POS)
-    } else {
-        return u32::try_from(pos).ok();
-    };
-    if !at.is_multiple_of(UNIT) {
-        return None;
-    }
-    u32::try_from(base + at / UNIT).ok()
-}
-/// A frame with arena blocks ends in the GPU arena's trailer when it has GPU blocks, then this
-/// one: its magic, the arena's name, and the list of the blocks, by descriptor offset and length.
-/// The list is in the frame before the trailers when it fits the slot, else in the arena.
-pub const TRAILER_BYTES: usize = 64;
-pub const GPU_TRAILER_BYTES: usize = 2 * TRAILER_BYTES;
-/// One entry of the list: the block's descriptor offset and length, each a little-endian u32.
-pub const BLOCK_BYTES: usize = 8;
-const MAGIC: [u8; 16] = *b"flux-arena-v2\0\0\0";
-/// The same trailer, after a GPU arena's.
-const MAGIC_GPU: [u8; 16] = *b"flux-arena-g2\0\0\0";
-const NAME_BYTES: usize = 40;
-const LIST_AT: usize = TRAILER_BYTES - 8;
+/// One entry of a block list: a `BlockRef`.
+pub const BLOCK_BYTES: usize = size_of::<BlockRef>();
 /// The creator holds a read lock on it while it lives; the sweep unlinks a file nobody holds.
 pub(crate) const LOCK_BYTE: i64 = 0;
 /// Pages are reserved this far at a time, ahead of the highest block, so a full `/dev/shm` fails
@@ -512,98 +468,49 @@ impl Arena {
     pub fn name(&self) -> &str {
         &self.name
     }
-}
 
-/// The trailer naming `arena`, or no arena (a frame with only GPU blocks), and the list of
-/// `blocks` at descriptor offset `list`; `gpu` when a GPU arena's trailer comes before it.
-pub fn trailer(arena: Option<&Arena>, gpu: bool, list: u32, blocks: u32) -> [u8; TRAILER_BYTES] {
-    let mut t = [0u8; TRAILER_BYTES];
-    t[..MAGIC.len()].copy_from_slice(if gpu { &MAGIC_GPU } else { &MAGIC });
-    if let Some(a) = arena {
-        let n = a.name.len().min(NAME_BYTES - 1);
-        t[MAGIC.len()..MAGIC.len() + n].copy_from_slice(&a.name.as_bytes()[..n]);
+    /// The name as a control header carries it.
+    pub(crate) fn key(&self) -> [u8; NAME_BYTES] {
+        let mut key = [0u8; NAME_BYTES];
+        let n = self.name.len().min(NAME_BYTES - 1);
+        key[..n].copy_from_slice(&self.name.as_bytes()[..n]);
+        key
     }
-    t[LIST_AT..LIST_AT + 4].copy_from_slice(&list.to_le_bytes());
-    t[LIST_AT + 4..].copy_from_slice(&blocks.to_le_bytes());
-    t
 }
 
-fn has_magic(t: &[u8]) -> bool {
-    t.get(..MAGIC.len())
-        .is_some_and(|m| m == MAGIC || m == MAGIC_GPU)
-}
-
-/// The list of the blocks `frame` owns, in either arena, as its trailer gives it: in the frame
-/// before its trailers, or in `heap`, the arena the trailer names.
-pub fn blocks<'a>(frame: &'a [u8], heap: Option<&'a [u8]>) -> Option<&'a [u8]> {
-    let t = frame.get(frame.len().checked_sub(TRAILER_BYTES)?..)?;
-    if !has_magic(t) {
+/// A frame's block list as its header gives it: in the header, or in `heap`, the host arena.
+pub fn blocks<'a>(b: &'a FrameBlocks, heap: Option<&'a [u8]>) -> Option<&'a [u8]> {
+    let len = BLOCK_BYTES.checked_mul(b.count as usize)?;
+    if b.list_pos == 0 {
+        let list = (&raw const b.list).cast::<u8>();
+        // SAFETY: `list` is plain integers without padding, and the slice borrows `b`.
+        let list = unsafe { std::slice::from_raw_parts(list, size_of_val(&b.list)) };
+        return list.get(..len);
+    }
+    if b.list_pos >= GPU_POS {
         return None;
     }
-    let u32_at = |i: usize| u32::from_le_bytes(t[i..i + 4].try_into().unwrap_or_default());
-    let at = u64::from(u32_at(LIST_AT));
-    let len = BLOCK_BYTES.checked_mul(u32_at(LIST_AT + 4) as usize)?;
-    if at < HEAP_BASE {
-        let behind = if t[..MAGIC.len()] == MAGIC_GPU {
-            GPU_TRAILER_BYTES
-        } else {
-            TRAILER_BYTES
-        };
-        let at = usize::try_from(at).ok()?;
-        let end = at.checked_add(len)?;
-        return (end <= frame.len().checked_sub(behind)?).then(|| &frame[at..end]);
-    }
-    if at >= GPU_BASE {
-        return None;
-    }
-    let at = usize::try_from((at - HEAP_BASE) * UNIT).ok()?;
+    let at = usize::try_from(b.list_pos.checked_sub(HEAP_POS)?).ok()?;
     heap?.get(at..at.checked_add(len)?)
 }
 
-/// The entries of a block `list` whose positions are in `from..to`, as (position, length); None
-/// when one of them runs past `size` bytes from `from`.
+/// The entries of a block `list` whose positions are in `from..to`, as (position, length); None in
+/// place of one that runs past `size` bytes from `from`. Each is read once and checked as it is
+/// read: a list in the arena is memory another process can still write.
 pub fn entries_in(
     list: &[u8],
     from: u64,
     to: u64,
     size: usize,
-) -> Option<impl Iterator<Item = (u64, u64)> + '_> {
-    let u32_at = |b: [u8; 4]| u32::from_le_bytes(b);
-    let mine = list
-        .as_chunks::<BLOCK_BYTES>()
+) -> impl Iterator<Item = Option<(u64, u64)>> + '_ {
+    let u64_at = |b: &[u8]| u64::from_ne_bytes(b.try_into().unwrap_or_default());
+    let size = size as u64;
+    list.as_chunks::<BLOCK_BYTES>()
         .0
         .iter()
-        .map(move |&[o0, o1, o2, o3, l0, l1, l2, l3]| {
-            (
-                position(u32_at([o0, o1, o2, o3])),
-                u64::from(u32_at([l0, l1, l2, l3])),
-            )
-        })
-        .filter(move |&(off, _)| (from..to).contains(&off));
-    let fits = mine
-        .clone()
-        .all(|(off, len)| off - from + len <= size as u64);
-    fits.then_some(mine)
-}
-
-/// `frame` without its arena trailers (the GPU arena's too): the frame itself when it has none.
-/// None for a GPU trailer the frame is too short to hold.
-pub fn body(frame: &[u8]) -> Option<&[u8]> {
-    let Some(at) = frame.len().checked_sub(TRAILER_BYTES) else {
-        return Some(frame);
-    };
-    match &frame[at..at + MAGIC.len()] {
-        m if *m == MAGIC => Some(&frame[..at]),
-        m if *m == MAGIC_GPU => frame.get(..frame.len().checked_sub(GPU_TRAILER_BYTES)?),
-        _ => Some(frame),
-    }
-}
-
-/// The GPU arena's trailer in `frame`, if its own says one comes before it.
-pub fn gpu_trailer(frame: &[u8]) -> Option<&[u8]> {
-    let at = frame.len().checked_sub(GPU_TRAILER_BYTES)?;
-    let t = frame.get(at..)?;
-    (t[TRAILER_BYTES..TRAILER_BYTES + MAGIC_GPU.len()] == MAGIC_GPU).then(|| &t[..TRAILER_BYTES])
+        .map(move |e| (u64_at(&e[..8]), u64_at(&e[8..])))
+        .filter(move |&(off, _)| (from..to).contains(&off))
+        .map(move |(off, len)| (len <= size && off - from <= size - len).then_some((off, len)))
 }
 
 /// A clean exit leaves no file. Subscribers keep their mappings; a crash leaves it to the sweep.
@@ -647,15 +554,6 @@ impl ArenaMap {
         unsafe { std::slice::from_raw_parts(self.base.as_ptr(), self.size) }
     }
 
-    /// Whether `frame`'s trailer names this arena. Per frame, so it only compares bytes.
-    pub fn names(&self, frame: &[u8]) -> bool {
-        frame
-            .len()
-            .checked_sub(TRAILER_BYTES)
-            .and_then(|at| frame.get(at..))
-            .is_some_and(|t| has_magic(t) && t[MAGIC.len()..MAGIC.len() + NAME_BYTES] == self.name)
-    }
-
     /// The device address of the mapping's start with its first `bytes` registered with
     /// `device`; 0 when they could not be, and for a device other than the first one asked.
     pub(crate) fn device_reach(&self, bytes: usize, device: i32) -> u64 {
@@ -679,22 +577,14 @@ impl Drop for ArenaMap {
 /// Shared by every holder in the process, as segment mappings are.
 static MAPS: PiMutex<Vec<Weak<ArenaMap>>> = PiMutex::new(Vec::new());
 
-/// The arena name in `frame`'s trailer, if it has one naming an arena of this layout.
-fn trailer_name(frame: &[u8]) -> Option<[u8; NAME_BYTES]> {
-    let t = frame.get(frame.len().checked_sub(TRAILER_BYTES)?..)?;
-    if !has_magic(t) {
+/// The arena a control header names, mapped read-only. None for a name that is not an arena of
+/// this layout this user owns.
+pub fn map_for(key: &[u8; NAME_BYTES]) -> Option<Arc<ArenaMap>> {
+    let key = *key;
+    let name = CStr::from_bytes_until_nul(&key).ok()?.to_str().ok()?;
+    if !is_arena_entry(name.strip_prefix('/')?) {
         return None;
     }
-    let mut key = [0u8; NAME_BYTES];
-    key.copy_from_slice(t.get(MAGIC.len()..MAGIC.len() + NAME_BYTES)?);
-    let name = CStr::from_bytes_until_nul(&key).ok()?.to_str().ok()?;
-    is_arena_entry(name.strip_prefix('/')?).then_some(key)
-}
-
-/// The arena `frame`'s trailer names, mapped read-only. None for a frame without one, and for a
-/// name that is not an arena this user owns.
-pub fn map_for(frame: &[u8]) -> Option<Arc<ArenaMap>> {
-    let key = trailer_name(frame)?;
     let mut maps = MAPS.lock();
     maps.retain(|w| w.strong_count() > 0);
     if let Some(m) = maps
@@ -704,7 +594,6 @@ pub fn map_for(frame: &[u8]) -> Option<Arc<ArenaMap>> {
     {
         return Some(m);
     }
-    let name = CStr::from_bytes_until_nul(&key).ok()?.to_str().ok()?;
     let fd = sys::shm_open(name, libc::O_RDONLY).ok()?;
     let st = sys::fstat(fd.as_raw_fd()).ok()?;
     if !st.ours() || st.size == 0 || st.size > MAX_ARENA_BYTES {
@@ -989,30 +878,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn positions_and_descriptor_offsets_convert_both_ways() {
-        let gib = 1u64 << 30;
-        for pos in [
-            0,
-            4096,
-            HEAP_POS,
-            HEAP_POS + UNIT,
-            HEAP_POS + gib,
-            HEAP_POS + 16 * gib - UNIT,
-            GPU_POS,
-            GPU_POS + 256,
-        ] {
-            let w = wire(pos).expect("a descriptor offset");
-            assert_eq!(position(w), pos, "{pos:#x}");
-        }
-        assert_eq!(wire(HEAP_POS + 8), None, "off a UNIT boundary");
-        assert_eq!(wire(GPU_POS + 16 * gib), None, "past u32");
-        assert_eq!(
-            position(u32::try_from(HEAP_BASE).unwrap() - 1),
-            HEAP_BASE - 1
-        );
-    }
-
     /// An arena past 1 GiB: a block there has a descriptor offset, and a list there is found and
     /// read back as positions. The memory is sparse, so only the touched pages are used.
     #[test]
@@ -1031,43 +896,61 @@ mod tests {
         let mut grow = |_, _| Ok(());
         let mut h = Heap::new(base, size as u64, COMMIT_STEP, Some(&mut grow)).unwrap();
         let big = h.alloc(3 << 29, 16, &mut grow).unwrap();
-        let far = h.alloc(64, 16, &mut grow).unwrap();
+        let far = h.alloc(13 * 16, 16, &mut grow).unwrap();
         assert!(far > 1 << 30, "{far:#x}");
-        let w = wire(HEAP_POS + far).expect("a descriptor offset past 1 GiB");
-        assert_eq!(position(w), HEAP_POS + far);
-        // A list of one entry naming `far` itself, in the arena at `far`.
-        let mut entry = [0u8; BLOCK_BYTES];
-        entry[..4].copy_from_slice(&w.to_le_bytes());
-        entry[4..].copy_from_slice(&64u32.to_le_bytes());
+        // A list of 13 entries, more than a header holds, in the arena at `far`.
         let far_at = usize::try_from(far).unwrap();
-        // SAFETY: far has 64 bytes in the mapping.
-        let dst = unsafe { base.as_ptr().add(far_at) };
-        // SAFETY: as above; nothing else writes there.
-        unsafe { std::ptr::copy_nonoverlapping(entry.as_ptr(), dst, BLOCK_BYTES) };
-        let mut frame = vec![0u8; 128];
-        frame[64..].copy_from_slice(&trailer(None, false, w, 1));
+        // SAFETY: far has room for 13 entries in the mapping, on a 16-byte boundary.
+        let entries: *mut BlockRef = unsafe { base.as_ptr().add(far_at) }.cast();
+        for i in 0..13 {
+            let e = BlockRef {
+                pos: HEAP_POS + far,
+                len: i as u64,
+            };
+            // SAFETY: as above; nothing else writes there.
+            let to = unsafe { entries.add(i) };
+            // SAFETY: as above.
+            unsafe { to.write(e) };
+        }
+        let mut b = FrameBlocks {
+            count: 13,
+            list_pos: HEAP_POS + far,
+            ..FrameBlocks::default()
+        };
         // SAFETY: mapped above with size; read only below.
         let heap = unsafe { std::slice::from_raw_parts(base.as_ptr(), size) };
-        let list = blocks(&frame, Some(heap)).expect("the list past 1 GiB");
-        assert_eq!(list, &entry);
-        let got: Vec<_> = entries_in(list, HEAP_POS, GPU_POS, size).unwrap().collect();
-        assert_eq!(got, [(HEAP_POS + far, 64)]);
+        let list = blocks(&b, Some(heap)).expect("the list past 1 GiB");
+        let got: Vec<_> = entries_in(list, HEAP_POS, GPU_POS, size)
+            .flatten()
+            .collect();
+        assert!(got.iter().copied().eq((0..13).map(|n| (HEAP_POS + far, n))));
+        let none = entries_in(list, HEAP_POS, GPU_POS, far_at + 11).collect::<Vec<_>>();
+        assert_eq!(none[11], Some((HEAP_POS + far, 11)));
+        assert_eq!(none[12], None, "one byte past the arena");
+        assert!(blocks(&b, None).is_none(), "an arena not mapped");
+        b.list_pos = HEAP_POS + size as u64 - 64;
+        assert!(blocks(&b, Some(heap)).is_none(), "past the arena");
+        b.list_pos = GPU_POS;
+        assert!(blocks(&b, Some(heap)).is_none(), "in the GPU arena");
+        b.list_pos = 0;
+        assert!(blocks(&b, Some(heap)).is_none(), "past the header's list");
         h.free(far);
         h.free(big);
         // SAFETY: mapped above; nothing points into it any more.
         unsafe { sys::munmap(base, size) };
     }
 
+    fn key(name: &str) -> [u8; NAME_BYTES] {
+        let mut k = [0u8; NAME_BYTES];
+        k[..name.len()].copy_from_slice(name.as_bytes());
+        k
+    }
+
     #[test]
-    fn a_trailer_names_an_arena_only_by_its_prefix() {
-        let mut frame = vec![0u8; 128];
-        frame[64..80].copy_from_slice(&MAGIC);
-        frame[80..92].copy_from_slice(b"/etc/passwd\0");
-        assert!(map_for(&frame).is_none());
-        assert!(map_for(&frame[..10]).is_none());
-        let name = format!("/{}{:016x}", prefix(), 7);
-        frame[80..80 + name.len()].copy_from_slice(name.as_bytes());
-        assert!(trailer_name(&frame).is_some());
+    fn only_a_name_with_the_arena_prefix_is_mapped() {
+        assert!(map_for(&key("/etc/passwd")).is_none());
+        assert!(map_for(&key("")).is_none());
+        assert!(map_for(&[b'/'; NAME_BYTES]).is_none(), "no NUL");
     }
 
     /// Liveness by lock, not by pid: a pid can be another namespace's, or reused.
@@ -1125,13 +1008,8 @@ mod tests {
             }
         }
 
-        /// A frame whose trailer names this arena.
-        fn frame(&self) -> Vec<u8> {
-            let mut frame = vec![0u8; 8];
-            let mut t = trailer(None, false, 0, 0);
-            t[MAGIC.len()..MAGIC.len() + self.name.len()].copy_from_slice(self.name.as_bytes());
-            frame.extend_from_slice(&t);
-            frame
+        fn key(&self) -> [u8; NAME_BYTES] {
+            key(&self.name)
         }
     }
 
@@ -1141,22 +1019,21 @@ mod tests {
         }
     }
 
-    /// A frame gets the mapping of the arena its trailer names, also while another arena is
+    /// A header gets the mapping of the arena it names, also while another arena is
     /// mapped, and none for an arena file of no bytes or past the largest arena.
     #[test]
-    fn a_frame_maps_the_arena_its_trailer_names_and_no_other() {
+    fn a_header_maps_the_arena_it_names_and_no_other() {
         let a = FakeArena::new(4096, 0xA1);
         let b = FakeArena::new(4096, 0xB2);
-        let ma = map_for(&a.frame()).expect("arena a");
-        let mb = map_for(&b.frame()).expect("arena b");
+        let ma = map_for(&a.key()).expect("arena a");
+        let mb = map_for(&b.key()).expect("arena b");
         assert_eq!((ma.bytes()[0], mb.bytes()[0]), (0xA1, 0xB2));
-        assert!(ma.names(&a.frame()) && !ma.names(&b.frame()));
         drop((ma, mb));
         let largest = FakeArena::new(MAX_ARENA_BYTES as u64, 0xC3);
-        assert_eq!(map_for(&largest.frame()).map(|m| m.bytes()[0]), Some(0xC3));
+        assert_eq!(map_for(&largest.key()).map(|m| m.bytes()[0]), Some(0xC3));
         for size in [0, MAX_ARENA_BYTES as u64 + 4096] {
             let bad = FakeArena::new(size, 0xD4);
-            assert!(map_for(&bad.frame()).is_none(), "{size} bytes");
+            assert!(map_for(&bad.key()).is_none(), "{size} bytes");
         }
     }
 }

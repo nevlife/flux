@@ -6,6 +6,7 @@ use common::{one_element, test_registry};
 use flux_gen::cdr::{cdr_size, write_cdr};
 use flux_gen::flatten::flatten_message;
 use flux_gen::layout::{Layout, build_layout};
+use flux_gen::wire::desc;
 
 fn labeled() -> Layout {
     let reg = test_registry();
@@ -14,9 +15,8 @@ fn labeled() -> Layout {
 
 /// A Labeled frame: `label` = `text`, `values` empty.
 fn frame(text: &[u8]) -> Vec<u8> {
-    let mut f = vec![0u8; 16];
-    f[..4].copy_from_slice(&16u32.to_ne_bytes());
-    f[4..8].copy_from_slice(&u32::try_from(text.len()).unwrap().to_ne_bytes());
+    let mut f = vec![0u8; 24];
+    f[..12].copy_from_slice(&desc(24, u32::try_from(text.len()).unwrap()));
     f.extend_from_slice(text);
     f
 }

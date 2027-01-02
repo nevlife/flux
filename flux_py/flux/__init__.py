@@ -98,7 +98,7 @@ __all__ = [
 ]
 
 # 0: the slot of the fingerprint's generated type (its scalar block, SLOT_STRING_BYTES for its
-# own strings and the arena trailer, in pages), or UNTYPED_SLOT_SIZE without one.
+# own strings, in pages), or UNTYPED_SLOT_SIZE without one.
 DEFAULT_SLOT_SIZE = _flux.DEFAULT_SLOT_SIZE
 UNTYPED_SLOT_SIZE = _flux.UNTYPED_SLOT_SIZE
 SLOT_STRING_BYTES = _flux.SLOT_STRING_BYTES
@@ -110,7 +110,7 @@ _TICK_NS = _flux.DEFAULT_TICK_NS
 _ROS_LOOK_S = 1.0
 # What generated modules expect of flux._wire and the names they import; raised with any change
 # to those, so a module generated against another flux fails at import, not in a frame.
-_ADAPTER_ABI = 1
+_ADAPTER_ABI = 2
 
 
 def _check_adapter(version):
