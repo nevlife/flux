@@ -366,8 +366,9 @@ pub struct Channel {
     _not_sync: PhantomData<Cell<()>>,
 }
 
+/// From 1: 0 is a subscription's while it is not attached.
 fn next_attach_generation() -> u32 {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
+    static NEXT: AtomicU32 = AtomicU32::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
