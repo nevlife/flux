@@ -8,8 +8,10 @@
 
 #include <gtest/gtest.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -247,5 +249,44 @@ TEST_F(Arena, AdoptTakesAScopesBufferWithoutACopy)
   EXPECT_GE(mine, static_cast<const void *>(heap.data()));
   EXPECT_LT(mine, static_cast<const void *>(heap.data() + heap.size()));
 }
+
+// The child's allocator cannot tell the block's size, so a success would lose the contents.
+// NOLINTBEGIN(cppcoreguidelines-no-malloc,cppcoreguidelines-owning-memory): realloc is tested
+TEST_F(Arena, AForkedChildsReallocOfAScopesBufferFailsAndLeavesIt)
+{
+  const flux::Publisher pub(*node_, topic("realloc"), slots(kSlot, 2), Blob::kFingerprint);
+  constexpr std::size_t kBytes = 4096;
+  std::uint8_t * p = nullptr;
+  {
+    const flux::ArenaScope scope;
+    if (!scope.open()) {
+      GTEST_SKIP() << "needs LD_PRELOAD=libflux_heaphook.so";
+    }
+    p = static_cast<std::uint8_t *>(std::malloc(kBytes));
+  }
+  ASSERT_NE(p, nullptr);
+  std::memset(p, 9, kBytes);
+  const auto kept = [&] { return std::count(p, p + kBytes, 9) == kBytes; };
+  const pid_t child = fork();
+  if (child == 0) {
+    for (const std::size_t n : {2 * kBytes, kBytes / 2}) {
+      if (std::realloc(p, n) != nullptr) {
+        _exit(1);
+      }
+    }
+    _exit(kept() ? 0 : 2);
+  }
+  int status = 0;
+  ASSERT_EQ(waitpid(child, &status, 0), child);
+  ASSERT_TRUE(WIFEXITED(status));
+  EXPECT_EQ(WEXITSTATUS(status), 0) << "1: realloc gave a block, 2: the contents changed";
+  EXPECT_TRUE(kept());
+  // The parent's own realloc still moves the contents.
+  auto * q = static_cast<std::uint8_t *>(std::realloc(p, 2 * kBytes));
+  ASSERT_NE(q, nullptr);
+  EXPECT_EQ(std::count(q, q + kBytes, 9), kBytes);
+  std::free(q);
+}
+// NOLINTEND(cppcoreguidelines-no-malloc,cppcoreguidelines-owning-memory)
 
 }  // namespace

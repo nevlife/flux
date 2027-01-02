@@ -169,6 +169,10 @@ pub unsafe extern "C" fn realloc(p: *mut c_void, n: usize) -> *mut c_void {
         return std::ptr::null_mut();
     }
     let from_arena = in_arena(p);
+    if from_arena && FORKED.load(Ordering::Relaxed) {
+        // The child cannot ask the parent's allocator how much to copy: fail, p left as it is.
+        return std::ptr::null_mut();
+    }
     if !from_arena && scoped().is_none() {
         // SAFETY: glibc's pointer.
         return unsafe { __libc_realloc(p, n) };
