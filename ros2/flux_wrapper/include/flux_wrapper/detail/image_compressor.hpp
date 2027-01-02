@@ -26,7 +26,7 @@ namespace flux_wrapper
 // falls behind only the latest image is encoded, and each image is encoded once however many
 // subscribe. Both paths as Publisher and Subscription; on the flux path the compressed topic is a
 // flux channel, mirrored to ROS when asked. It takes rgb8, bgr8, rgba8, bgra8 and mono8; another
-// encoding is logged once and not encoded.
+// encoding, or an image without all its rows, is logged once and not encoded.
 class ImageCompressor
 : public detail::DerivedTopic<sensor_msgs::msg::Image, sensor_msgs::msg::CompressedImage>
 {
@@ -118,6 +118,7 @@ private:
     } else {
       ref.data = host.data();
     }
+    ref.size = v.size();
     ref.width = v.width();
     ref.height = v.height();
     ref.step = v.step();

@@ -1407,6 +1407,7 @@ def _jpeg():
             [
                 p,
                 p,
+                sz,
                 ctypes.c_int,
                 p,
                 u32,
@@ -1663,7 +1664,7 @@ class ImageCompressor(_DerivedTopic):
     """Encodes the images of a topic as JPEG into <topic>/compressed, a sensor_msgs/CompressedImage
     in image_transport's compressed format, as C++ flux_wrapper::ImageCompressor and with its
     encoder, on a thread of its own (see _DerivedTopic). It takes rgb8, bgr8, rgba8, bgra8 and
-    mono8; another encoding is logged once and not encoded.
+    mono8; another encoding, or an image without all its rows, is logged once and not encoded.
     """
 
     def __init__(
@@ -1725,9 +1726,11 @@ class ImageCompressor(_DerivedTopic):
             self._fail("an image was not compressed", f"encoding '{enc}' is not taken")
             return
         lib = _jpeg()
+        data = v.data
         if not lib.flux_wrapper_jpeg_encode(
             self._e,
-            _address(v.data),
+            _address(data),
+            len(data),
             0,
             None,
             v.width,

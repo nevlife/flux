@@ -2946,19 +2946,39 @@ auto jpeg_error(const Decoded & d) -> int
   return worst;
 }
 
-auto encode(flux_wrapper::detail::JpegEncoder & e, const Image & m, const void * device = nullptr)
-  -> std::vector<std::uint8_t>
+auto image_ref(const Image & m, const void * device = nullptr) -> flux_wrapper::detail::ImageRef
 {
   flux_wrapper::detail::ImageRef ref;
   ref.data = device != nullptr ? static_cast<const std::uint8_t *>(device) : m.data.data();
+  ref.size = m.data.size();
   ref.on_device = device != nullptr;
   ref.width = m.width;
   ref.height = m.height;
   ref.step = m.step;
   ref.encoding = m.encoding;
+  return ref;
+}
+
+auto encode(flux_wrapper::detail::JpegEncoder & e, const Image & m, const void * device = nullptr)
+  -> std::vector<std::uint8_t>
+{
   std::vector<std::uint8_t> out;
-  EXPECT_TRUE(e.encode(ref, 95, out)) << m.encoding << ": " << e.error();
+  EXPECT_TRUE(e.encode(image_ref(m, device), 95, out)) << m.encoding << ": " << e.error();
   return out;
+}
+
+// One byte fewer than height x step, and a step one byte short of the width: neither is read.
+void expect_short_images_refused(
+  flux_wrapper::detail::JpegEncoder & e, const Image & m, const void * device = nullptr)
+{
+  std::vector<std::uint8_t> out;
+  flux_wrapper::detail::ImageRef ref = image_ref(m, device);
+  --ref.size;
+  EXPECT_FALSE(e.encode(ref, 95, out)) << m.encoding;
+  EXPECT_NE(e.error().find("do not hold"), std::string::npos) << e.error();
+  ref = image_ref(m, device);
+  ref.step = static_cast<std::uint32_t>(ref.size / ref.height) - 1;
+  EXPECT_FALSE(e.encode(ref, 95, out)) << m.encoding;
 }
 }  // namespace
 
@@ -2982,6 +3002,7 @@ TEST(Jpeg, TheCpuEncoderTakesEachEightBitEncoding)
     EXPECT_EQ(d.height, kJpegH) << enc;
     EXPECT_EQ(d.components, std::string(enc) == "mono8" ? 1 : 3) << enc;
     EXPECT_LE(jpeg_error(d), 8) << enc;
+    expect_short_images_refused(*e, gradient_image(enc, 0));
   }
   flux_wrapper::detail::ImageRef yuyv;
   const Image m = gradient_image("rgb8", 0);
@@ -3012,6 +3033,8 @@ TEST(Jpeg, TheGpuEncoderTakesHostAndDeviceImages)
       const Decoded d = decode_jpeg(jpeg.data(), jpeg.size());
       EXPECT_EQ(d.width, kJpegW) << enc;
       EXPECT_LE(jpeg_error(d), 8) << enc << (device != nullptr ? " on the device" : "");
+      const Image tight = gradient_image(enc, 0);
+      expect_short_images_refused(*e, tight, device);
     }
   }
 #endif
@@ -3049,6 +3072,37 @@ TEST_F(WrapperTest, CompressedPublishesTheJpegOnItsOwnTopic)
   pub.set_compressed(flux_wrapper::Compressed::Off);
   EXPECT_EQ(pub.compressor(), nullptr);
   EXPECT_THROW(pub.set_jpeg_quality(0), std::invalid_argument);
+}
+
+// As in Python. Good images alternate with the bad ones, so their output shows that the bad ones
+// were reached.
+TEST_F(WrapperTest, CompressedRefusesAnImageWithoutAllItsRows)
+{
+  flux_wrapper::PublisherOptions options;
+  options.compressed = flux_wrapper::Compressed::Always;
+  options.jpeg_backend = flux_wrapper::JpegBackend::Cpu;
+  flux_wrapper::Publisher<Image> pub(node(), "short_image", rclcpp::QoS(4), options);
+  const Image m = gradient_image("rgb8", 0);
+  Image few_rows = m;
+  few_rows.height = 8000;
+  few_rows.header.stamp.sec = 6;
+  Image narrow = m;
+  narrow.step = 1;
+  narrow.header.stamp.sec = 6;
+  std::atomic<int> good{0};
+  std::atomic<int> bad{0};
+  std::atomic<bool> done{false};
+  flux_wrapper::Subscription<sensor_msgs::msg::CompressedImage> sub(
+    node(), "short_image/compressed", rclcpp::QoS(4),
+    [&](const flux_wrapper::View<sensor_msgs::msg::CompressedImage> & v) {
+      ++(v.stamp().sec == 5 ? good : bad);
+      done = good >= 10 || bad > 0;
+    });
+  const Image * sent[] = {&few_rows, &m, &narrow, &m};
+  std::size_t i = 0;
+  run_until(done, [&] { EXPECT_TRUE(pub.publish(*sent[i++ % 4])); });
+  EXPECT_GE(good, 10);
+  EXPECT_EQ(bad, 0);
 }
 
 TEST_F(WrapperTest, OnDemandEncodesOnlyWhileTheCompressedTopicHasASubscriber)

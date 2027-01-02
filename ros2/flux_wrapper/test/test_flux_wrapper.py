@@ -1,6 +1,7 @@
 import ctypes
 import gc
 import glob
+import itertools
 import os
 import struct
 import subprocess
@@ -27,6 +28,7 @@ from rclpy.qos import qos_profile_system_default
 from rclpy.serialization import deserialize_message
 from rclpy.serialization import serialize_message
 from rclpy.task import Future
+from sensor_msgs.msg import CompressedImage
 from sensor_msgs.msg import Image
 from sensor_msgs.msg import Imu
 from sensor_msgs.msg import PointCloud2
@@ -1585,6 +1587,29 @@ def test_the_python_compressor_writes_what_the_cpp_decoder_reads(node):
         assert encoding == enc
         assert jpeg_error(data, enc, step) <= 8, enc
         pub.set_compressed("off")
+
+
+def test_compressed_refuses_an_image_without_all_its_rows(node):
+    """As C++: too few bytes for height x step, or a step too small for the width."""
+    pub = flux_wrapper.Publisher(
+        node, Image, "py_short_image", 4, compressed="always", jpeg_backend="cpu"
+    )
+    stamps, done = [], threading.Event()
+
+    def on_jpeg(v):
+        stamps.append(v.header.stamp.sec)
+        if len(stamps) >= 10:
+            done.set()
+
+    sub = flux_wrapper.Subscription(node, CompressedImage, "py_short_image/compressed", on_jpeg, 4)
+    few_rows, narrow = gradient_image("rgb8"), gradient_image("rgb8")
+    few_rows.height, narrow.step = 8000, 1
+    few_rows.header.stamp.sec = narrow.header.stamp.sec = 6
+    good = gradient_image("rgb8")
+    images = itertools.cycle([few_rows, good, narrow, good])
+    run_until(node, sub, done, lambda: pub.publish(next(images)))
+    assert len(stamps) >= 10
+    assert set(stamps) == {5}
 
 
 def test_on_demand_encodes_only_while_the_compressed_topic_has_a_subscriber(node):

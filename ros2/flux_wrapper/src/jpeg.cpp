@@ -50,6 +50,22 @@ auto unsupported(std::string_view encoding) -> std::string
          "'; it takes rgb8, bgr8, rgba8, bgra8 and mono8";
 }
 
+// Whether `in` holds every byte an encoder reads: its dimensions come from the message as they are.
+auto holds_its_rows(const ImageRef & in, std::string & error) -> bool
+{
+  Layout l{};
+  if (
+    layout(in.encoding, l) &&
+    in.step >= static_cast<std::uint64_t>(in.width) * static_cast<std::uint64_t>(l.components) &&
+    in.size >= static_cast<std::uint64_t>(in.step) * in.height) {
+    return true;
+  }
+  error = "its " + std::to_string(in.size) + " bytes do not hold " + std::to_string(in.width) +
+          "x" + std::to_string(in.height) + " " + std::string(in.encoding) + " in rows of " +
+          std::to_string(in.step);
+  return false;
+}
+
 // libjpeg calls error_exit and expects it not to return; the default one calls exit().
 struct ErrorManager
 {
@@ -121,6 +137,9 @@ public:
     Layout l{};
     if (!layout(in.encoding, l)) {
       error_ = unsupported(in.encoding);
+      return false;
+    }
+    if (!holds_its_rows(in, error_)) {
       return false;
     }
     const std::uint8_t * pixels = in.data;
@@ -241,6 +260,9 @@ public:
     if (!takes(in.encoding)) {
       error_ =
         "no nvJPEG encoding of '" + std::string(in.encoding) + "'; it takes rgb8, bgr8 and mono8";
+      return false;
+    }
+    if (!holds_its_rows(in, error_)) {
       return false;
     }
     // A device frame is read on its own stream, after the work that wrote it.
@@ -770,15 +792,16 @@ auto flux_wrapper_jpeg_encoder_error(const FluxWrapperJpegEncoder * e) -> const 
 }
 
 auto flux_wrapper_jpeg_encode(
-  FluxWrapperJpegEncoder * e, const std::uint8_t * data, int on_device, void * stream,
-  std::uint32_t width, std::uint32_t height, std::uint32_t step, const char * encoding, int quality,
-  const std::uint8_t ** out, std::size_t * out_len) -> int
+  FluxWrapperJpegEncoder * e, const std::uint8_t * data, std::size_t size, int on_device,
+  void * stream, std::uint32_t width, std::uint32_t height, std::uint32_t step,
+  const char * encoding, int quality, const std::uint8_t ** out, std::size_t * out_len) -> int
 {
   if (!e->encoder) {
     return 0;
   }
   flux_wrapper::detail::ImageRef ref;
   ref.data = data;
+  ref.size = size;
   ref.on_device = on_device != 0;
   ref.stream = stream;
   ref.width = width;

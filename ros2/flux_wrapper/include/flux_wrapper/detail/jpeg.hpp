@@ -27,6 +27,7 @@ namespace detail
 struct ImageRef
 {
   const std::uint8_t * data = nullptr;
+  std::size_t size = 0;
   bool on_device = false;
   void * stream = nullptr;
   std::uint32_t width = 0;
@@ -45,7 +46,8 @@ public:
   static auto create(JpegBackend backend, std::string & error) -> std::unique_ptr<JpegEncoder>;
 
   virtual ~JpegEncoder() = default;
-  // False with why in error(); `out` keeps its capacity across calls.
+  // False with why in error(), as for an image of fewer bytes than its rows take; `out` keeps its
+  // capacity across calls.
   virtual auto encode(const ImageRef & in, int quality, std::vector<std::uint8_t> & out)
     -> bool = 0;
   [[nodiscard]] virtual auto error() const -> const std::string & = 0;
